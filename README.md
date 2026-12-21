@@ -6,20 +6,20 @@
 
 <p align="center">
   把本地终端、远程 SSH、SFTP、主机监控、端口转发与 AI 助手整合到一个桌面应用里，<br>
-  SSH 凭证本地加密存储，AI sidecar 在本机运行；也提供 Docker 一键部署的 Web 服务器形态。
+  SSH 凭证本地加密存储，AI sidecar 在本机运行；也可从源码构建 Docker Web 服务器。
 </p>
 
 <p align="center">
-  <a href="https://github.com/vcqr/ashell/releases"><img src="https://img.shields.io/github/v/release/vcqr/ashell?style=flat-square&amp;label=release&amp;color=ea7233" alt="已发布版本"></a>
-  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-68707a?style=flat-square" alt="Windows、macOS 与 Linux">
+  <a href="https://github.com/pengwen135/ashell/releases"><img src="https://img.shields.io/github/v/release/pengwen135/ashell?style=flat-square&amp;label=release&amp;color=ea7233" alt="已发布版本"></a>
+  <img src="https://img.shields.io/badge/planned-Windows%20x64%20ZIP-68707a?style=flat-square" alt="计划发布 Windows x64 ZIP">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-2f7d6f?style=flat-square" alt="MIT 许可证"></a>
   <a href="#功能特性"><img src="https://img.shields.io/badge/stack-Tauri%202%20%7C%20Vue%203-1685d1?style=flat-square" alt="Tauri 2 与 Vue 3"></a>
-  <a href="https://github.com/vcqr/ashell/stargazers"><img src="https://img.shields.io/github/stars/vcqr/ashell?style=flat-square&amp;label=GitHub%20Stars&amp;color=ffb800" alt="GitHub Stars"></a>
+  <a href="https://github.com/pengwen135/ashell/stargazers"><img src="https://img.shields.io/github/stars/pengwen135/ashell?style=flat-square&amp;label=GitHub%20Stars&amp;color=ffb800" alt="GitHub Stars"></a>
 </p>
 
 <p align="center">
-  <a href="https://vcqr.github.io/ashell/"><strong>官方网站</strong></a> ·
-  <a href="https://github.com/vcqr/ashell/releases">下载 AShell</a> ·
+  <a href="https://github.com/pengwen135/ashell"><strong>Fork 仓库</strong></a> ·
+  <a href="https://github.com/pengwen135/ashell/releases">下载 AShell</a> ·
   <a href="#web-服务器模式浏览器访问">Web 版</a> ·
   <a href="#agent-接口cli--mcp">Agent 接口</a> ·
   <a href="./README.en.md">English</a>
@@ -134,23 +134,14 @@
 - **目录跟随**：本地文件抽屉跟随本地终端 cwd，SFTP 远程栏跟随 SSH 终端上报的工作目录，并均可固定显示。
 
 ### 🔄 自动更新
-- **启动自动检查**：应用启动后自动检查 GitHub Releases 是否有新版本，发现时弹出通知。
-- **一键更新**：通知或「设置 > 关于」中点击「下载并安装」，下载完成后自动重启。
-- **更新日志**：检查到新版本时展示 Release Notes（Markdown 渲染）。
+
+自动更新需要本 fork 发布签名更新包。便携版不提供签名更新清单，请从 Releases 手动下载新版本。
 
 ---
 
 ## 下载安装
 
-前往 [Releases](https://github.com/vcqr/ashell/releases) 或对[官方网站](https://vcqr.github.io/ashell/)下载对应平台的安装包（均提供 x86_64 与 ARM64）：
-
-| 平台 | 文件 |
-|---|---|
-| macOS (Apple Silicon / Intel) | `*.dmg` / `*.app` |
-| Windows x64 / ARM64 | `*.exe`（NSIS 安装包）· `*_portable.zip`（免安装便携版） |
-| Linux x64 / ARM64 | `*.deb` / `*.rpm` |
-
-Agent 命令行 / MCP 服务端另提供独立压缩包 `ashell-cli_<版本>_<os>_<arch>.tar.gz` / `.zip`。
+本 fork 当前仅计划发布 **Windows x64 便携 ZIP**。请在 [pengwen135/ashell Releases](https://github.com/pengwen135/ashell/releases) 查找 `AShell_*_windows_x64_portable.zip`，完整解压到空目录后运行 `AShell/ashell.exe`。安装器、其他平台和 CLI 压缩包以该页实际发布的文件为准。请勿混用上游发布包。
 
 ---
 
@@ -192,24 +183,19 @@ npm run tauri build
 
 除桌面应用外，AShell 可作为 Web 服务器运行，在浏览器中远程使用 SSH / SFTP / 终端与 AI 助手（同一套核心业务层，双目标构建）。
 
-### 方式一：Docker 部署（推荐）
+### 方式一：Docker 部署
 
-CI 在推送稳定版 `v*` 标签（或手动触发 workflow）时自动构建 `linux/amd64` + `linux/arm64` 双架构镜像发布到 GHCR（标签：`{版本}`、`{主}.{次}`、`latest`；含 `-` 的预发布标签不发布镜像）：
+Windows 便携工作流不发布 Docker 镜像。仅在 [本 fork 的 Packages](https://github.com/pengwen135/ashell/packages) 已列出对应标签时使用下方镜像，否则请按后文从源码构建。
 
 ```bash
 # 拉取并运行（数据目录 ~/.ashell 挂载进容器，首次启动自动生成登录令牌）
 docker run -d --name ashell-server \
   -p 8090:8090 \
   -v ~/.ashell:/data/.ashell \
-  ghcr.io/vcqr/ashell-server:latest
-
-# 或用 compose（仓库内 docker-compose.yml，注释含各项可配项）
-docker compose up -d
+  ghcr.io/pengwen135/ashell-server:latest
 ```
 
 > 仓库内的 `docker-compose.yml` 默认使用独立命名卷 `ashell-data` 并挂载本地 `./docker/dist`，与上面 `-v ~/.ashell:/data/.ashell` 的数据目录不同；要与桌面版共用数据请按 compose 注释改挂宿主目录，且勿同时运行。
-
-> GHCR 包首次发布默认为私有：拉取需 `docker login ghcr.io`，或到仓库 Packages 页把包可见性改为 Public。
 
 浏览器打开 `http://<主机IP>:8090`，输入访问令牌登录。令牌获取（优先级从高到低）：
 
@@ -268,11 +254,8 @@ AShell 提供一组面向 AI Agent / 脚本的接口：列出授权范围内的�
 
 ### 获取 ashell-cli
 
-> 桌面安装包不随带 ashell-cli（避免重复打包同一套 server 栈导致体积膨胀），通过下面渠道获取。
+> 便携 ZIP 含 CLI 技能说明，CLI 程序须另行安装。可在「设置 → Agent 集成 → 命令行工具」安装。本 fork 的 `v<应用版本>` 缺少对应平台资产时，安装不可用（`CLI_RELEASE_UNAVAILABLE`）。
 
-- **桌面端一键安装**：「设置 → Agent 集成 → 命令行工具」→ 安装到 `~/.ashell/bin`（与本应用同版本）
-- **Release 独立压缩包**：`ashell-cli_<版本>_<os>_<arch>.tar.gz` / `.zip`（仅 CLI 二进制；`SKILL.md` 见仓库 `skills/ashell-cli/SKILL.md`）
-- **Docker 镜像**：镜像内已内置 `/usr/local/bin/ashell-cli`
 - **源码安装**：
 
   ```bash
@@ -431,10 +414,10 @@ ashell-cli terminal-exec <sid> -- 'git status'  # 命令会原样出现在用户
 
 ## 自动更新签名（Fork 维护者）
 
-主仓库已在 `src-tauri/tauri.conf.json` 配好 `plugins.updater` 公钥与 GitHub Releases `latest.json` 端点，CI 通过 `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` Secrets 自动签名并上传更新包。自行 fork 分发时需执行 `npx @tauri-apps/cli signer generate -w ~/.tauri/ashell.key` 生成新密钥，替换配置中的 `pubkey` 并配置同名 Secrets。
+更新端点为 `https://github.com/pengwen135/ashell/releases/latest/download/latest.json`。启用签名更新前须配置本 fork 自有的签名密钥和配套公钥，并保留签名验证。
 
 ---
 
 ## 许可证
 
-MIT
+[MIT](./LICENSE) · Copyright (c) 2026 vcqr

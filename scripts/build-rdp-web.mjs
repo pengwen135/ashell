@@ -17,7 +17,7 @@ const bindgen = process.env.WASM_BINDGEN || "wasm-bindgen"
 
 execFileSync(bindgen, ["--version"], options)
 execFileSync(process.env.CARGO || "cargo", [
-  "build", "--release", "--target", triple, "--target-dir", target,
+  "build", "--locked", "--release", "--target", triple, "--target-dir", target,
   "--manifest-path", join(crate, "Cargo.toml"),
 ], options)
 execFileSync(bindgen, [

@@ -6,20 +6,20 @@
 
 <p align="center">
   Local terminal, remote SSH, SFTP, host monitoring, port forwarding and an AI assistant in one desktop app.<br>
-  SSH credentials are encrypted at rest locally, the AI sidecar runs on your own machine, and a Docker-deployed Web server mode is also available.
+  SSH credentials are encrypted at rest locally, the AI sidecar runs on your own machine, and you can build the Docker web server from source.
 </p>
 
 <p align="center">
-  <a href="https://github.com/vcqr/ashell/releases"><img src="https://img.shields.io/github/v/release/vcqr/ashell?style=flat-square&amp;label=release&amp;color=ea7233" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-68707a?style=flat-square" alt="Windows, macOS and Linux">
+  <a href="https://github.com/pengwen135/ashell/releases"><img src="https://img.shields.io/github/v/release/pengwen135/ashell?style=flat-square&amp;label=release&amp;color=ea7233" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/planned-Windows%20x64%20ZIP-68707a?style=flat-square" alt="Planned Windows x64 ZIP">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-2f7d6f?style=flat-square" alt="MIT license"></a>
   <a href="#features"><img src="https://img.shields.io/badge/stack-Tauri%202%20%7C%20Vue%203-1685d1?style=flat-square" alt="Tauri 2 and Vue 3"></a>
-  <a href="https://github.com/vcqr/ashell/stargazers"><img src="https://img.shields.io/github/stars/vcqr/ashell?style=flat-square&amp;label=GitHub%20Stars&amp;color=ffb800" alt="GitHub Stars"></a>
+  <a href="https://github.com/pengwen135/ashell/stargazers"><img src="https://img.shields.io/github/stars/pengwen135/ashell?style=flat-square&amp;label=GitHub%20Stars&amp;color=ffb800" alt="GitHub Stars"></a>
 </p>
 
 <p align="center">
-  <a href="https://vcqr.github.io/ashell/"><strong>Official Website</strong></a> ·
-  <a href="https://github.com/vcqr/ashell/releases">Download</a> ·
+  <a href="https://github.com/pengwen135/ashell"><strong>Fork repository</strong></a> ·
+  <a href="https://github.com/pengwen135/ashell/releases">Download</a> ·
   <a href="#web-server-mode-browser-access">Web Server Mode</a> ·
   <a href="#agent-api-cli--mcp">Agent API</a> ·
   <a href="./README.md">简体中文</a>
@@ -134,23 +134,14 @@
 - **Directory follow**: the local file pane follows the active local terminal cwd and the SFTP remote pane follows the cwd reported by the SSH terminal; both can be pinned.
 
 ### 🔄 Auto-Update
-- **Startup check**: automatically checks GitHub Releases for new versions on launch and shows a notification.
-- **One-click update**: click "Download and Install" in the notification or *Settings → About*; the app restarts after installation.
-- **Release notes**: new versions display their Release Notes (rendered Markdown).
+
+Automatic updates require a signed update from this fork. The portable release has no signed update manifest. Download updates manually from Releases.
 
 ---
 
 ## Download
 
-Grab the installer for your platform from [Releases](https://github.com/vcqr/ashell/releases) or the [Official Website](https://vcqr.github.io/ashell/) (x86_64 and ARM64 builds available):
-
-| Platform | File |
-|---|---|
-| macOS (Apple Silicon / Intel) | `*.dmg` / `*.app` |
-| Windows x64 / ARM64 | `*.exe` (NSIS installer) · `*_portable.zip` (portable) |
-| Linux x64 / ARM64 | `*.deb` / `*.rpm` |
-
-The Agent CLI / MCP server is also shipped as a standalone archive `ashell-cli_<version>_<os>_<arch>.tar.gz` / `.zip`.
+This fork currently plans to publish **only a Windows x64 portable ZIP**. Look for `AShell_*_windows_x64_portable.zip` in [pengwen135/ashell Releases](https://github.com/pengwen135/ashell/releases). Extract the entire archive into an empty folder and run `AShell/ashell.exe`. Installers, other platforms and CLI archives are available only if listed there. Use packages from this fork only.
 
 ---
 
@@ -190,9 +181,9 @@ npm run tauri build
 
 Besides the desktop app, AShell can run as a web server, bringing SSH / SFTP / terminals and the AI assistant to your browser (same core business layer, dual-target build).
 
-### Option 1: Docker (Recommended)
+### Option 1: Docker
 
-CI builds and publishes a multi-arch (`linux/amd64` + `linux/arm64`) image to GHCR on stable `v*` release tags (or manual workflow dispatch), tagged `{version}`, `{major}.{minor}` and `latest` (prerelease tags containing `-` are skipped):
+The Windows portable workflow publishes no Docker image. Use the command below only if [this fork’s packages](https://github.com/pengwen135/ashell/packages) include the indicated tag. Otherwise, follow the local build instructions below.
 
 ```bash
 # Run (host ~/.ashell is mounted as the data directory; the login token is
@@ -200,15 +191,10 @@ CI builds and publishes a multi-arch (`linux/amd64` + `linux/arm64`) image to GH
 docker run -d --name ashell-server \
   -p 8090:8090 \
   -v ~/.ashell:/data/.ashell \
-  ghcr.io/vcqr/ashell-server:latest
-
-# Or use compose (see docker-compose.yml in the repo for all options)
-docker compose up -d
+  ghcr.io/pengwen135/ashell-server:latest
 ```
 
 > The repo's `docker-compose.yml` uses a separate named volume `ashell-data` and a local `./docker/dist` bind mount, so its data directory differs from `-v ~/.ashell:/data/.ashell` above. To share data with the desktop app, mount the host directory as noted in the compose comments (and don't run both at once).
-
-> The GHCR package is private by default: `docker login ghcr.io` before pulling, or flip the package visibility to Public on the repo's Packages page.
 
 Open `http://<host>:8090` in a browser and sign in with the access token. Token priority (highest first):
 
@@ -270,12 +256,8 @@ command is audited, and tokens can expire and be revoked.
 
 ### Getting ashell-cli
 
-> The desktop installer does not bundle ashell-cli (to avoid shipping the same server stack twice and
-> inflating the package size). Get it through the channels below.
+> The portable ZIP includes the CLI skill guide. Install the CLI separately under *Settings → Agent Integration → Command-line tool*. If the matching `v<app version>` asset is missing from this fork, installation is unavailable (`CLI_RELEASE_UNAVAILABLE`).
 
-- **One-click install from the desktop app**: *Settings → Agent Integration → Command-line tool* → installs to `~/.ashell/bin` (same version as the app)
-- **Standalone release archive**: `ashell-cli_<version>_<os>_<arch>.tar.gz` / `.zip` (CLI binary only; `SKILL.md` lives in the repo at `skills/ashell-cli/SKILL.md`)
-- **Docker image**: already installed at `/usr/local/bin/ashell-cli`
 - **From source**:
 
   ```bash
@@ -444,4 +426,4 @@ Tools: `list_hosts` / `connect` / `exec` / `disconnect` / `list_sessions` / `lis
 
 ## License
 
-MIT
+[MIT](./LICENSE) · Copyright (c) 2026 vcqr

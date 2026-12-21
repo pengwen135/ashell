@@ -8,7 +8,7 @@
 2. 解压逐项比对 SHA-256，复查架构、依赖和 Helper。仅向 127.0.0.1 临时端口发起合成连接，接收即断开，不进入认证。检查失败不上传。成功仅上传一份 ZIP，在摘要记录提交、文件名及 SHA-256。
 3. 发布人下载并核对摘要后，用 `gh release create <独立非v标签> <原ZIP> --repo pengwen135/ashell --target <完整提交SHA> --latest=false` 发布同一文件。标签须全新且不与分支同名。工作流不写标签或 Release，不触发 Docker。CLI 对应版本资产缺失时提示 `CLI_RELEASE_UNAVAILABLE`。更新仅使用 fork 的签名清单，便携发布不替代签名更新。
 
-待统一验证首次托管运行、ZIP 下载复核及干净 Windows 实机启动。回环检查不覆盖真实登录或可见桌面。
+首次托管运行在 Wasm 离线解析时缺少 ash，未出包。完整预取修正后仍待统一复验、ZIP 下载复核及干净 Windows 实机启动。回环检查不覆盖真实登录或可见桌面。
 
 ## OPS-01 交付约定
 
@@ -49,7 +49,7 @@ Linux GTK/X11/Vulkan 与 macOS NSView/CAMetalLayer/Metal 宿主已编码，x64�
 ### 输入、输出和检查
 
 - Go 1.25.1，CGO_ENABLED=1，FreeRDP 与 WinPR 3.35.0，Windows x64 使用 MSYS2 UCRT64 GCC 16.2.0，ARM64 使用 LLVM-MinGW 20261215。两个 Windows 目标使用 OpenSSL 4.1.1-3、zlib 1.4-3。其他平台使用 OpenSSL 3.5.6、zlib 1.3.2。源码、绑定 CLI 及 Windows 包均校验 SHA-256，见 scripts/rdp-build.py、scripts/rdp-ucrt64.sha256 和 scripts/rdp-clangarm64.sha256。归档若已下架，须从可信缓存提供原文件，禁止跳过校验。安装工具使用隔离目录，路径避免空格。
-- Rust 1.100.1、wasm32-unknown-unknown、wgpu 24.0.5、wasm-bindgen 0.2.130。两个独立 crate 各自保留 Cargo.lock。构建前 cargo fetch --locked，调用既有脚本时使用离线缓存，随后复查锁文件和 Wasm 摘要。未承诺整个安装包逐字节一致，宿主 SDK、系统工具和 Alpine 的 apk 仓库仍影响结果。
+- Rust 1.100.1、wasm32-unknown-unknown、wgpu 24.0.5、wasm-bindgen 0.2.130。两个独立 crate 各自保留 Cargo.lock。先按 rdp-web 清单执行 `cargo fetch --locked`，不按目标过滤，以备齐离线解析所需的跨平台依赖。随后离线执行 `cargo build --locked --release --target wasm32-unknown-unknown`，并复查锁文件和 Wasm 摘要。未承诺整个安装包逐字节一致，宿主 SDK、系统工具和 Alpine 的 apk 仓库仍影响结果。
 - 需要 Python 3.10+、Node 22、curl 和 tar。Unix 另需 C/C++ 编译器、Perl、make、CMake、Ninja、pkg-config，Linux 需要 patchelf。Windows 使用系统 tar 解包 zstd，Rust 桌面发布沿用 MSVC，Go 使用独立 MinGW 编译。
 - RDP 暂存目录必须为空。rdp-manifest.json 记录目标、版本与每个文件摘要，rdp-licenses 收录 Go、FreeRDP/WinPR、OpenSSL 和 zlib 许可证。不要混用不同批次的 DLL。将暂存目录作为受信任构建输出，摘要文件本身不替代签名。
 
@@ -69,7 +69,7 @@ python scripts/rdp-stage.py wasm dist
 
 ### 普通 CI 的 RDP 检查
 
-推送到 main、dev 或提交 PR 时，ci.yml 在 Linux 的 RDP 任务中使用 Node 24。测试直接导入 .ts 文件，并用 node:module 的 stripTypeScriptTypes 处理 Vue 脚本片段。测试路径从仓库根目录传给 Node，新增的 rdp*.test.mjs 会自动纳入。前端 lint、类型检查和构建仍在原有 npm ci 任务运行。轻量容器断言无需 Docker。
+推送到 main、dev 或提交 PR 时，ci.yml 在 Linux 的 RDP 任务中使用 Node 24，先在仓库根目录运行 `npm ci` 安装 Vue 等依赖。测试直接导入 .ts 文件，并用 node:module 的 stripTypeScriptTypes 处理 Vue 脚本片段。测试路径从仓库根目录传给 Node，新增的 rdp*.test.mjs 会自动纳入。前端 lint、类型检查和构建仍在原有 npm ci 任务运行。轻量容器断言无需 Docker。
 
 ~~~bash
 node --test "src/utils/__tests__/rdp*.test.mjs"

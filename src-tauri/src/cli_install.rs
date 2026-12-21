@@ -64,7 +64,11 @@ struct DownloadProgress {
 
 fn release_url() -> String {
     let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
-    format!("{}/releases/download/{tag}/{}", crate::FORK_URL, asset_name())
+    format!(
+        "{}/releases/download/{tag}/{}",
+        crate::FORK_URL,
+        asset_name()
+    )
 }
 
 // 只接受 GitHub 的 HTTPS 资产分发地址，拒绝重定向到其他仓库。
@@ -331,7 +335,9 @@ mod tests {
             updater["endpoints"],
             serde_json::json!([format!("{fork}/releases/latest/download/latest.json")])
         );
-        assert!(updater["pubkey"].as_str().is_some_and(|key| !key.is_empty()));
+        assert!(updater["pubkey"]
+            .as_str()
+            .is_some_and(|key| !key.is_empty()));
     }
 
     #[test]
@@ -370,7 +376,10 @@ mod tests {
             let err = install_response(response(status, body), || Ok(path.clone()), |_| {})
                 .await
                 .unwrap_err();
-            assert_eq!(err == "CLI_RELEASE_UNAVAILABLE", matches!(status, 404 | 410));
+            assert_eq!(
+                err == "CLI_RELEASE_UNAVAILABLE",
+                matches!(status, 404 | 410)
+            );
             assert!(!err.contains("error body"));
             assert_eq!(std::fs::read(&path).unwrap(), b"old");
         }

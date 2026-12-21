@@ -106,7 +106,8 @@ def wasm(work):
             key.update(file.relative_to(manifest.parent).as_posix().encode())
             key.update(bytes.fromhex(digest(file)))
     os.environ["CARGO_TARGET_DIR"] = str(work / "wasm-target" / key.hexdigest()[:20])
-    run("cargo", "fetch", "--locked", "--manifest-path", manifest, "--target", "wasm32-unknown-unknown")
+    # Offline resolution also needs metadata for target-specific dependencies such as ash.
+    run("cargo", "fetch", "--locked", "--manifest-path", manifest)
     os.environ["CARGO"] = shutil.which("cargo")
     os.environ["CARGO_NET_OFFLINE"] = "true"
     run("node", "scripts/build-rdp-web.mjs")

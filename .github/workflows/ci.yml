@@ -93,6 +93,8 @@ jobs:
         with:
           # Native .ts imports and node:module stripTypeScriptTypes, no npm loader.
           node-version: 24
+      - name: Install RDP frontend dependencies
+        run: npm ci
       - name: RDP frontend unit tests
         run: node --test "src/utils/__tests__/rdp*.test.mjs"
       - name: RDP container assertions and desktop resource paths

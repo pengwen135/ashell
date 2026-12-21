@@ -7,8 +7,8 @@ name: docker
 #   前端 dist + ashell-server / ashell-cli（musl 静态）+ sidecar app-ai（bun musl）
 # → 独立 musl Helper 构建 + 仅使用 docker/ 上下文的运行时镜像
 #
-# 使用发布的镜像（免本地交叉编译）：
-#   docker run -d -p 8090:8090 -v ~/.ashell:/data/.ashell ghcr.io/vcqr/ashell-server:latest
+# 仅在 fork 已发布对应镜像后使用以下命令。
+#   docker run -d -p 8090:8090 -v ~/.ashell:/data/.ashell ghcr.io/pengwen135/ashell-server:latest
 
 on:
   push:

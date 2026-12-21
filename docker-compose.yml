@@ -14,8 +14,8 @@
 
 services:
   ashell-server:
-    # 免本地交叉编译：改用 CI 发布的多架构镜像（推送 v* 标签自动构建）
-    # image: ghcr.io/vcqr/ashell-server:latest
+    # 仅在 fork 已发布对应镜像后，才可用下列地址替换本地构建配置。
+    # image: ghcr.io/pengwen135/ashell-server:latest
     build: ./docker
     image: ashell-server:latest
     container_name: ashell-server
