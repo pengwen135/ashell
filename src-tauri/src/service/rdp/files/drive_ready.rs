@@ -42,7 +42,7 @@ impl Object {
             #[cfg(target_os = "macos")]
             dev: m.dev() as u32 as u64,
             #[cfg(not(target_os = "macos"))]
-            dev: m.dev() as u64,
+            dev: m.dev(),
             ino: m.ino(),
             size: m.len(),
             mtime: m.mtime() as u64,

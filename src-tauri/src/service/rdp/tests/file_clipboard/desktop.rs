@@ -418,15 +418,16 @@ async fn replacing_selection_while_waiting_for_dispatch_discards_commit() {
     review.await.unwrap();
     let receipt = h.commit(&id, Direction::ToRemote);
     loop {
-        let mut state = h.session.lock();
-        if state.clips.outgoing.is_some() {
-            state.clips.dispatch =
-                worker::Dispatch::Checked(Instant::now() - Duration::from_secs(1));
-            native.changed.store(true, Ordering::Release);
-            assert!(state.clips.next().is_none());
-            break;
+        {
+            let mut state = h.session.lock();
+            if state.clips.outgoing.is_some() {
+                state.clips.dispatch =
+                    worker::Dispatch::Checked(Instant::now() - Duration::from_secs(1));
+                native.changed.store(true, Ordering::Release);
+                assert!(state.clips.next().is_none());
+                break;
+            }
         }
-        drop(state);
         assert!(!task.is_finished());
         tokio::task::yield_now().await;
     }

@@ -516,8 +516,11 @@ impl Wire {
         let a = self.a;
         let targets = self
             .get(a.targets, until)?
-            .chunks_exact(4)
-            .map(|w| u32::from_ne_bytes(w.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_ne_bytes)
             .collect::<Vec<_>>();
         let types = a.lists(&targets)?;
         if ![a.gnome, a.uri, a.kde].iter().any(|t| types.contains(t)) {

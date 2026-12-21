@@ -82,10 +82,15 @@ pub(super) fn child(parent: &File, name: &str, access: Access) -> Result<File> {
     // SAFETY: take ownership of the successful open exactly once.
     let file = unsafe { File::from_raw_fd(fd) };
     let meta = file.metadata().map_err(|_| READ)?;
-    if meta.dev() != before.st_dev as u64
-        || meta.ino() != before.st_ino as u64
-        || !(meta.is_dir() || meta.is_file())
-    {
+    #[cfg(target_os = "macos")]
+    let dev = before.st_dev as u64;
+    #[cfg(target_os = "linux")]
+    let dev = before.st_dev;
+    #[cfg(target_pointer_width = "32")]
+    let ino = u64::from(before.st_ino);
+    #[cfg(target_pointer_width = "64")]
+    let ino = before.st_ino;
+    if meta.dev() != dev || meta.ino() != ino || !(meta.is_dir() || meta.is_file()) {
         return Err(CHANGED);
     }
     Ok(file)

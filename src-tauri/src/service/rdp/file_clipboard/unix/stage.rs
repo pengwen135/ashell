@@ -374,8 +374,7 @@ fn recover_one(registry: &File, path: &Path, folder: &str) -> Result<()> {
             let Ok(stat) = inspect(&dir, &leaf) else {
                 continue;
             };
-            if !regular(&stat) || !items.contains(&((stat.st_dev as u64, stat.st_ino as u64), hash))
-            {
+            if !regular(&stat) || !items.contains(&(stat_id(&stat), hash)) {
                 continue;
             }
             let Ok(text) = leaf.to_str() else { continue };

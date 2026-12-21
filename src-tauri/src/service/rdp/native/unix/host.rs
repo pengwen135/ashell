@@ -127,7 +127,7 @@ pub(super) async fn open(
 ) -> Option<Canvas> {
     let slot = SLOTS.try_acquire().ok()?;
     let token = NEXT
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
         .ok()?;
     let win = win.clone();
     let live = Arc::new(std::sync::atomic::AtomicBool::new(true));

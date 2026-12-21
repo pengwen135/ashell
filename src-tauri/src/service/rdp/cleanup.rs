@@ -189,8 +189,10 @@ fn clean(record: &Path, root: &Path, expected: [u8; 32]) -> io::Result<()> {
         }
     }
     let path = root.join(MARK);
+    #[cfg(not(windows))]
+    let mut marker = open_token(&path, false)?;
+    #[cfg(windows)]
     let mut marker = open_token(&path, false).map_err(|e| {
-        #[cfg(windows)]
         if e.raw_os_error() == Some(32) {
             // ERROR_SHARING_VIOLATION
             return io::ErrorKind::WouldBlock.into();

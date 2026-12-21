@@ -148,8 +148,20 @@ fn regular(stat: &libc::stat) -> bool {
     }
     stat.st_mode & libc::S_IFMT == libc::S_IFREG && stat.st_nlink == 1
 }
+fn stat_id(stat: &libc::stat) -> Id {
+    #[cfg(target_os = "macos")]
+    let dev = stat.st_dev as u64;
+    #[cfg(target_os = "linux")]
+    let dev = stat.st_dev;
+    #[cfg(target_pointer_width = "32")]
+    let ino = u64::from(stat.st_ino);
+    #[cfg(target_pointer_width = "64")]
+    let ino = stat.st_ino;
+    (dev, ino)
+}
+
 fn named(stat: &libc::stat, meta: &Metadata) -> bool {
-    (stat.st_dev as u64, stat.st_ino as u64) == id(meta)
+    stat_id(stat) == id(meta)
 }
 
 // Keep the final directory open. Re-walk the complete chain as well, so a
