@@ -533,6 +533,7 @@ impl Session {
     /// 若配置了 `jump_host_id`：先连接跳板机，在其上开 direct-tcpip 通道
     /// 隧道到目标机，再在隧道上完成目标机的 SSH 握手（仅支持一级跳板）。
     pub async fn connect(pool: &DbPool, crypto_key: &[u8; 32], host: &Host) -> AppResult<Self> {
+        host_svc::require_ssh(host)?;
         let Some(jump_id) = host.jump_host_id else {
             return Self::connect_direct(pool, host, &[], noop_stage_reporter()).await;
         };
@@ -558,6 +559,7 @@ impl Session {
         kbd_answers: &[String],
         progress: &StageReporter<'_>,
     ) -> AppResult<Self> {
+        host_svc::require_ssh(host)?;
         match jump_host {
             Some(j) => Self::connect_via(pool, j, host, jump_kbd, kbd_answers, progress).await,
             None => Self::connect_direct(pool, host, kbd_answers, progress).await,

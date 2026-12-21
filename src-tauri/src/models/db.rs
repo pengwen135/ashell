@@ -517,6 +517,55 @@ async fn migrate(pool: &DbPool) -> AppResult<()> {
             .await?;
     }
 
+    // v20: 仅持久化显示选项。软删除、协议切换与批量操作共用同一清理规则。
+    if current < 20 {
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            r#"CREATE TABLE IF NOT EXISTS rdp_profiles (
+                host_id INTEGER PRIMARY KEY REFERENCES hosts(id) ON DELETE CASCADE,
+                domain TEXT NOT NULL DEFAULT '',
+                width INTEGER NOT NULL DEFAULT 1280 CHECK (width BETWEEN 200 AND 8192),
+                height INTEGER NOT NULL DEFAULT 720 CHECK (height BETWEEN 200 AND 8192),
+                scale TEXT NOT NULL DEFAULT 'fit' CHECK (scale IN ('fit','original')),
+                dynamic_resolution INTEGER NOT NULL DEFAULT 0 CHECK (dynamic_resolution IN (0,1)),
+                CHECK (width * height <= 16777216)
+            )"#,
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            r#"CREATE TRIGGER IF NOT EXISTS remove_rdp_profile
+               AFTER UPDATE OF protocol, is_del ON hosts
+               WHEN NEW.is_del != 0 OR NEW.protocol != 'rdp'
+               BEGIN DELETE FROM rdp_profiles WHERE host_id = NEW.id; END"#,
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            r#"CREATE TRIGGER IF NOT EXISTS restore_rdp_profile
+               AFTER UPDATE OF is_del ON hosts
+               WHEN OLD.is_del != 0 AND NEW.is_del = 0 AND NEW.protocol = 'rdp'
+               BEGIN INSERT OR IGNORE INTO rdp_profiles(host_id) VALUES(NEW.id); END"#,
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO rdp_profiles(host_id) SELECT id FROM hosts WHERE protocol='rdp' AND is_del=0",
+        ).execute(&mut *tx).await?;
+        sqlx::query(
+            r#"CREATE TABLE IF NOT EXISTS rdp_certificates (
+                host TEXT NOT NULL, port INTEGER NOT NULL, fingerprint TEXT NOT NULL,
+                PRIMARY KEY(host, port)
+            )"#,
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("INSERT OR IGNORE INTO schema_version (version) VALUES (20)")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+    }
+
     Ok(())
 }
 
@@ -525,7 +574,7 @@ mod tests {
     use super::*;
     use sqlx::Row;
 
-    const LATEST_VERSION: i64 = 19;
+    const LATEST_VERSION: i64 = 20;
 
     async fn current_version(pool: &DbPool) -> i64 {
         sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) FROM schema_version")
@@ -554,6 +603,8 @@ mod tests {
         for expected in [
             "groups",
             "hosts",
+            "rdp_profiles",
+            "rdp_certificates",
             "ai_providers",
             "ai_engines",
             "app_settings",
@@ -746,6 +797,15 @@ mod tests {
                     version     INTEGER PRIMARY KEY,
                     applied_at  TEXT DEFAULT (datetime('now'))
                 );
+                -- v1、v3、v14 已有的主机字段，后续迁移会加列、建触发器并回填。
+                CREATE TABLE hosts (
+                    id INTEGER PRIMARY KEY,
+                    protocol TEXT NOT NULL DEFAULT 'ssh',
+                    is_del INTEGER NOT NULL DEFAULT 0,
+                    bastion INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO hosts (id, protocol, is_del) VALUES
+                    (1, 'ssh', 0), (2, 'rdp', 0), (3, 'rdp', 1);
                 INSERT INTO schema_version (version) VALUES (14);
                 "#,
             )
@@ -767,6 +827,12 @@ mod tests {
         let pool = init_pool(&db_path).await.unwrap();
 
         assert_eq!(current_version(&pool).await, LATEST_VERSION);
+
+        let profiles: Vec<i64> = sqlx::query_scalar("SELECT host_id FROM rdp_profiles")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(profiles, vec![2]);
 
         // 既有行保留，新列默认空串
         let row = sqlx::query(

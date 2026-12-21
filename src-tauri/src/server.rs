@@ -5,7 +5,7 @@
 //! - 访问令牌持久化（首次启动生成写入 ~/.ashell/web-token，之后沿用），
 //!   也可用 `ASHELL_WEB_TOKEN` / `--token` 显式指定
 //! - 可选托管前端构建产物 dist/（`ASHELL_DIST` / `--dist`），同源部署
-//! - 打印访问地址与令牌，Ctrl+C 优雅退出
+//! - 打印访问地址与令牌来源，Ctrl+C 优雅退出
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -78,12 +78,13 @@ pub async fn run(opts: ServerOptions) -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("init db: {e}"))?;
 
+    crate::service::rdp::recover(&cfg.db_path);
+
     // 3) 绑定监听地址
     let listener = tokio::net::TcpListener::bind(&opts.bind).await?;
     let local_addr: SocketAddr = listener.local_addr()?;
     cfg.api_addr = local_addr.to_string();
 
-    let token = cfg.token.clone();
     let cfg_arc = Arc::new(cfg.clone());
 
     // 4) 注入全局
@@ -92,6 +93,7 @@ pub async fn run(opts: ServerOptions) -> anyhow::Result<()> {
     let state = AppState {
         db: pool,
         config: cfg_arc,
+        desktop: false,
     };
 
     let app: Router = crate::routers::build_router(state);
@@ -111,7 +113,7 @@ pub async fn run(opts: ServerOptions) -> anyhow::Result<()> {
     log::info!("==============================================");
     log::info!("  AShell Web Server v{}", env!("CARGO_PKG_VERSION"));
     log::info!("  listening on http://{}", local_addr);
-    log::info!("  access token: {}", token);
+    log::info!("  To sign in, use --token or ASHELL_WEB_TOKEN if configured, otherwise read the web-token file in the AShell configuration directory.");
     log::info!("==============================================");
 
     // 6) 优雅退出
@@ -125,6 +127,7 @@ pub async fn run(opts: ServerOptions) -> anyhow::Result<()> {
     .await?;
 
     // 清理 sidecar 子进程，避免僵尸进程
+    crate::service::rdp::shutdown();
     crate::sidecar::kill_all_sidecars();
     Ok(())
 }
@@ -193,5 +196,6 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
+    crate::service::rdp::shutdown();
     log::info!("shutdown signal received");
 }

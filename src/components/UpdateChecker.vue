@@ -41,11 +41,18 @@ watch(downloadProgress, (p) => {
 async function doStartupCheck() {
   // dev 模式下 updater 不可用，跳过自动检查
   if (import.meta.env.DEV) return;
-  if (hasAutoChecked()) return;
+  if (hasAutoChecked() || updateState.value !== "idle") return;
   markAutoChecked();
-  const found = await checkForUpdates({ silent: true });
-  if (found) showUpdateNotification();
+  const result = await checkForUpdates({ silent: true });
+  if (result === "available") showUpdateNotification();
 }
+
+watch(updateState, (state) => {
+  if (state === "checking") {
+    activeNotification.value?.destroy();
+    activeNotification.value = null;
+  }
+});
 
 function showUpdateNotification() {
   activeNotification.value = notification.create({

@@ -422,7 +422,7 @@ pub async fn serve(opts: Opts) -> anyhow::Result<()> {
                 "Run commands on the hosts an AShell agent token is authorized to access.".into(),
             ),
             icons: vec![],
-            website_url: Some("https://github.com/vcqr/ashell".into()),
+            website_url: Some("https://github.com/pengwen135/ashell".into()),
         },
         capabilities: ServerCapabilities {
             tools: Some(ServerCapabilitiesTools {

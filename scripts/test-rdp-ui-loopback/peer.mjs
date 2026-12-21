@@ -1,0 +1,82 @@
+import {execFileSync,spawn} from "node:child_process"
+import {createHash,randomBytes,X509Certificate} from "node:crypto"
+import {once} from "node:events"
+import {readFileSync,writeFileSync} from "node:fs"
+import {join} from "node:path"
+import {createInterface} from "node:readline"
+import {fileURLToPath} from "node:url"
+
+export async function startPeer(base,scenario){
+  const files=scenario==="files"
+  const build=fileURLToPath(new URL("build.py",import.meta.url))
+  execFileSync("python",["-I","-B",build,base,...(files?["--files"]:[])],{windowsHide:true,stdio:"inherit"})
+  const vectors=fileURLToPath(new URL("files.py",import.meta.url))
+  const inspect=(...args)=>execFileSync("python",["-I","-B","-X","utf8",vectors,base,...args],
+    {windowsHide:true,stdio:"inherit"})
+  if(files){
+    for(const name of ["ashell-rdp.exe","peer.exe"])
+      console.log(name,createHash("sha256").update(readFileSync(join(base,"bin",name))).digest("hex"))
+    inspect("prepare")
+  }
+  const tool=process.env.RDP_UI_SDK || "D:/tools/ashell-rdp-build/loopback"
+  const cwd=join(base,"peer")
+  const {SystemRoot,WINDIR}=process.env
+  const env={SystemRoot,WINDIR,TEMP:cwd,TMP:cwd,HOME:cwd,USERPROFILE:cwd,
+    APPDATA:join(cwd,"AppData/Roaming"),LOCALAPPDATA:join(cwd,"AppData/Local"),
+    OPENSSL_MODULES:join(base,"bin/ossl-modules"),OPENSSL_CONF:join(cwd,"empty.cnf"),
+    WLOG_FILTER:"com.freerdp.*:WARN,com.winpr.*:WARN"}
+  writeFileSync(env.OPENSSL_CONF,"")
+  const openssl=(...args)=>execFileSync(join(tool,"ucrt64/bin/openssl.exe"),args,
+    {cwd,env,windowsHide:true,stdio:"ignore"})
+  openssl("req","-x509","-newkey","rsa:2048","-noenc","-days","1","-subj","/CN=AShell-Loopback",
+    "-addext","subjectAltName=IP:127.0.0.1","-addext","extendedKeyUsage=serverAuth",
+    "-addext","basicConstraints=CA:FALSE","-keyout","key.pem","-out","cert.pem")
+  openssl("verify","-check_ss_sig","-verify_ip","127.0.0.1","-purpose","sslserver","-trusted","cert.pem","cert.pem")
+  const cert=new X509Certificate(readFileSync(join(cwd,"cert.pem")))
+  if(scenario==="display" || files)env.ASHELL_FIXTURE_DISP="1"
+  if(scenario==="drive-denied")env.ASHELL_FIXTURE_DENY_DRIVE="1"
+  if(scenario==="silent")env.ASHELL_FIXTURE_SILENT_CHANNELS="1"
+  const child=spawn(join(base,"bin/peer.exe"),[],{cwd,env,windowsHide:true,stdio:["pipe","pipe","ignore"]})
+  const done=once(child,"close")
+  const kill=()=>child.kill()
+  process.once("exit",kill)
+  const close=async()=>{
+    if(child.exitCode===null) kill()
+    await done
+    process.off("exit",kill)
+  }
+  let secret=randomBytes(32).toString("hex")
+  child.stdin.on("error",()=>{})
+  child.stdin.end(secret)
+  const events=new Set()
+  const reports=[]
+  const allowed=new Set("NLA CONNECTED PAINT CLIP_JOINED DRIVE_JOINED CLIP_READY DRIVE_READY DRIVE_DENIED DISP_LAYOUT KEY_DOWN KEY_UP MOUSE_DOWN MOUSE_UP UNICODE CLIP_IN FILE_IN FILE_OUT EXIT".split(" "))
+  try{
+    const port=await new Promise((ok,fail)=>{
+      const timer=setTimeout(()=>fail(Error("Peer startup timeout")),10000)
+      timer.unref()
+      done.then(()=>fail(Error("Peer exited during startup")),fail)
+      createInterface({input:child.stdout}).on("line",line=>{
+        if(/^PORT [0-9]+$/.test(line)){clearTimeout(timer);ok(Number(line.slice(5)))}
+        if(allowed.has(line)) events.add(line)
+        if(files && /^IO_DONE \d+ \d+ \d+$/.test(line)){
+          reports.push(line.split(" ").slice(1).map(Number))
+          console.log(line)
+        }
+        if(files && /^FAIL_IO [a-z]+ \d+ \d+ [a-f0-9]{8}$/.test(line)){
+          events.add("FAILED")
+          console.error(line)
+        }
+        if(/^(FAIL |OPEN_|[A-Z]+_FAILED)/.test(line)) events.add("FAILED")
+      })
+    })
+    return {port,cert,events,close,done,scenario,stage:"host",helper:join(base,"bin/ashell-rdp.exe"),
+      ...(files && {reports,source:join(base,"sources"),
+        verify:downloads=>inspect("verify",downloads,JSON.stringify(reports))}),
+      uploaded:()=>writeFileSync(join(cwd,"uploaded"),""),
+      async login(fill){
+        try{await fill(".rdp-view form input[type=password]",secret)}
+        finally{secret=""}
+      }}
+  }catch(e){await close();throw e}
+}

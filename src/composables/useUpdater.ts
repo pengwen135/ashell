@@ -1,6 +1,7 @@
 import { ref } from "vue";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
+import { hasForkAssets, isManifestUnavailable } from "@/utils/forkRelease";
 import { isTauri } from "@/utils/platform";
 
 export type UpdateState =
@@ -19,34 +20,38 @@ const downloadProgress = ref(0);
 let autoChecked = false;
 
 export function useUpdater() {
-  /**
-   * 检查更新。silent=true 时静默吞掉错误（用于启动自动检查）。
-   * 返回是否发现新版本。
-   */
+  // Only the configured Tauri endpoint is queried. A successful null result
+  // is distinct from a missing release manifest.
   async function checkForUpdates(opts?: {
     silent?: boolean;
-  }): Promise<boolean> {
-    const silent = opts?.silent ?? false;
-    if (!isTauri) return false; // Web 版无应用内更新
+  }): Promise<"available" | "current" | "unavailable" | "skipped"> {
+    if (!isTauri || updateState.value === "checking" || updateState.value === "downloading") {
+      return "skipped";
+    }
     updateState.value = "checking";
+    const previous = pendingUpdate;
     pendingUpdate = null;
+    newVersion.value = "";
+    releaseBody.value = "";
     try {
+      await previous?.close();
       const update = await check();
-      if (update) {
-        pendingUpdate = update;
-        newVersion.value = update.version;
-        releaseBody.value = update.body ?? "";
-        updateState.value = "available";
-        return true;
+      if (!update) return "current";
+      if (!hasForkAssets(update.rawJson)) {
+        await update.close();
+        return "unavailable";
       }
-      updateState.value = "idle";
-      newVersion.value = "";
-      releaseBody.value = "";
-      return false;
+      pendingUpdate = update;
+      newVersion.value = update.version;
+      releaseBody.value = update.body ?? "";
+      updateState.value = "available";
+      return "available";
     } catch (e) {
-      updateState.value = "idle";
-      if (!silent) throw e;
-      return false;
+      if (isManifestUnavailable(e)) return "unavailable";
+      if (!opts?.silent) throw e;
+      return "skipped";
+    } finally {
+      if (!pendingUpdate) updateState.value = "idle";
     }
   }
 

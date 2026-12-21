@@ -1,6 +1,130 @@
 use crate::config::crypto;
 use crate::errors::{AppError, AppResult};
-use crate::models::{DbPool, Host, HostCreate, HostUpdate};
+use crate::models::{DbPool, Host, HostCreate, HostUpdate, RdpProfile};
+
+pub(super) fn validate_protocol(protocol: &str) -> AppResult<()> {
+    match protocol {
+        "ssh" | "telnet" | "serial" | "rdp" => Ok(()),
+        _ => Err(AppError::BadRequest("unsupported protocol".into())),
+    }
+}
+
+pub fn validate_size(width: i64, height: i64) -> AppResult<()> {
+    if !(200..=8192).contains(&width)
+        || !(200..=8192).contains(&height)
+        || width * height > 16_777_216
+    {
+        return Err(AppError::BadRequest("invalid RDP screen size".into()));
+    }
+    Ok(())
+}
+
+pub fn rdp_target(
+    addr: &str,
+    port: &str,
+    username: &str,
+    profile: &RdpProfile,
+) -> AppResult<(u16, String, String)> {
+    validate_size(profile.width, profile.height)?;
+    let bad = || AppError::BadRequest("invalid RDP host, port, account or profile".into());
+    let port = port
+        .parse::<u16>()
+        .ok()
+        .filter(|p| *p != 0)
+        .ok_or_else(bad)?;
+    if !matches!(profile.scale.as_str(), "fit" | "original")
+        || addr.is_empty()
+        || addr.len() > 253
+        || (addr.parse::<std::net::IpAddr>().is_err()
+            && !addr.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && label
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+            }))
+        || username.len() > 512
+        || username.chars().any(char::is_control)
+        || profile.domain.len() > 255
+        || profile.domain.contains(['@', '\\', '/'])
+        || profile.domain.chars().any(char::is_control)
+    {
+        return Err(bad());
+    }
+    let mut domain = profile.domain.trim();
+    let mut user = username.trim();
+    if let Some((prefix, account)) = user.split_once('\\') {
+        if prefix.trim().is_empty()
+            || prefix.len() > 255
+            || prefix.contains(['@', '/'])
+            || account.contains(['\\', '@'])
+            || (!domain.is_empty() && !prefix.eq_ignore_ascii_case(domain))
+        {
+            return Err(bad());
+        }
+        domain = prefix.trim();
+        user = account.trim();
+    } else if let Some((account, suffix)) = user.split_once('@') {
+        if account.is_empty()
+            || suffix.is_empty()
+            || suffix.contains('@')
+            || (!domain.is_empty() && !suffix.eq_ignore_ascii_case(domain))
+        {
+            return Err(bad());
+        }
+        // FreeRDP 收到完整 UPN 时，不能再拼接独立域。
+        domain = "";
+    }
+    if user.is_empty() || user.contains('/') {
+        return Err(bad());
+    }
+    Ok((port, user.to_string(), domain.to_string()))
+}
+
+async fn save_profile(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    id: i64,
+    p: &RdpProfile,
+) -> AppResult<()> {
+    sqlx::query(
+        "INSERT OR REPLACE INTO rdp_profiles
+         (host_id,domain,width,height,scale,dynamic_resolution) VALUES (?,?,?,?,?,?)",
+    )
+    .bind(id)
+    .bind(&p.domain)
+    .bind(p.width)
+    .bind(p.height)
+    .bind(&p.scale)
+    .bind(p.dynamic_resolution)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+struct StoredProfile {
+    host_id: i64,
+    #[sqlx(flatten)]
+    profile: RdpProfile,
+}
+
+async fn profiles(pool: &DbPool) -> AppResult<std::collections::HashMap<i64, RdpProfile>> {
+    Ok(
+        sqlx::query_as::<_, StoredProfile>("SELECT * FROM rdp_profiles")
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .map(|p| (p.host_id, p.profile))
+            .collect(),
+    )
+}
+
+pub fn require_ssh(host: &Host) -> AppResult<()> {
+    if host.protocol != "ssh" {
+        return Err(AppError::BadRequest("SSH host required".into()));
+    }
+    Ok(())
+}
 
 /// 加密非空凭证；输入 None / 空串则保持 None
 fn enc_opt(key: &[u8; 32], v: Option<&str>) -> AppResult<Option<String>> {
@@ -30,8 +154,37 @@ pub fn decrypt_credentials(key: &[u8; 32], host: &mut Host) -> AppResult<()> {
     Ok(())
 }
 
-pub async fn create(pool: &DbPool, key: &[u8; 32], input: HostCreate) -> AppResult<Host> {
+pub async fn create(pool: &DbPool, key: &[u8; 32], mut input: HostCreate) -> AppResult<Host> {
     let protocol = input.protocol.as_deref().unwrap_or("ssh");
+    validate_protocol(protocol)?;
+    let profile = input.rdp_profile.unwrap_or_default();
+    if protocol == "rdp" {
+        if input.port.trim().is_empty() {
+            input.port = "3389".into();
+        }
+        rdp_target(&input.addr, &input.port, &input.username, &profile)?;
+        input.connect_command = None;
+        input.idle_send_interval = None;
+    } else if input.port.is_empty() && protocol != "serial" {
+        return Err(AppError::BadRequest("port required".into()));
+    }
+    if protocol != "ssh" {
+        input.private_key = None;
+        input.private_key_path = None;
+        input.key_passphrase = None;
+        input.keepalive_interval = None;
+        input.inactivity_timeout = None;
+        input.tmux_session = None;
+    }
+    if protocol != "serial" {
+        input.baud_rate = None;
+        input.data_bits = None;
+        input.stop_bits = None;
+        input.parity = None;
+        input.flow_control = None;
+    } else {
+        input.password = None;
+    }
 
     if input.name.trim().is_empty() || input.addr.trim().is_empty() {
         return Err(AppError::BadRequest("name/addr 不能为空".into()));
@@ -69,6 +222,7 @@ pub async fn create(pool: &DbPool, key: &[u8; 32], input: HostCreate) -> AppResu
     let pk_enc = enc_opt(key, input.private_key.as_deref())?;
     let pp_enc = enc_opt(key, input.key_passphrase.as_deref())?;
 
+    let mut tx = pool.begin().await?;
     let res = sqlx::query(
         r#"INSERT INTO hosts (gid, name, icon, color, addr, port, username, password, desc, private_key, private_key_path, key_passphrase, protocol, baud_rate, data_bits, stop_bits, parity, flow_control, keepalive_interval, inactivity_timeout, idle_send_interval, jump_host_id, connect_command, tmux_enabled, tmux_session, bastion)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
@@ -99,10 +253,14 @@ pub async fn create(pool: &DbPool, key: &[u8; 32], input: HostCreate) -> AppResu
     .bind(tmux_enabled)
     .bind(input.tmux_session.as_deref().filter(|s| !s.is_empty()))
     .bind(bastion)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-
-    get_by_id(pool, res.last_insert_rowid()).await
+    let id = res.last_insert_rowid();
+    if protocol == "rdp" {
+        save_profile(&mut tx, id, &profile).await?;
+    }
+    tx.commit().await?;
+    get_by_id(pool, id).await
 }
 
 /// 校验跳板机引用：必须存在、必须是 SSH 主机、不允许多级跳、不能指向自己
@@ -148,17 +306,27 @@ fn ensure_private_key_path(path: &str) -> AppResult<()> {
 }
 
 pub async fn get_by_id(pool: &DbPool, id: i64) -> AppResult<Host> {
-    let h = sqlx::query_as::<_, Host>("SELECT * FROM hosts WHERE id = ? AND is_del = 0")
+    let mut h = sqlx::query_as::<_, Host>("SELECT * FROM hosts WHERE id = ? AND is_del = 0")
         .bind(id)
         .fetch_optional(pool)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("host {id}")))?;
+    if h.protocol == "rdp" {
+        h.rdp_profile = Some(
+            sqlx::query_as::<_, RdpProfile>("SELECT * FROM rdp_profiles WHERE host_id=?")
+                .bind(id)
+                .fetch_optional(pool)
+                .await?
+                .unwrap_or_default(),
+        );
+    }
     Ok(h)
 }
 
 /// 获取并解密凭证（仅供 SSH/SFTP 内部使用，不要直接返回前端）
 pub async fn get_with_credentials(pool: &DbPool, key: &[u8; 32], id: i64) -> AppResult<Host> {
     let mut h = get_by_id(pool, id).await?;
+    require_ssh(&h)?;
     decrypt_credentials(key, &mut h)?;
     Ok(h)
 }
@@ -173,7 +341,7 @@ pub async fn update_password_only(
 ) -> AppResult<()> {
     let enc = crypto::encrypt(key, plain)?;
     let res = sqlx::query(
-        "UPDATE hosts SET password = ?, updated_at = datetime('now') WHERE id = ? AND is_del = 0",
+        "UPDATE hosts SET password = ?, updated_at = datetime('now') WHERE id = ? AND is_del = 0 AND protocol = 'ssh'",
     )
     .bind(enc)
     .bind(id)
@@ -195,7 +363,7 @@ pub async fn update_key_passphrase_only(
 ) -> AppResult<()> {
     let enc = crypto::encrypt(key, plain)?;
     let res = sqlx::query(
-        "UPDATE hosts SET key_passphrase = ?, updated_at = datetime('now') WHERE id = ? AND is_del = 0",
+        "UPDATE hosts SET key_passphrase = ?, updated_at = datetime('now') WHERE id = ? AND is_del = 0 AND protocol = 'ssh'",
     )
     .bind(enc)
     .bind(id)
@@ -208,7 +376,7 @@ pub async fn update_key_passphrase_only(
 }
 
 pub async fn list(pool: &DbPool, gid: Option<i64>) -> AppResult<Vec<Host>> {
-    let rows = match gid {
+    let mut rows = match gid {
         Some(g) => {
             sqlx::query_as::<_, Host>(
                 "SELECT * FROM hosts WHERE gid = ? AND is_del = 0 ORDER BY id ASC",
@@ -223,6 +391,14 @@ pub async fn list(pool: &DbPool, gid: Option<i64>) -> AppResult<Vec<Host>> {
                 .await?
         }
     };
+    if rows.iter().any(|h| h.protocol == "rdp") {
+        let mut loaded = profiles(pool).await?;
+        for h in &mut rows {
+            if h.protocol == "rdp" {
+                h.rdp_profile = Some(loaded.remove(&h.id).unwrap_or_default());
+            }
+        }
+    }
     Ok(rows)
 }
 
@@ -244,7 +420,7 @@ pub async fn list_with_group(
         WHERE h.is_del = 0
     "#;
     // base 为字面量 SQL，拼接的只有过滤条件占位符，值全部走 bind 参数
-    let rows = match gid {
+    let mut rows = match gid {
         Some(g) => {
             sqlx::query_as::<_, crate::models::HostWithGroup>(sqlx::AssertSqlSafe(format!(
                 "{base} AND h.gid = ? ORDER BY h.id ASC"
@@ -261,6 +437,14 @@ pub async fn list_with_group(
             .await?
         }
     };
+    if rows.iter().any(|h| h.protocol == "rdp") {
+        let mut loaded = profiles(pool).await?;
+        for h in &mut rows {
+            if h.protocol == "rdp" {
+                h.rdp_profile = Some(loaded.remove(&h.id).unwrap_or_default());
+            }
+        }
+    }
     Ok(rows)
 }
 
@@ -279,27 +463,56 @@ pub async fn update(pool: &DbPool, key: &[u8; 32], id: i64, input: HostUpdate) -
     let new_icon = input.icon;
     let new_color = input.color;
     let new_addr = input.addr.unwrap_or(cur.addr.clone());
-    let new_port = input.port.unwrap_or(cur.port.clone());
+    let new_protocol = input.protocol.unwrap_or_else(|| cur.protocol.clone());
+    validate_protocol(&new_protocol)?;
+    let switched = new_protocol != cur.protocol;
+    let new_port = input
+        .port
+        .filter(|s| new_protocol != "rdp" || !s.is_empty())
+        .unwrap_or_else(|| {
+            if switched {
+                match new_protocol.as_str() {
+                    "rdp" => "3389".into(),
+                    "ssh" => "22".into(),
+                    "telnet" => "23".into(),
+                    _ => String::new(),
+                }
+            } else {
+                cur.port.clone()
+            }
+        });
     let new_username = input.username.unwrap_or(cur.username.clone());
     let new_desc = input.desc;
 
     let new_password = match input.password {
         Some(p) if p.is_empty() => None,
         Some(p) => Some(crypto::encrypt(key, &p)?),
+        None if switched => None,
         None => cur.password.clone(),
     };
     let new_private_key = match input.private_key {
         Some(p) if p.is_empty() => None,
         Some(p) => Some(crypto::encrypt(key, &p)?),
+        None if switched => None,
         None => cur.private_key.clone(),
     };
     let new_private_key_path = input.private_key_path;
     let new_key_passphrase = match input.key_passphrase {
         Some(p) if p.is_empty() => None,
         Some(p) => Some(crypto::encrypt(key, &p)?),
+        None if switched => None,
         None => cur.key_passphrase.clone(),
     };
-    let new_protocol = input.protocol.unwrap_or(cur.protocol.clone());
+    let profile = input.rdp_profile.or(cur.rdp_profile).unwrap_or_default();
+    if new_protocol == "rdp" {
+        rdp_target(&new_addr, &new_port, &new_username, &profile)?;
+    }
+    let ssh = new_protocol == "ssh";
+    let serial = new_protocol == "serial";
+    let new_password = if serial { None } else { new_password };
+    let new_private_key = if ssh { new_private_key } else { None };
+    let new_private_key_path = if ssh { new_private_key_path } else { None };
+    let new_key_passphrase = if ssh { new_key_passphrase } else { None };
     let new_baud_rate = input.baud_rate.or(cur.baud_rate);
     let new_data_bits = input.data_bits.or(cur.data_bits);
     let new_stop_bits = input.stop_bits.or(cur.stop_bits);
@@ -344,7 +557,18 @@ pub async fn update(pool: &DbPool, key: &[u8; 32], id: i64, input: HostUpdate) -
         }
     }
 
-    sqlx::query(
+    let mut tx = pool.begin().await?;
+    if switched && cur.protocol == "ssh" {
+        let refs: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM hosts WHERE is_del=0 AND jump_host_id=?")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if refs != 0 {
+            return Err(AppError::Conflict("请先解除跳板机引用再切换协议".into()));
+        }
+    }
+    let result = sqlx::query(
         r#"UPDATE hosts
            SET gid = ?, name = ?, icon = ?, color = ?, addr = ?, port = ?, username = ?,
                password = ?, desc = ?, private_key = ?, private_key_path = ?, key_passphrase = ?,
@@ -352,7 +576,7 @@ pub async fn update(pool: &DbPool, key: &[u8; 32], id: i64, input: HostUpdate) -
                keepalive_interval = ?, inactivity_timeout = ?, idle_send_interval = ?,
                jump_host_id = ?, connect_command = ?, tmux_enabled = ?, tmux_session = ?, bastion = ?,
                updated_at = datetime('now')
-           WHERE id = ?"#,
+           WHERE id = ? AND is_del = 0 AND protocol = ?"#,
     )
     .bind(new_gid)
     .bind(&new_name)
@@ -367,27 +591,35 @@ pub async fn update(pool: &DbPool, key: &[u8; 32], id: i64, input: HostUpdate) -
     .bind(&new_private_key_path)
     .bind(&new_key_passphrase)
     .bind(&new_protocol)
-    .bind(new_baud_rate)
-    .bind(new_data_bits)
-    .bind(new_stop_bits)
-    .bind(&new_parity)
-    .bind(&new_flow_control)
-    .bind(new_keepalive_interval)
-    .bind(new_inactivity_timeout)
-    .bind(new_idle_send_interval)
+    .bind(if serial { new_baud_rate } else { None })
+    .bind(if serial { new_data_bits } else { None })
+    .bind(if serial { new_stop_bits } else { None })
+    .bind(if serial { new_parity } else { None })
+    .bind(if serial { new_flow_control } else { None })
+    .bind(if ssh { new_keepalive_interval } else { None })
+    .bind(if ssh { new_inactivity_timeout } else { None })
+    .bind(if new_protocol != "rdp" { new_idle_send_interval } else { None })
     .bind(new_jump_host_id)
     // 双层 Option：None = 不修改；Some(None) = 清除；Some(Some(cmd)) = 设置
     .bind(match input.connect_command {
+        _ if new_protocol == "rdp" => None,
         Some(cmd) => cmd.filter(|s| !s.is_empty()),
         None => cur.connect_command.clone(),
     })
     .bind(new_tmux_enabled)
-    .bind(new_tmux_session)
+    .bind(if ssh { new_tmux_session } else { None })
     .bind(new_bastion)
     .bind(id)
-    .execute(pool)
+    .bind(&cur.protocol)
+    .execute(&mut *tx)
     .await?;
-
+    if result.rows_affected() != 1 {
+        return Err(AppError::Conflict("host changed, reload".into()));
+    }
+    if new_protocol == "rdp" {
+        save_profile(&mut tx, id, &profile).await?;
+    }
+    tx.commit().await?;
     get_by_id(pool, id).await
 }
 

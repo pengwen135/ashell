@@ -9,6 +9,7 @@ import {
   RiCollapseDiagonalLine,
   RiDeleteBinLine,
   RiDownloadLine,
+  RiComputerLine,
   RiEditLine,
   RiExpandDiagonalLine,
   RiFileCopyLine,
@@ -305,7 +306,7 @@ function renderPrefix({ option }: { option: TreeOption }) {
           verticalAlign: "middle",
         },
       })
-    : h(NIcon, { color, size: 16 }, { default: () => h(RiTerminalBoxLine) })
+    : h(NIcon, { color, size: 16 }, { default: () => h(node.protocol === "rdp" ? RiComputerLine : RiTerminalBoxLine) })
   // 有会话的主机:图标右下角叠状态点(绿=活连接/琥珀=连接中/红=错误/灰=已断开)
   const status = hostSessionStatus?.value.get(node.id)
   if (!status) return iconEl
@@ -561,6 +562,7 @@ async function moveHostToGid(host: Host, newGid: number) {
       desc: host.desc ?? null,
       private_key_path: host.private_key_path ?? null,
       protocol: host.protocol,
+      rdp_profile: host.rdp_profile,
       baud_rate: host.baud_rate ?? null,
       data_bits: host.data_bits ?? null,
       stop_bits: host.stop_bits ?? null,
@@ -847,9 +849,9 @@ const ctxMenuOptions = computed<DropdownOption[]>(() => {
   } else {
     opts.push(
       {
-        label: t("hosts.ctxMenu.openTerminal"),
+        label: node.protocol === "rdp" ? t("rdp.title") : t("hosts.ctxMenu.openTerminal"),
         key: "open",
-        icon: renderMenuIcon(RiTerminalBoxLine),
+        icon: renderMenuIcon(node.protocol === "rdp" ? RiComputerLine : RiTerminalBoxLine),
       },
       {
         label: t("hosts.ctxMenu.newSession"),
@@ -1031,6 +1033,8 @@ async function copyHost(node: HostNode) {
   try {
     await store.addHost({
       gid: host.gid,
+      protocol: host.protocol ?? "ssh",
+      rdp_profile: host.rdp_profile,
       name: t("hosts.message.copiedName", { name: host.name }),
       addr: host.addr,
       port: host.port,

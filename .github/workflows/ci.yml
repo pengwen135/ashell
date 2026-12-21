@@ -16,6 +16,107 @@ permissions:
   contents: read
 
 jobs:
+  rdp-arm64:
+    name: RDP native Windows ARM64
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.1'
+          architecture: arm64
+          cache: false
+      - name: Native cgo tests, clean IPC and NSIS resources
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = "$env:RUNNER_TEMP/rdp-stage"
+          python scripts/rdp-build.py helper --work "$env:RUNNER_TEMP/rdp-sdk" --stage $stage
+          if ($LASTEXITCODE) { throw 'ARM64 build or tests failed' }
+          python scripts/rdp-stage.py desktop $stage --target aarch64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'ARM64 staging failed' }
+          python scripts/rdp-arm64-test.py $stage
+
+      # Reuse the real ARM64 stage. This also compiles Windows-only tests,
+      # DirectComposition and shared surfaces without requiring a GPU.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          targets: aarch64-pc-windows-msvc
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          key: rdp-win-arm64
+      - name: Test Windows desktop IPC against the staged private provider
+        shell: pwsh
+        env:
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force src-tauri/resources/agent/skills/ashell-cli | Out-Null
+          Copy-Item skills/ashell-cli/SKILL.md src-tauri/resources/agent/skills/ashell-cli/
+          # Only the unrelated AI sidecar is a placeholder, as in the Linux Rust job.
+          New-Item -ItemType File src-tauri/binaries/app-ai-aarch64-pc-windows-msvc.exe | Out-Null
+          $env:TAURI_CONFIG = Get-Content -Raw src-tauri/tauri.rdp.generated.json
+          $env:ASHELL_RDP_TEST_STAGE = (Resolve-Path "$env:RUNNER_TEMP/rdp-stage").Path
+          $case = 'service::rdp::tests::windows::runtime::rdp_runtime_extracted_bundle'
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --target aarch64-pc-windows-msvc --lib -- --ignored --exact $case --format pretty |
+            Tee-Object -Variable result
+          if ($LASTEXITCODE -or $result -notcontains "test $case ... ok") { throw 'Windows IPC stage test failed or missing' }
+
+  rdp-macos:
+    name: RDP macOS filesystem and server checks
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          key: rdp-macos-server
+      - name: Compile macOS directory traversal and tests without desktop bundling
+        working-directory: src-tauri
+        run: cargo check --locked --no-default-features --features server --lib --tests
+
+  rdp:
+    name: RDP locked Web and Linux helper
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          # Native .ts imports and node:module stripTypeScriptTypes, no npm loader.
+          node-version: 24
+      - name: RDP frontend unit tests
+        run: node --test "src/utils/__tests__/rdp*.test.mjs"
+      - name: RDP container assertions and desktop resource paths
+        run: |
+          python3 scripts/rdp-container-test.py -v
+          python3 scripts/rdp-ci-layout.py -v
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.1'
+          cache: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          targets: wasm32-unknown-unknown
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build patchelf pkg-config
+      - run: |
+          python3 scripts/rdp-build.py wasm --work "$RUNNER_TEMP/rdp-web"
+          python3 scripts/rdp-stage.py wasm public
+          cargo test --locked --manifest-path crates/rdp-renderer/Cargo.toml
+          cargo test --locked --manifest-path crates/rdp-web/Cargo.toml
+          python3 scripts/rdp-build.py helper --work "$RUNNER_TEMP/rdp-sdk" --stage "$RUNNER_TEMP/rdp-stage"
+          python3 scripts/rdp-stage.py desktop "$RUNNER_TEMP/rdp-stage" --target x86_64-unknown-linux-gnu
+          git diff --exit-code -- crates/rdp-web/Cargo.lock crates/rdp-renderer/Cargo.lock
+
   frontend:
     name: 前端（lint + 类型检查 + 构建）
     runs-on: ubuntu-24.04
@@ -49,7 +150,7 @@ jobs:
       - name: install dependencies (ubuntu)
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libx11-dev libxext-dev patchelf xdg-utils
 
       - name: install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -77,6 +178,7 @@ jobs:
       # 产物被 .gitignore 忽略——本地有文件能跑，CI 检出后缺失会让任何 cargo
       # 命令失败（build.yml 打包时有同款复制步骤，检查阶段复制源文件即可）
       - name: 复制 SKILL.md（tauri-build 校验 resources 存在）
+        id: resources
         run: |
           mkdir -p src-tauri/resources/agent/skills/ashell-cli
           cp skills/ashell-cli/SKILL.md src-tauri/resources/agent/skills/ashell-cli/SKILL.md
@@ -103,6 +205,18 @@ jobs:
       - name: server 目标 clippy
         run: cargo clippy --no-default-features --features server --lib --bins -- -D warnings
         working-directory: src-tauri
+
+      # Also report the headless result when an unrelated style gate failed.
+      - name: RDP server tests without desktop features
+        if: ${{ !cancelled() && steps.resources.outcome == 'success' }}
+        working-directory: src-tauri
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --lib --no-default-features --features server -- service::rdp:: --format pretty \
+            | tee "$RUNNER_TEMP/rdp-server-tests.log"
+          grep -Fx 'test service::rdp::tests::rdp_headless_never_offers_native_renderer ... ok' \
+            "$RUNNER_TEMP/rdp-server-tests.log"
 
   sidecar:
     name: sidecar-ai（typecheck + test）

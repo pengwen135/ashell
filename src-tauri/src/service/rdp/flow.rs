@@ -1,0 +1,188 @@
+//! One in-flight frame per session across all renderers.
+#[derive(Clone, Copy)]
+pub(crate) struct Header {
+    pub epoch: u32,
+    pub seq: u32,
+    pub base: u32,
+    pub full: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Flow {
+    pub(super) cursor: Option<super::cursor::Cursor>,
+    epoch: Option<u32>,
+    last: Option<u32>,
+    pending: Option<u32>,
+    delivered: bool,
+    highest: u32,
+    refresh: bool,
+}
+
+impl Flow {
+    // Keep helper negotiation across a rebase, never the old overlay.
+    fn reset_cursor(&mut self) {
+        if let Some(cursor) = &mut self.cursor {
+            *cursor = Default::default();
+        }
+    }
+
+    pub fn reset(&mut self, advance_epoch: bool) {
+        self.reset_cursor();
+        if advance_epoch {
+            // The helper starts at epoch 1 and advances on resize and refresh,
+            // even if the old full frame is still in the pipe.
+            self.epoch = Some(self.epoch.unwrap_or(1).saturating_add(1));
+        }
+        self.pending = None;
+        self.last = None;
+        self.refresh = false;
+    }
+
+    pub fn waiting_for_full(&self) -> bool {
+        self.last.is_none() && self.pending.is_none()
+    }
+
+    pub fn caught_up(&self, seq: u32) -> bool {
+        self.last == Some(seq) && self.pending.is_none()
+    }
+
+    pub fn interactive(&self) -> bool {
+        self.last.is_some()
+    }
+
+    pub fn stale(&self, bytes: &[u8]) -> bool {
+        matches!(bytes.get(4..8), Some(epoch) if self.epoch.is_some_and(|min|
+            u32::from_le_bytes(epoch.try_into().unwrap()) < min))
+    }
+
+    pub fn offer_header(&mut self, frame: Header) -> bool {
+        if self.epoch.is_some_and(|e| frame.epoch < e) || frame.seq <= self.highest {
+            return false;
+        }
+        if self.pending.is_some() {
+            self.refresh = true;
+            return false;
+        }
+        if !frame.full
+            && (self.epoch != Some(frame.epoch)
+                || self.last != Some(frame.base)
+                || frame.seq != frame.base.wrapping_add(1))
+        {
+            self.last = None;
+            self.refresh = true;
+            return false;
+        }
+        if frame.full {
+            self.last = None;
+        }
+        if self.epoch.unwrap_or(1) != frame.epoch {
+            self.reset_cursor();
+        }
+        self.epoch = Some(frame.epoch);
+        self.highest = frame.seq;
+        self.pending = Some(frame.seq);
+        self.delivered = false;
+        true
+    }
+
+    pub fn needs_refresh(&mut self) -> bool {
+        self.pending.is_none() && std::mem::take(&mut self.refresh)
+    }
+
+    pub fn epoch(&self) -> Option<u32> {
+        self.epoch
+    }
+
+    pub fn pending(&self, seq: u32) -> bool {
+        self.pending == Some(seq)
+    }
+
+    pub fn delivered(&mut self, seq: u32) {
+        if self.pending == Some(seq) {
+            self.delivered = true;
+        }
+    }
+
+    pub fn ack(&mut self, seq: u32) -> bool {
+        if !self.delivered || self.pending != Some(seq) {
+            return false;
+        }
+        self.pending = None;
+        self.last = Some(seq);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn full(epoch: u32, seq: u32) -> Header {
+        Header {
+            epoch,
+            seq,
+            base: 0,
+            full: true,
+        }
+    }
+
+    #[test]
+    fn refresh_before_first_batch_and_late_delivery() {
+        let mut f = Flow::default();
+        f.reset(true);
+        f.reset(true);
+        assert!(f.stale(&[1, 0, 0, 0, 2, 0, 0, 0]));
+        assert!(!f.offer_header(full(2, 1)));
+        assert!(f.offer_header(full(3, 2)));
+        assert_eq!(f.epoch(), Some(3));
+        assert!(f.pending(2));
+        assert!(!f.ack(2));
+        f.reset(true);
+        f.delivered(2);
+        assert!(!f.ack(2));
+        assert!(!f.interactive());
+        assert!(f.offer_header(full(4, 3)));
+        f.delivered(3);
+        assert!(f.ack(3));
+        assert!(!f.ack(3));
+        assert!(f.interactive());
+    }
+
+    #[test]
+    fn stale_delta_cannot_enable_input_after_switch() {
+        let mut f = Flow::default();
+        assert!(f.offer_header(full(1, 1)));
+        f.delivered(1);
+        assert!(f.ack(1));
+        f.reset(true);
+        assert!(!f.offer_header(Header {
+            epoch: 2,
+            seq: 2,
+            base: 1,
+            full: false
+        }));
+        assert!(f.needs_refresh());
+        assert!(!f.interactive());
+        assert!(f.offer_header(full(3, 3)));
+        assert!(!f.offer_header(full(4, 4)));
+        assert!(!f.needs_refresh());
+        f.delivered(3);
+        assert!(f.ack(3));
+        assert!(f.needs_refresh());
+        assert!(!f.needs_refresh());
+    }
+
+    #[test]
+    fn resize_rejects_old_epoch_and_replayed_sequence() {
+        let mut f = Flow::default();
+        assert!(f.offer_header(full(5, 50)));
+        f.reset(true);
+        assert!(!f.offer_header(full(5, 51)));
+        assert!(!f.offer_header(full(6, 50)));
+        assert!(f.offer_header(full(6, 51)));
+        f.delivered(50);
+        assert!(!f.ack(51));
+        f.delivered(51);
+        assert!(f.ack(51));
+    }
+}

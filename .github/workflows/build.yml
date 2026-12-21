@@ -8,6 +8,7 @@ on:
 
 jobs:
   publish-tauri:
+    if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
     strategy:
@@ -30,8 +31,7 @@ jobs:
           - platform: macos-15-intel
             target: x86_64-apple-darwin
             args: "--target x86_64-apple-darwin"
-          # Windows x86_64（winpty 资源映射在 tauri.windows.conf.json 中对全部
-          # Windows 构建生效，无需按架构传覆盖配置）
+          # Windows x86_64 保留 winpty，ARM64 的 RDP 覆盖配置移除这两项。
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
             args: "--target x86_64-pc-windows-msvc"
@@ -50,7 +50,7 @@ jobs:
         if: startsWith(matrix.platform, 'ubuntu')
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libx11-dev libxext-dev patchelf xdg-utils ninja-build pkg-config
 
       - name: setup node
         uses: actions/setup-node@v4
@@ -61,10 +61,11 @@ jobs:
       - name: setup bun
         uses: oven-sh/setup-bun@v2
 
-      - name: install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      - name: install Rust and Wasm target
+        uses: dtolnay/rust-toolchain@master
         with:
-          targets: ${{ matrix.target }}
+          toolchain: 1.100.1
+          targets: ${{ matrix.target }},wasm32-unknown-unknown
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -72,7 +73,35 @@ jobs:
           workspaces: "./src-tauri -> target"
 
       - name: install frontend dependencies
-        run: npm install
+        run: npm ci
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: ${{ runner.os == 'Windows' && 'x64' || startsWith(matrix.target, 'aarch64') && 'arm64' || 'x64' }}
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.1'
+          architecture: ${{ startsWith(matrix.target, 'aarch64') && 'arm64' || 'x64' }}
+          cache: false
+      - name: Prepare checked RDP sidecar, libraries and Wasm
+        id: rdp
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            command -v ninja
+            command -v pkg-config
+          fi
+          python scripts/rdp-build.py wasm --work "$RUNNER_TEMP/rdp-web"
+          python scripts/rdp-stage.py wasm public
+          python scripts/rdp-build.py helper --work "$RUNNER_TEMP/rdp-sdk" --stage "$RUNNER_TEMP/rdp-stage"
+          python scripts/rdp-stage.py desktop "$RUNNER_TEMP/rdp-stage" --target "${{ matrix.target }}"
+          python -c "from pathlib import Path; print('config=' + Path('src-tauri/tauri.rdp.generated.json').resolve().as_posix())" >> "$GITHUB_OUTPUT"
+
+      - name: Bind Windows x64 desktop to the staged Helper
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: python scripts/rdp-portable.py prepare
 
       - name: install sidecar dependencies
         run: cd sidecar-ai && npm install
@@ -131,12 +160,27 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "${{ github.ref_name }}"
-          releaseBody: ${{ steps.release_notes.outputs.body || 'See assets to download and install.' }}
+          releaseBody: |
+            macOS 未经 Developer ID 签名和公证验证。
+            ${{ steps.release_notes.outputs.body || 'See assets to download and install.' }}
           releaseDraft: false
           # beta/rc 等预发布 tag（含连字符）→ release 标记 prerelease：
           # GitHub 的 /releases/latest/ 排除预发布版本，稳定用户的自动更新不会被引到 beta
           prerelease: ${{ contains(github.ref_name, '-') }}
-          args: ${{ matrix.args }}
+          args: ${{ matrix.args }} --config "${{ steps.rdp.outputs.config }}"
+
+      - name: Verify ARM64 NSIS updater signature file
+        if: matrix.target == 'aarch64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          $nsis = "src-tauri/target/${{ matrix.target }}/release/bundle/nsis"
+          $installers = @(Get-ChildItem -LiteralPath $nsis -Filter '*-setup.exe' -File)
+          if (!$installers.Count) { throw 'Missing ARM64 NSIS installer' }
+          foreach ($installer in $installers) {
+            if (!(Get-Item -LiteralPath "$($installer.FullName).sig" -ErrorAction Stop).Length) {
+              throw 'Missing ARM64 updater signature'
+            }
+          }
 
       # ashell-cli 不随桌面安装包/便携包分发（体积考虑），独立压缩包单独编译：
       # 原 beforeBuildCommand 的 npm run cli:build 已移除，这里显式构建一次
@@ -153,24 +197,26 @@ jobs:
       # 与 NSIS 安装包同一批构建产物；WebView2 运行时依赖系统自带的 Evergreen
       # （Win11 内置，Win10 缺失时需手动装），安装包会自动补装而便携包不会。
       # Linux 便携等价物是 AppImage（当前未启用），macOS 用 .app/DMG 即可。
-      - name: build portable archive (windows)
-        if: startsWith(matrix.platform, 'windows')
+      - name: build portable archive (Windows x64)
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        id: portable_x64
+        run: python scripts/rdp-portable.py package
+
+      - name: build portable archive (Windows ARM64)
+        if: matrix.target == 'aarch64-pc-windows-msvc'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $dir = "src-tauri/target/${{ matrix.target }}/release"
           if (-not (Test-Path "$dir/ashell.exe")) { throw "ashell.exe not found in $dir" }
-          $arch = if ("${{ matrix.target }}".StartsWith("x86_64")) { "x64" } else { "arm64" }
+          $arch = "arm64"
           $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
           $zip = "AShell_${version}_windows_${arch}_portable.zip"
           $stage = "portable-staging/AShell"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "$dir\ashell.exe", "$dir\app-ai.exe", "$dir\OpenConsole.exe", "$dir\conpty.dll" -Destination $stage
-          if ($arch -eq "x64") {
-            # winpty 回退后端（老系统本地终端）随包；ARM64 无 winpty 上游
-            # 二进制，构建不含也不需要这两个文件
-            Copy-Item "$dir\winpty.dll", "$dir\winpty-agent.exe" -Destination $stage
-          }
+          python scripts/rdp-stage.py portable $stage
+          if ($LASTEXITCODE) { throw "RDP portable validation failed" }
           # SKILL.md 随包：NSIS 安装包经 resources 映射（tauri.windows.conf.json，
           # 平台配置对基础 bundle.resources 是整体替换、Map 须自含全部条目），
           # 便携包不走安装器，这里按 Resource 目录的相对布局显式补一份
@@ -179,6 +225,10 @@ jobs:
           $readme = (Get-Content .github/portable-readme.txt -Raw -Encoding utf8).Replace("{{VERSION}}", $version)
           Set-Content -Path "$stage/使用说明.txt" -Value $readme -Encoding utf8
           Compress-Archive -Path "portable-staging\AShell" -DestinationPath $zip -Force
+          $extract = Join-Path $env:RUNNER_TEMP "portable-check"
+          Expand-Archive -LiteralPath $zip -DestinationPath $extract
+          python scripts/rdp-stage.py check "$extract/AShell"
+          if ($LASTEXITCODE) { throw "Extracted RDP helper failed" }
           "PORTABLE_ZIP=$zip" >> $env:GITHUB_ENV
 
       - name: upload portable archive (artifact)
@@ -194,7 +244,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
-        run: gh release upload "$env:GITHUB_REF_NAME" "$env:PORTABLE_ZIP" --clobber
+        run: |
+          $zip = if ($env:PORTABLE_ZIP) { $env:PORTABLE_ZIP } else { "${{ steps.portable_x64.outputs.zip }}" }
+          gh release upload "$env:GITHUB_REF_NAME" "$zip" --clobber
 
       # ashell-cli 独立压缩包（只含二进制 + 简要说明）：给不装桌面端、只想要
       # Agent 命令行 / MCP 服务端的用户，与安装包里的 sidecar 是同一个产物
@@ -287,6 +339,6 @@ jobs:
             gh release create "$GITHUB_REF_NAME" \
               --title "$GITHUB_REF_NAME" \
               $pre_flag \
-              --notes "$RELEASE_NOTES" || true
+              --notes "macOS 未经 Developer ID 签名和公证验证。$RELEASE_NOTES" || true
           fi
           gh release upload "$GITHUB_REF_NAME" "$CLI_ARCHIVE" "$CLI_RAW" --clobber

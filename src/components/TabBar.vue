@@ -4,6 +4,7 @@ import {
   RiArrowLeftRightLine,
   RiArrowUpDownLine,
   RiCloseLine,
+  RiComputerLine,
   RiDeleteBinLine,
   RiDownloadLine,
   RiEditLine,
@@ -401,7 +402,7 @@ const ctxMenuOptions = computed<DropdownOption[]>(() => {
   const hasOthers = total > 1
   const canCopyAddr = !!tab.hostInfo?.addr
 
-  return [
+  const options: DropdownOption[] = [
     {
       label: t('terminal.tabBar.reconnect'),
       key: 'reconnect',
@@ -510,6 +511,9 @@ const ctxMenuOptions = computed<DropdownOption[]>(() => {
       disabled: !hasOthers,
     },
   ]
+  return tab.kind === 'rdp'
+    ? options.filter(item => item.key !== 'copy-addr' && item.key !== 'export-session')
+    : options
 })
 
 async function copyToClipboard(text: string): Promise<boolean> {
@@ -749,11 +753,11 @@ onBeforeUnmount(() => {
             'is-dragging': dragIndex === idx,
             'is-renaming': renamingKey === tab.key,
             'bc-source':
-              broadcastStore.enabled &&
+              tab.kind !== 'rdp' && broadcastStore.enabled &&
               broadcastStore.targetKeys.size > 0 &&
               isBroadcastSource(tab.key),
             'bc-target':
-              broadcastStore.enabled && isBroadcastTarget(tab.key),
+              tab.kind !== 'rdp' && broadcastStore.enabled && isBroadcastTarget(tab.key),
           }"
           :style="
             tab.color
@@ -781,7 +785,8 @@ onBeforeUnmount(() => {
               :color="tab.color ?? 'var(--ashell-primary, #6d5ae8)'"
               class="tab-icon-default"
             >
-              <RiTerminalBoxLine />
+              <RiComputerLine v-if="tab.kind === 'rdp'" />
+              <RiTerminalBoxLine v-else />
             </NIcon>
             <span
               class="tab-status-dot"
@@ -802,7 +807,7 @@ onBeforeUnmount(() => {
           <span v-else class="tab-label">{{ tab.title }}</span>
           <NIcon
             v-if="
-              broadcastStore.enabled &&
+              tab.kind !== 'rdp' && broadcastStore.enabled &&
               broadcastStore.targetKeys.size > 0 &&
               (isBroadcastSource(tab.key) || isBroadcastTarget(tab.key))
             "

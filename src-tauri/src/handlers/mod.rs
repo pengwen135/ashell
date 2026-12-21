@@ -13,6 +13,7 @@ pub mod local;
 pub mod notify;
 pub mod op_password;
 pub mod phrase;
+pub mod rdp;
 pub mod serial;
 pub mod sftp;
 pub mod sysinfo;

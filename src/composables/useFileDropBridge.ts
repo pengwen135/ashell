@@ -91,6 +91,15 @@ export async function installCrossWindowPathDropTarget(): Promise<void> {
   )
 }
 
+// Keep native provenance out of the public CustomEvent detail. Neither an
+// internal path drag nor a call to __ashellFileDrop grants filesystem access.
+const osDrops = new WeakMap<Event, readonly string[]>()
+export function takeOsDrop(event: Event) {
+  const paths = osDrops.get(event)
+  osDrops.delete(event)
+  return paths
+}
+
 let installed = false
 
 /**
@@ -132,7 +141,11 @@ export function installFileDropBridge(): void {
       const p = event.payload
       if (p.type === "drop") {
         const { x, y } = toCssPoint(p.position.x, p.position.y)
-        window.__ashellFileDrop?.({ x, y, paths: p.paths })
+        const el = document.elementFromPoint(x, y)
+        if (!el || !p.paths.length) return
+        const drop = new CustomEvent(DROP_EVENT, { detail: { paths: p.paths }, bubbles: true })
+        osDrops.set(drop, Object.freeze([...p.paths]))
+        try { el.dispatchEvent(drop) } finally { osDrops.delete(drop) }
       } else if (p.type === "enter" || p.type === "over") {
         window.dispatchEvent(
           new CustomEvent(DRAG_OVER_EVENT, {

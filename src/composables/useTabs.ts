@@ -16,6 +16,7 @@ import { useTerminalProfilesStore } from "@/stores/terminalProfiles";
 import { useHostStore } from "@/stores/hosts";
 import { isTauri } from "@/utils/platform";
 import { useTerminalStore } from "@/stores/terminal";
+import { hostProtocol } from "@/utils/rdp";
 import { openTabInNewWindow } from "@/utils/newWindow";
 import { useHostsPin } from "@/composables/useHostsPin";
 import { recordRecentHost } from "@/composables/useRecentHosts";
@@ -112,7 +113,7 @@ function loadPersistedTabs(restoreTabs: boolean): PersistedTabs {
     }
     const tabs = parsed.tabs.filter(
       (t): t is PersistedTab =>
-        !!t && typeof t.key === "string" && typeof t.title === "string",
+        !!t && (t.kind === "local" || !!hostProtocol(t.kind)) && typeof t.key === "string" && typeof t.title === "string",
     );
     // 分屏布局：槽位 key 必须仍指向存在的 tab，否则降级为不分屏
     let split: PersistedSplit | null = null;
@@ -188,7 +189,15 @@ export function useTabs() {
   const hostsOpen = ref(false);
   const hostsPinned = useHostsPin();
 
-  const persisted = loadPersistedTabs(startupStore.restoreTabs);
+  const standalone = new URLSearchParams(window.location.search).get("newwin") === "1";
+  const persisted: PersistedTabs = standalone ? { tabs: [], activeKey: "" } : loadPersistedTabs(startupStore.restoreTabs);
+  const rdpRefs = new Map<string, {
+    canResume(): boolean; reopen(): void; reconnect(): void; disconnect(): void; move(): void; canClose(): boolean;
+  }>();
+  function setRdpRef(key: string, instance: unknown) {
+    if (instance) rdpRefs.set(key, instance as NonNullable<ReturnType<typeof rdpRefs.get>>);
+    else rdpRefs.delete(key);
+  }
 
   let tabSeq = persisted.tabs.reduce((max, t) => {
     const m = /^tab-(\d+)$/.exec(t.key);
@@ -198,7 +207,8 @@ export function useTabs() {
 
   const tabs = ref<TerminalTab[]>(
     persisted.tabs.map((t) => ({
-      ...t,
+      ...(t.kind === "rdp" ? { key: t.key, kind: t.kind, title: t.title, hostId: t.hostId,
+        hostKey: t.hostKey, icon: t.icon, color: t.color } : t),
       status: "closed",
     })),
   );
@@ -309,7 +319,7 @@ export function useTabs() {
   function autoConnectForSplit(key: string | null) {
     if (!key) return;
     const t = tabs.value.find((x) => x.key === key);
-    if (!t) return;
+    if (!t || t.kind === "rdp") return;
     const st = t.status ?? "closed";
     if (st === "connecting" || st === "connected") return;
     reconnectTab(key);
@@ -455,8 +465,37 @@ export function useTabs() {
    */
   const restoredTabKeys = new Set<string>(persisted.tabs.map((t) => t.key));
 
+  // Check the current host before mounting any restored remote view. An old
+  // SSH tab can now point at an RDP host after an edit or a backup restore.
+  const uncheckedTabs = ref(new Set(persisted.tabs.filter(t => t.kind !== "local").map(t => t.key)));
+  const checkingTabs = ref(true);
+  async function checkRestoredHosts() {
+    if (!uncheckedTabs.value.size) return;
+    checkingTabs.value = true;
+    try {
+      await hostStore.refresh();
+      for (const tab of tabs.value) {
+        if (!uncheckedTabs.value.has(tab.key) || tab.hostId == null) continue;
+        const host = hostStore.findHost(tab.hostId);
+        if (!host) continue;
+        const kind = hostProtocol(host.protocol);
+        if (!kind) continue;
+        tab.kind = kind;
+        tab.hostInfo = kind === "rdp" ? undefined : {
+          addr: host.addr, port: host.port, username: host.username,
+        };
+        uncheckedTabs.value.delete(tab.key);
+      }
+    } catch {
+      // Keep unverified entries inert and allow a manual retry.
+    } finally {
+      checkingTabs.value = false;
+    }
+  }
+
   let saveTimer: number | null = null;
   function persistTabs() {
+    if (standalone) return;
     if (typeof localStorage === "undefined") return;
     if (saveTimer !== null) window.clearTimeout(saveTimer);
     saveTimer = window.setTimeout(() => {
@@ -484,7 +523,7 @@ export function useTabs() {
             shell: t.shell ?? null,
             shellCommand: t.shellCommand ?? null,
             initialCwd: t.initialCwd ?? null,
-            hostInfo: t.hostInfo,
+            hostInfo: t.kind === "rdp" ? undefined : t.hostInfo,
           })),
           activeKey: activeTabKey.value,
           split: splitEnabled.value
@@ -526,7 +565,7 @@ export function useTabs() {
     tabs,
     (newTabs) => {
       broadcastStore.announceTabs(
-        newTabs.map((t) => ({
+        newTabs.filter((t) => t.kind !== "rdp").map((t) => ({
           key: t.key,
           title: t.title,
           kind: t.kind ?? "ssh",
@@ -560,7 +599,7 @@ export function useTabs() {
 
   const activeSftpTab = computed<TerminalTab | undefined>(() => {
     const t = activeTab.value;
-    if (!t || t.kind === "local" || t.kind === "telnet" || t.kind === "serial") return undefined;
+    if (!t || (t.kind ?? "ssh") !== "ssh") return undefined;
     if (t.hostId === undefined || !t.sid) return undefined;
     // ws 中断 / 网络掉线时 status 会被推为 closed/error，此时下游面板（SFTP/主机信息/转发/AI）
     // 调后端必失败，统一在这里把 activeSftpTab 视为不可用，按钮自动置灰、已打开的抽屉被
@@ -578,7 +617,7 @@ export function useTabs() {
   const activeAiTab = computed<TerminalTab | undefined>(() => {
     if (!startupStore.aiAssistantEnabled) return undefined;
     const t = activeTab.value;
-    if (!t || !t.sid) return undefined;
+    if (!t || t.kind === "rdp" || !t.sid) return undefined;
     return t.status === "connected" ? t : undefined;
   });
 
@@ -588,7 +627,7 @@ export function useTabs() {
    */
   const activeTerminalTab = computed<TerminalTab | undefined>(() => {
     const t = activeTab.value;
-    if (!t || !t.sid) return undefined;
+    if (!t || t.kind === "rdp" || !t.sid) return undefined;
     return t.status === "connected" ? t : undefined;
   });
 
@@ -606,12 +645,21 @@ export function useTabs() {
 
   function openHost(node: HostNode, forceNew = false) {
     if (node.type !== "host") return;
+    const kind = hostProtocol(node.protocol);
+    if (!kind) {
+      window.alert(i18n.global.t("rdp.protocol"));
+      return;
+    }
     // 记录最近连接（MRU）：快速连接面板默认列表用；会话恢复不走 openHost，不会误记
     recordRecentHost(node.id);
     if (!forceNew) {
-      const existing = tabs.value.find((t) => t.hostKey === node.key);
+      const matches = tabs.value.filter((t) => t.hostKey === node.key && (t.kind ?? "ssh") === kind);
+      const existing = kind === "rdp"
+        ? matches.find((t) => rdpRefs.get(t.key)?.canResume()) ?? matches[0]
+        : matches[0];
       if (existing) {
         activateTab(existing.key);
+        if (kind === "rdp") rdpRefs.get(existing.key)?.reopen();
         return;
       }
     }
@@ -620,8 +668,6 @@ export function useTabs() {
     const sameHostCount = tabs.value.filter((t) => t.hostKey === node.key).length;
     const title =
       sameHostCount > 0 ? `${node.label} (${sameHostCount + 1})` : node.label;
-    const protocol = node.protocol ?? "ssh";
-    const kind = protocol === "telnet" ? "telnet" : protocol === "serial" ? "serial" : "ssh";
     tabs.value.push({
       key,
       title,
@@ -697,6 +743,7 @@ export function useTabs() {
   }
 
   function closeTab(key: string) {
+    if (rdpRefs.get(key)?.canClose() === false) return;
     const idx = tabs.value.findIndex((t) => t.key === key);
     if (idx < 0) return;
     const t = tabs.value[idx];
@@ -707,6 +754,7 @@ export function useTabs() {
       void aiStore.killFor(t.sid);
     }
     tabs.value.splice(idx, 1);
+    uncheckedTabs.value.delete(key);
     sanitizeSplitSlots();
     if (activeTabKey.value === key) {
       const next = tabs.value[idx] ?? tabs.value[idx - 1];
@@ -749,6 +797,7 @@ export function useTabs() {
   }
 
   function reconnectTab(key: string) {
+    if (rdpRefs.has(key)) return rdpRefs.get(key)?.reconnect();
     const inst = terminalRefs.get(key);
     if (!inst) return;
     // 先清掉旧 sid，等 reconnect 后 sid-ready 帧再写回
@@ -761,6 +810,7 @@ export function useTabs() {
   }
 
   function disconnectTab(key: string) {
+    if (rdpRefs.has(key)) return rdpRefs.get(key)?.disconnect();
     const inst = terminalRefs.get(key);
     if (!inst) return;
     inst.disconnect();
@@ -787,6 +837,7 @@ export function useTabs() {
   }
 
   function duplicateTab(key: string) {
+    if (uncheckedTabs.value.has(key)) return;
     const t = tabs.value.find((x) => x.key === key);
     if (!t) return;
     if (t.kind === "local") {
@@ -794,25 +845,33 @@ export function useTabs() {
       return;
     }
     if (t.hostId === undefined || t.hostId === null || !t.hostKey) return;
-    // 拼一个最小可用的 HostNode 给 openHost(forceNew=true)
+    const current = findHostNode(hostStore.tree, t.hostId);
+    if (current) {
+      openHost(current, true);
+      return;
+    }
+    const saved = hostStore.findHost(t.hostId);
+    if (!saved) return;
     const node: HostNode = {
       type: "host",
       id: t.hostId,
       key: t.hostKey,
-      label: t.title.replace(/\s\(\d+\)$/, ""),
-      icon: t.icon ?? null,
-      color: t.color ?? null,
-      host: t.hostInfo?.addr ?? "",
-      port: t.hostInfo?.port ?? "22",
-      username: t.hostInfo?.username ?? "root",
-      protocol: t.kind === "telnet" ? "telnet" : t.kind === "serial" ? "serial" : "ssh",
+      label: saved.name,
+      icon: saved.icon ?? null,
+      color: saved.color ?? null,
+      host: saved.addr,
+      port: saved.port,
+      username: saved.username,
+      protocol: saved.protocol,
     };
     openHost(node, true);
   }
 
   function openInNewWindow(key: string) {
+    if (uncheckedTabs.value.has(key)) return;
     const t = tabs.value.find((x) => x.key === key);
     if (!t) return;
+    if (t.kind === "rdp") return rdpRefs.get(key)?.move();
     void openTabInNewWindow(t);
   }
 
@@ -853,6 +912,7 @@ export function useTabs() {
     const t = tabs.value.find((x) => x.key === tabKey);
     if (!t) return;
     t.status = status;
+    if (t.kind === "rdp") return;
     // 收到 ready：标记本 tab 建立过会话（断开关闭策略只对建立过的会话生效）
     if (status === "connected") {
       t.everConnected = true;
@@ -1169,8 +1229,12 @@ export function useTabs() {
     activeLocalTab,
     hasLocalTab,
     restoredTabKeys,
+    uncheckedTabs,
+    checkingTabs,
+    checkRestoredHosts,
     terminalRefs,
     aiAssistantRef,
+    setRdpRef,
     setTerminalRef,
     openHost,
     openLocal,

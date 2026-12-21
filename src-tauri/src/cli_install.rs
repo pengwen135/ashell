@@ -1,9 +1,8 @@
 //! CLI 一键安装：从 GitHub Release 下载与当前应用**同版本**的 ashell-cli 原始
 //! 二进制，落到 `~/.ashell/bin/` 下并赋予执行权限（Unix）。
 //!
-//! 资产由发布流程上传（build.yml 的 CLI 归档步骤额外上传原始二进制），命名与
-//! CLI 压缩包一致：`ashell-cli_{version}_{os}_{arch}[.exe]`。仅桌面形态暴露
-//! （浏览器 / server 形态没有本地文件系统）。
+//! 仅查找本 fork 的同版原始资产 `ashell-cli_{version}_{os}_{arch}[.exe]`。
+//! 仅发布便携 ZIP 时，桌面端会收到 CLI_RELEASE_UNAVAILABLE。
 
 use std::path::PathBuf;
 
@@ -29,7 +28,7 @@ fn bin_path() -> Result<PathBuf, String> {
         .join(format!("ashell-cli{ext}")))
 }
 
-/// 平台 → Release 资产命名段（与 build.yml 的 CLI 压缩包命名同一套）
+/// 平台 → Release 资产命名段
 fn asset_name() -> String {
     let version = env!("CARGO_PKG_VERSION");
     let (os, arch, ext) = match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -39,7 +38,7 @@ fn asset_name() -> String {
         ("linux", "aarch64") => ("linux", "arm64", ""),
         ("windows", "x86_64") => ("windows", "x64", ".exe"),
         ("windows", "aarch64") => ("windows", "arm64", ".exe"),
-        // 其余平台组合的兜底会在下载 404 时给出手动下载提示
+        // 其他平台沿用 Rust 平台名。
         _ => (
             std::env::consts::OS,
             std::env::consts::ARCH,
@@ -56,7 +55,6 @@ pub async fn check_cli_installed() -> Result<Option<String>, String> {
     Ok(path.is_file().then(|| path.to_string_lossy().into_owned()))
 }
 
-/// 下载并安装与本应用同版本的 ashell-cli，返回安装路径
 /// 下载进度事件：received 已收字节，total 总字节（Content-Length 缺失时为 null）
 #[derive(Clone, serde::Serialize)]
 struct DownloadProgress {
@@ -64,56 +62,108 @@ struct DownloadProgress {
     total: Option<u64>,
 }
 
+fn release_url() -> String {
+    let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+    format!("{}/releases/download/{tag}/{}", crate::FORK_URL, asset_name())
+}
+
+// 只接受 GitHub 的 HTTPS 资产分发地址，拒绝重定向到其他仓库。
+fn is_asset_redirect(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(
+            url.host_str(),
+            Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")
+        )
+}
+
+fn download_error(err: reqwest::Error) -> String {
+    // 资产重定向地址可能包含临时签名参数。
+    format!("下载失败：{}", err.without_url())
+}
+
 /// 下载并安装与本应用同版本的 ashell-cli，返回安装路径。
-/// 下载按流式读取，进度经 `cli-install-progress` 事件广播给前端进度条。
 #[tauri::command]
 pub async fn install_cli(app: tauri::AppHandle) -> Result<String, String> {
-    let asset = asset_name();
-    let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
-    let url = format!("https://github.com/vcqr/ashell/releases/download/{tag}/{asset}");
-
-    let resp = reqwest::get(&url)
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() <= 3 && is_asset_redirect(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .build()
+        .map_err(download_error)?;
+    let resp = client
+        .get(release_url())
+        .send()
         .await
-        .map_err(|e| format!("下载失败：{e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!(
-            "下载失败（HTTP {}）：Release 里没有 {asset}，请到 GitHub Release 页手动下载压缩包",
-            resp.status()
-        ));
+        .map_err(download_error)?;
+    install_response(resp, bin_path, |progress| {
+        let _ = app.emit("cli-install-progress", progress);
+    })
+    .await
+}
+
+async fn install_response(
+    mut resp: reqwest::Response,
+    destination: impl FnOnce() -> Result<PathBuf, String>,
+    progress: impl Fn(DownloadProgress),
+) -> Result<String, String> {
+    use reqwest::StatusCode;
+    use std::io::Write;
+
+    match resp.status() {
+        StatusCode::NOT_FOUND | StatusCode::GONE => return Err("CLI_RELEASE_UNAVAILABLE".into()),
+        StatusCode::OK => {}
+        status => return Err(format!("下载失败（HTTP {status}）")),
     }
     let total = resp.content_length();
-    let mut resp = resp;
-
-    let mut buf: Vec<u8> = Vec::with_capacity(total.unwrap_or(0) as usize + 1);
+    let mut buf = Vec::new();
     let mut received: u64 = 0;
     let mut last_emit: u64 = 0;
-    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("下载失败：{e}"))? {
+    while let Some(chunk) = resp.chunk().await.map_err(download_error)? {
         received += chunk.len() as u64;
         buf.extend_from_slice(&chunk);
         // 限流广播：每 256KB 或收尾时发一次，避免事件风暴
         if received - last_emit >= 256 * 1024 {
             last_emit = received;
-            let _ = app.emit("cli-install-progress", DownloadProgress { received, total });
+            progress(DownloadProgress { received, total });
         }
     }
-    let _ = app.emit("cli-install-progress", DownloadProgress { received, total });
     if buf.is_empty() {
         return Err("下载失败：响应为空".into());
     }
+    if total.is_some_and(|n| n != received) {
+        return Err("下载失败：响应不完整".into());
+    }
+    progress(DownloadProgress { received, total });
 
-    let path = bin_path()?;
+    // 下载完成后才访问安装目录。同目录临时文件写入和授权成功后再替换旧版。
+    let path = destination()?;
     let dir = path
         .parent()
         .ok_or_else(|| "无法确定安装目录".to_string())?;
     std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败：{e}"))?;
-    std::fs::write(&path, &buf).map_err(|e| format!("写入失败：{e}"))?;
+    let mut staged = tempfile::NamedTempFile::new_in(dir).map_err(|e| format!("写入失败：{e}"))?;
+    staged
+        .write_all(&buf)
+        .map_err(|e| format!("写入失败：{e}"))?;
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        staged
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o755))
             .map_err(|e| format!("设置执行权限失败：{e}"))?;
     }
+    staged
+        .persist(&path)
+        .map_err(|e| format!("安装失败：{}", e.error))?;
 
     log::info!(
         "ashell-cli installed: {} ({} bytes)",
@@ -262,7 +312,81 @@ pub async fn install_skill_to(app: tauri::AppHandle, dest_root: String) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::asset_name;
+    use super::{asset_name, install_response, is_asset_redirect, release_url};
+
+    #[test]
+    fn release_sources_match_fork_and_current_version() {
+        let fork = "https://github.com/pengwen135/ashell";
+        let version = env!("CARGO_PKG_VERSION");
+        assert!(asset_name().starts_with(&format!("ashell-cli_{version}_")));
+        assert_eq!(
+            release_url(),
+            format!("{fork}/releases/download/v{version}/{}", asset_name())
+        );
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(config["bundle"]["homepage"], fork);
+        let updater = &config["plugins"]["updater"];
+        assert_eq!(
+            updater["endpoints"],
+            serde_json::json!([format!("{fork}/releases/latest/download/latest.json")])
+        );
+        assert!(updater["pubkey"].as_str().is_some_and(|key| !key.is_empty()));
+    }
+
+    #[test]
+    fn redirects_are_limited_to_https_asset_hosts() {
+        for url in [
+            "https://release-assets.githubusercontent.com/asset",
+            "https://objects.githubusercontent.com/asset",
+        ] {
+            assert!(is_asset_redirect(&url.parse().unwrap()));
+        }
+        for url in [
+            "https://github.com/other/ashell/releases/download/v1/asset",
+            "http://release-assets.githubusercontent.com/asset",
+            "https://objects.githubusercontent.com.example.com/asset",
+            "https://objects.githubusercontent.com:8443/asset",
+        ] {
+            assert!(!is_asset_redirect(&url.parse().unwrap()));
+        }
+    }
+
+    fn response(status: u16, body: &'static str) -> reqwest::Response {
+        axum::http::Response::builder()
+            .status(status)
+            .body(body)
+            .unwrap()
+            .into()
+    }
+
+    #[tokio::test]
+    async fn only_missing_releases_report_unavailable_and_errors_keep_existing_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ashell-cli");
+        std::fs::write(&path, b"old").unwrap();
+        for status in [404, 410, 403, 429, 500, 302, 206, 200] {
+            let body = if status == 200 { "" } else { "error body" };
+            let err = install_response(response(status, body), || Ok(path.clone()), |_| {})
+                .await
+                .unwrap_err();
+            assert_eq!(err == "CLI_RELEASE_UNAVAILABLE", matches!(status, 404 | 410));
+            assert!(!err.contains("error body"));
+            assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_download_replaces_existing_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ashell-cli");
+        std::fs::write(&path, b"old").unwrap();
+        let installed = install_response(response(200, "new"), || Ok(path.clone()), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(installed, path.to_string_lossy());
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    }
 
     /// macOS arm64 构建上，资产名应与本平台匹配且不含扩展名
     #[test]

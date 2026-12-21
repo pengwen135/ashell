@@ -42,6 +42,7 @@ pub struct TmuxSession {
 /// 堡垒机拒绝：host_id 查库读 bastion 标记（与 SFTP 提权拒绝同理由）
 async fn ensure_not_bastion(pool: &DbPool, host_id: i64) -> AppResult<()> {
     let h = host::get_by_id(pool, host_id).await?;
+    host::require_ssh(&h)?;
     if h.bastion {
         return Err(AppError::BadRequest(
             "堡垒机会话不支持 tmux 会话管理：exec 落在网关菜单 shell 上，无法触达目标机".into(),

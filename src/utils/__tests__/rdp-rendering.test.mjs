@@ -1,0 +1,227 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import { fits, nativeRect, NativeSurface, validPresentation } from "../rdpNative.ts"
+import { bounded, gpuRenderer, webPaths } from "../rdpWeb.ts"
+
+const binding = { sid: "s", controlToken: "test", viewId: "v" }
+const rect = { x: 10, y: 20, width: 800, height: 600 }
+const tile = { x: 10, y: 20, width: 1, height: 1, codec: 0, bytes: Uint8Array.of(1,2,3,255) }
+const frame = { epoch: 1, seq: 2, full: false, parts: [tile, { ...tile, x: 11 }] }
+
+test("native geometry rejects clipping, hidden and non-finite rectangles", () => {
+  assert.ok(fits(rect, rect))
+  for (const change of [{ x: 9.9 }, { width: 0 }, { height: 601 }, { y: NaN }])
+    assert.equal(fits({ ...rect, ...change }, rect), false)
+})
+
+test("split at 125% DPI tolerates edge rounding but rejects a layout unit of clipping", () => {
+  const clip = { x: 395.6, y: 82.35, width: 464.4, height: 456.725 }
+  const picture = { x: 395.612518310546875, y: 93.025, width: 464.38751220703125, height: 435.3625 }
+  assert.ok(picture.x + picture.width > clip.x + clip.width)
+  assert.ok(fits(picture, clip))
+  assert.equal(fits({ ...picture, width: picture.width + 1 / 64 }, clip), false)
+})
+
+test("native fit keeps fractional CSS edges but rejects clipping and scrollbars", t => {
+  const clip = { x: 0, y: 87.75, width: 1040, height: 652.25 }
+  const viewport = { getBoundingClientRect: () => clip, clientWidth: 1040, offsetWidth: 1040,
+    clientHeight: 652, offsetHeight: 652 }
+  const box = { ...clip }
+  const picture = {
+    getBoundingClientRect: () => ({ ...box, left: box.x, top: box.y,
+      right: box.x + box.width, bottom: box.y + box.height }),
+    contains: hit => hit === picture,
+  }
+  const document = {
+    querySelectorAll: () => [],
+    elementFromPoint: (x, y) => Math.round(x) < 1040 && Math.round(y) < 740 ? picture : null,
+  }
+  Object.assign(globalThis, { innerWidth: 1040, innerHeight: 740, document })
+  t.after(() => {
+    delete globalThis.innerWidth
+    delete globalThis.innerHeight
+    delete globalThis.document
+  })
+  assert.deepEqual(nativeRect(picture, viewport), clip)
+  box.width += 0.125
+  assert.equal(nativeRect(picture, viewport), undefined)
+  box.width = clip.width
+  viewport.clientHeight -= 16
+  assert.equal(nativeRect(picture, viewport), undefined)
+  viewport.clientHeight = viewport.offsetHeight
+  viewport.clientWidth -= 16
+  assert.equal(nativeRect(picture, viewport), undefined)
+  viewport.clientWidth = viewport.offsetWidth
+  document.elementFromPoint = (x, y) => x === 1039 && y === 739 ? null : picture
+  assert.equal(nativeRect(picture, viewport), null)
+})
+
+test("only latest native revision wins and DPI does not scale CSS coordinates twice", async () => {
+  const layouts = [], modes = []
+  const surface = new NativeSurface({
+    async layout(value) { layouts.push(value); return true },
+    async detach() { return true },
+  }, mode => modes.push(mode))
+  void surface.place(binding, { ...rect, width: 300 }, 1)
+  await surface.place(binding, rect, 2)
+  await surface.place(binding, rect, 2)
+  assert.deepEqual(layouts, [{ ...binding, ...rect, visible: true, revision: 2 }])
+  await surface.place(binding, rect, 1.25)
+  assert.equal(layouts.at(-1).revision, 3)
+  assert.deepEqual(modes, ["switch", "native", "switch", "native"])
+  assert.equal(surface.active, true)
+  await surface.detach()
+  assert.equal(surface.reserved, false)
+})
+
+test("closing while native layout is pending fences its success and waits for detach", async () => {
+  const entered = Promise.withResolvers()
+  const finish = Promise.withResolvers()
+  const modes = []
+  const surface = new NativeSurface({
+    async layout() { entered.resolve(); return finish.promise },
+    async detach(value) { assert.deepEqual(value, binding); modes.push("detached"); return true },
+  }, mode => modes.push(mode))
+  void surface.place(binding, rect, 1)
+  await entered.promise
+  const stop = surface.detach()
+  assert.equal(surface.active, false)
+  assert.equal(surface.reserved, true)
+  finish.resolve(true)
+  await stop
+  assert.deepEqual(modes, ["switch", "switch", "detached", "web"])
+  assert.equal(surface.reserved, false)
+})
+
+test("unsupported native backend returns to web after detaching", async () => {
+  const events = []
+  const surface = new NativeSurface({
+    async layout() { return false },
+    async detach() { events.push("detach"); return true },
+  }, mode => events.push(mode))
+  await surface.place(binding, rect, 1)
+  assert.deepEqual(events.slice(-2), ["detach", "failed"])
+  assert.equal(surface.reserved, false)
+  assert.deepEqual(webPaths, ["WebGPU", "WebGL2", "Canvas 2D"])
+})
+
+test("GPU bridge uploads all slices before one present and retains the borrow until completion", async () => {
+  const calls = []
+  const finish = Promise.withResolvers()
+  const renderer = gpuRenderer("WebGPU", {
+    upload(...args) { calls.push(args) },
+    present() { calls.push("present"); return finish.promise },
+    lost() { return false },
+    free() { calls.push("free") },
+  }, () => assert.fail())
+  const submitting = renderer.render(frame, () => true)
+  renderer.dispose()
+  assert.deepEqual(calls, [[10,20,1,1,tile.bytes], [11,20,1,1,tile.bytes], "present"])
+  finish.resolve()
+  await submitting
+  renderer.dispose()
+  assert.equal(calls.length, 4)
+  assert.equal(calls[3], "free")
+})
+
+test("stale frames and interrupted uploads cannot present, lost devices reject", async () => {
+  let failed = false, presentations = 0
+  const renderer = gpuRenderer("WebGL2", {
+    upload() { if (failed) throw Error("upload") },
+    async present() { presentations++ },
+    lost() { return true },
+    free() {},
+  }, () => {})
+  try {
+    await renderer.render(frame, () => false)
+    failed = true
+    await assert.rejects(renderer.render(frame, () => true), /upload/)
+    assert.equal(presentations, 0)
+    failed = false
+    await assert.rejects(renderer.render(frame, () => true), /lost/)
+  } finally { renderer.dispose() }
+})
+
+test("late adapter creation is disposed after timeout", async () => {
+  const pending = Promise.withResolvers()
+  const released = []
+  await assert.rejects(bounded(pending.promise, 1, value => released.push(value)), /timeout/)
+  pending.resolve("late")
+  await pending.promise
+  assert.deepEqual(released, ["late"])
+})
+
+test("failed detach never announces canvas ownership", async () => {
+  for (const detach of [async () => false, async () => { throw Error("ipc") }]) {
+    const modes = []
+    const surface = new NativeSurface({ async layout() { return true }, detach }, mode => modes.push(mode))
+    await surface.place(binding, rect, 1)
+    await surface.detach()
+    assert.equal(modes.at(-1), "unsafe")
+    assert.equal(modes.includes("web"), false)
+  }
+})
+
+test("native recovery waits for a new epoch with a complete frame", () => {
+  const prior = { epoch: 5, seq: 10, synced: false }
+  const fresh = { epoch: 6, seq: 11, full: true, backend: "DX12" }
+  for (const change of [{ epoch: 5 }, { seq: 10 }, { epoch: 4 }, { full: false }, { epoch: Infinity }])
+    assert.equal(validPresentation({ ...fresh, ...change }, prior), false)
+  assert.equal(validPresentation(fresh, prior), true)
+  assert.equal(validPresentation({ ...fresh, full: false, seq: 12 }, { ...fresh, synced: true }), true)
+})
+
+test("only authority retirement fences a late detach failure, a queued layout cannot hide it",async()=>{
+  for(const retired of [true,false]){
+    const pending=Promise.withResolvers(),started=Promise.withResolvers()
+    const modes=[],layouts=[]
+    const surface=new NativeSurface({
+      async layout(value){layouts.push(value.controlToken);return true},
+      detach(){started.resolve();return pending.promise},
+    },mode=>modes.push(mode))
+    await surface.place(binding,rect,1)
+    void surface.detach()
+    await started.promise
+    if(retired){
+      surface.retire()
+      assert.equal(surface.reserved,false)
+    }
+    const next=surface.place(retired?{...binding,controlToken:"rotated"}:binding,rect,2)
+    pending.resolve(false)
+    await next
+    assert.deepEqual(layouts,retired?["test","rotated"]:["test"])
+    assert.equal(modes.at(-1),retired?"native":"unsafe")
+    assert.equal(surface.active,retired)
+    assert.equal(surface.reserved,true)
+    assert.equal(modes.includes("web"),false)
+  }
+})
+
+test("device loss interrupts a pending present and never notifies a retired surface", async () => {
+  for (const retired of [true, false]) {
+    const device = Promise.withResolvers()
+    const finish = Promise.withResolvers()
+    let losses = 0, frees = 0
+    const renderer = gpuRenderer("WebGPU", {
+      upload() {},
+      present() { return finish.promise },
+      lost() { return false },
+      free() { frees++ },
+    }, () => { losses++ }, device.promise)
+    try {
+      const pending = renderer.render(frame, () => true)
+      if (retired) renderer.dispose()
+      device.resolve()
+      await device.promise
+      assert.equal(losses, retired ? 0 : 1)
+      assert.equal(frees, 0)
+      finish.resolve()
+      if (retired) await pending
+      else {
+        await assert.rejects(pending, /lost/)
+        await assert.rejects(renderer.render(frame, () => true), /lost/)
+      }
+    } finally { renderer.dispose() }
+    assert.equal(frees, 1)
+  }
+})

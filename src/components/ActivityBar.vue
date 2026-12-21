@@ -80,6 +80,7 @@ function renderIcon(comp: unknown) {
   >
     <!-- 广播：点击展开配置 popover -->
     <NPopover
+      v-if="!tabs.some(tab => tab.key === activeKey && tab.kind === 'rdp')"
       trigger="click"
       placement="left-start"
       :show-arrow="false"

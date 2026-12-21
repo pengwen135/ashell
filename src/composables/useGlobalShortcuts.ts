@@ -48,6 +48,7 @@ export function useGlobalShortcuts(deps: GlobalShortcutDeps) {
   const keybindingStore = useKeybindingStore();
 
   function handleKeydown(e: KeyboardEvent) {
+    if (e.target instanceof Element && e.target.closest(".rdp-view")) return
     if (keybindingStore.recording) return;
 
     // ---- 面板快捷键（不受 tabShortcutsEnabled 门控） ----

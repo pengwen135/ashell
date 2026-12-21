@@ -24,6 +24,7 @@ let seq = 0
  * SSH 会话（sid）绑定到前端 tab，不跨窗口迁移——新窗口会建立自己的新连接。
  */
 export async function openTabInNewWindow(tab: TerminalTab): Promise<void> {
+  if (tab.kind === "rdp") return
   seq += 1
   const label = `ashell-win-${Date.now()}-${seq}`
 
@@ -239,4 +240,102 @@ export async function openHostInfoInNewWindow(opts: OpenHostInfoWindowOptions): 
   webview.once("tauri://error", (e) => {
     console.error("[ashell] failed to create hostinfo window:", e)
   })
+}
+
+// Only a rendezvous ID is public. Deliver the private channel name directly to
+// the newly created window. The session control credential stays in its owner.
+const rdpUuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/
+
+export function rdpRendezvous(search: string) {
+  const params = new URLSearchParams(search)
+  const id = params.get("rendezvous")
+  if (params.size !== 3 || params.get("newwin") !== "1" || params.get("kind") !== "rdp" ||
+      !id || !rdpUuid.test(id)) throw Error()
+  return id
+}
+
+export function openRdpWindow(title: string, connected: (port: BroadcastChannel, target: string) => void,
+  failed: () => void, desktopDirect = false) {
+  const rendezvous = crypto.randomUUID()
+  const name = crypto.randomUUID()
+  const url = new URL(location.pathname, location.href)
+  url.search = new URLSearchParams({ newwin: "1", kind: "rdp", rendezvous }).toString()
+  const hello = new BroadcastChannel(rendezvous)
+  const port = new BroadcastChannel(name)
+  let settled = false
+  let close = () => {}
+  function finish(ok: boolean, target = "") {
+    if (settled) return
+    settled = true
+    clearTimeout(timer)
+    hello.close()
+    if (ok) connected(port, target)
+    else {
+      port.close()
+      close()
+      failed()
+    }
+  }
+  const timer = window.setTimeout(() => finish(false), 12000)
+  port.onmessage = e => {
+    const target = e.data?.viewId
+    if (typeof target !== "string" || !rdpUuid.test(target) || target === name) return
+    if (desktopDirect && (!isTauri || target !== rendezvous)) { finish(false); return }
+    finish(true, target)
+  }
+  if (isTauri) {
+    void import("@tauri-apps/api/webviewWindow").then(({ WebviewWindow }) => {
+      if (settled) return
+      const child = new WebviewWindow("ashell-rdp-" + rendezvous, {
+        url: url.href, title, width: 1100, height: 760, center: true, dragDropEnabled: true,
+      })
+      close = () => { void child.close().catch(() => {}) }
+      void child.once("tauri://error", () => finish(false))
+      hello.onmessage = () => { void child.emitTo(child.label, "rdp-pair", name).catch(() => finish(false)) }
+    }).catch(() => finish(false))
+  } else {
+    const child = window.open(url.href, "_blank", "popup,width=1100,height=760")
+    if (!child) finish(false)
+    else {
+      close = () => child.close()
+      hello.onmessage = () => child.postMessage({ rendezvous, name }, location.origin)
+    }
+  }
+  return () => finish(false)
+}
+
+export async function pairRdpWindow(viewId: string, desktopDirect = false): Promise<BroadcastChannel> {
+  const rendezvous = rdpRendezvous(location.search)
+  if (!rdpUuid.test(viewId) || (desktopDirect && (!isTauri || viewId !== rendezvous))) throw Error()
+  const hello = new BroadcastChannel(rendezvous)
+  let cleanup: (() => void) | undefined
+  let resolve!: (value: string) => void
+  const channel = new Promise<string>(done => { resolve = done })
+  const timer = window.setTimeout(() => resolve(""), 10000)
+  try {
+    if (isTauri) {
+      const { getCurrentWebviewWindow } = await import("@tauri-apps/api/webviewWindow")
+      const self = getCurrentWebviewWindow()
+      if (self.label !== "ashell-rdp-" + rendezvous) throw Error()
+      cleanup = await self.listen<string>("rdp-pair", e => resolve(e.payload))
+    } else {
+      const listener = (e: MessageEvent) => {
+        if (e.origin === location.origin && window.opener && e.source === window.opener &&
+          e.data?.rendezvous === rendezvous) resolve(e.data.name)
+      }
+      window.addEventListener("message", listener)
+      cleanup = () => window.removeEventListener("message", listener)
+    }
+    hello.postMessage("ready")
+    const name = await channel
+    if (typeof name !== "string" || name === rendezvous || name === viewId || !rdpUuid.test(name)) throw Error()
+    if (!isTauri) window.opener = null
+    const port = new BroadcastChannel(name)
+    port.postMessage({ viewId })
+    return port
+  } finally {
+    clearTimeout(timer)
+    cleanup?.()
+    hello.close()
+  }
 }

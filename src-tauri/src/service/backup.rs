@@ -65,6 +65,8 @@ struct BackupFile {
 struct BackupData {
     groups: Vec<serde_json::Value>,
     hosts: Vec<serde_json::Value>,
+    #[serde(default)]
+    rdp_profiles: Vec<serde_json::Value>,
     ai_providers: Vec<serde_json::Value>,
     ai_engines: Vec<serde_json::Value>,
     app_settings: Vec<serde_json::Value>,
@@ -516,6 +518,7 @@ async fn build_backup_data(
     Ok(BackupData {
         groups: dump_table(pool, "groups").await?,
         hosts: dump_table(pool, "hosts").await?,
+        rdp_profiles: dump_table(pool, "rdp_profiles").await?,
         ai_providers: dump_table(pool, "ai_providers").await?,
         ai_engines: dump_table(pool, "ai_engines").await?,
         app_settings: dump_table(pool, "app_settings").await?,
@@ -524,6 +527,35 @@ async fn build_backup_data(
         command_history,
         frontend_prefs,
     })
+}
+
+async fn restore_hosts(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    data: &BackupData,
+) -> AppResult<()> {
+    for h in &data.hosts {
+        if let Some(protocol) = h.get("protocol") {
+            super::host::validate_protocol(protocol.as_str().unwrap_or(""))?;
+        }
+    }
+    sqlx::query("DELETE FROM rdp_profiles")
+        .execute(&mut **tx)
+        .await?;
+    restore_table_tx(tx, "hosts", &data.hosts).await?;
+    restore_table_tx(tx, "rdp_profiles", &data.rdp_profiles).await?;
+    sqlx::query(
+        "INSERT OR IGNORE INTO rdp_profiles(host_id) SELECT id FROM hosts WHERE protocol='rdp' AND is_del=0",
+    ).execute(&mut **tx).await?;
+    let invalid: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM rdp_profiles p LEFT JOIN hosts h ON p.host_id=h.id
+         WHERE h.id IS NULL OR h.is_del!=0 OR h.protocol!='rdp'",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if invalid != 0 {
+        return Err(AppError::BadRequest("invalid RDP profile owner".into()));
+    }
+    Ok(())
 }
 
 async fn restore_table_tx(
@@ -781,7 +813,7 @@ pub async fn restore_backup(
     let mut tx = pool.begin().await?;
 
     restore_table_tx(&mut tx, "groups", &data.groups).await?;
-    restore_table_tx(&mut tx, "hosts", &data.hosts).await?;
+    restore_hosts(&mut tx, &data).await?;
     restore_table_tx(&mut tx, "ai_providers", &data.ai_providers).await?;
     restore_table_tx(&mut tx, "ai_engines", &data.ai_engines).await?;
     restore_table_tx(&mut tx, "app_settings", &data.app_settings).await?;
@@ -813,7 +845,7 @@ pub async fn import_backup(
     let mut tx = pool.begin().await?;
 
     restore_table_tx(&mut tx, "groups", &data.groups).await?;
-    restore_table_tx(&mut tx, "hosts", &data.hosts).await?;
+    restore_hosts(&mut tx, &data).await?;
     restore_table_tx(&mut tx, "ai_providers", &data.ai_providers).await?;
     restore_table_tx(&mut tx, "ai_engines", &data.ai_engines).await?;
     restore_table_tx(&mut tx, "app_settings", &data.app_settings).await?;

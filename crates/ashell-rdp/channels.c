@@ -1,0 +1,297 @@
+//go:build cgo
+
+#include "native.h"
+#include "_cgo_export.h"
+#include <freerdp/event.h>
+#include <freerdp/channels/channels.h>
+#include <freerdp/settings.h>
+#include <freerdp/channels/rdpdr.h>
+
+enum { FORMAT_UNICODE_TEXT = 13 };
+
+static UINT display_caps(DispClientContext* d, UINT32 monitors, UINT32 a, UINT32 b)
+{
+    ash_session* s = d->custom;
+    EnterCriticalSection(&s->lock);
+    if (d == s->display)
+        s->max_area = monitors && d->SendMonitorLayout ? (UINT64)a*b : 0;
+    LeaveCriticalSection(&s->lock);
+    return CHANNEL_RC_OK;
+}
+
+int ash_layout(ash_session* s, int width, int height)
+{
+    DISPLAY_CONTROL_MONITOR_LAYOUT layout = { 0 };
+    layout.Flags = DISPLAY_CONTROL_MONITOR_PRIMARY;
+    layout.Width = (UINT32)width & ~1u;
+    layout.Height = (UINT32)height;
+    layout.PhysicalWidth = layout.Width * 254 / 960;
+    layout.PhysicalHeight = layout.Height * 254 / 960;
+    layout.DesktopScaleFactor = layout.DeviceScaleFactor = 100;
+    int ok = 0;
+    EnterCriticalSection(&s->lock);
+    if (s->display && s->display->SendMonitorLayout &&
+        (UINT64)layout.Width * layout.Height <= s->max_area)
+        ok = s->display->SendMonitorLayout(s->display, 1, &layout) == CHANNEL_RC_OK;
+    LeaveCriticalSection(&s->lock);
+    return ok;
+}
+
+void ash_clear_text(ash_session* s)
+{
+    volatile BYTE* p = s->text;
+    for (UINT32 i = 0; i < s->text_size; i++)
+        p[i] = 0;
+    free(s->text);
+    s->text = NULL;
+    s->text_size = 0;
+}
+
+static UINT announce(ash_session* s, BOOL initial)
+{
+    CLIPRDR_FORMAT format = { FORMAT_UNICODE_TEXT, NULL };
+    CLIPRDR_FORMAT_LIST list = { 0 };
+    list.common.msgType = CB_FORMAT_LIST;
+    if (s->to_remote && s->text && !goCancelled(s->token))
+    {
+        list.numFormats = 1;
+        list.formats = &format;
+    }
+    UINT rc = s->clip->ClientFormatList(s->clip, &list);
+    ash_files_announced(s, initial, rc);
+    return rc;
+}
+
+static UINT monitor_ready(CliprdrClientContext* c, const CLIPRDR_MONITOR_READY* ready)
+{
+    (void)ready;
+    ash_session* s = c->custom;
+    CLIPRDR_GENERAL_CAPABILITY_SET general = {
+        CB_CAPSTYPE_GENERAL, CB_CAPSTYPE_GENERAL_LEN, CB_CAPS_VERSION_2, CB_USE_LONG_FORMAT_NAMES
+    };
+    CLIPRDR_CAPABILITIES caps = { 0 };
+    caps.common.msgType = CB_CLIP_CAPS;
+    caps.cCapabilitiesSets = 1;
+    caps.capabilitySets = (CLIPRDR_CAPABILITY_SET*)&general;
+    EnterCriticalSection(&s->lock);
+    if (c != s->clip)
+    {
+        LeaveCriticalSection(&s->lock);
+        return CHANNEL_RC_OK;
+    }
+    ash_files_changed(s, NULL);
+    general.generalFlags |= ash_files_flags(s);
+    UINT rc = c->ClientCapabilities(c, &caps);
+    if (rc == CHANNEL_RC_OK && c == s->clip)
+    {
+        rc = announce(s, TRUE);
+        s->clip_ready = rc == CHANNEL_RC_OK;
+    }
+    LeaveCriticalSection(&s->lock);
+    return rc;
+}
+
+int ash_clipboard(ash_session* s, const uint8_t* data, size_t length)
+{
+    if (!data || length < 2 || length > 524290 || (length & 1))
+        return 0;
+    int ok = 0;
+    EnterCriticalSection(&s->lock);
+    if (s->to_remote && s->clip && s->clip_ready && !goCancelled(s->token))
+    {
+        BYTE* copy = malloc(length);
+        if (copy)
+        {
+            memcpy(copy, data, length);
+            ash_clear_text(s);
+            s->text = copy;
+            s->text_size = (UINT32)length;
+            s->superseded = s->requesting;
+            s->request_again = FALSE;
+            ash_files_changed(s, NULL);
+            ok = announce(s, FALSE) == CHANNEL_RC_OK;
+            if (!ok)
+                ash_clear_text(s);
+        }
+    }
+    LeaveCriticalSection(&s->lock);
+    return ok;
+}
+
+static UINT server_request(CliprdrClientContext* c, const CLIPRDR_FORMAT_DATA_REQUEST* req)
+{
+    ash_session* s = c->custom;
+    CLIPRDR_FORMAT_DATA_RESPONSE rsp = { 0 };
+    rsp.common.msgType = CB_FORMAT_DATA_RESPONSE;
+    rsp.common.msgFlags = CB_RESPONSE_FAIL;
+    rsp.requestedFormatData = (const BYTE*)"";
+    EnterCriticalSection(&s->lock);
+    if (c != s->clip || (!s->to_remote && !s->files.to) ||
+        (!goCancelled(s->token) && ash_files_requested(s, req->requestedFormatId)))
+    {
+        LeaveCriticalSection(&s->lock);
+        return CHANNEL_RC_OK;
+    }
+    if (s->to_remote && s->clip_ready && !goCancelled(s->token) &&
+        req->requestedFormatId == FORMAT_UNICODE_TEXT && s->text && c == s->clip)
+    {
+        rsp.common.msgFlags = CB_RESPONSE_OK;
+        rsp.common.dataLen = s->text_size;
+        rsp.requestedFormatData = s->text;
+    }
+    UINT rc = c->ClientFormatDataResponse(c, &rsp);
+    LeaveCriticalSection(&s->lock);
+    return rc;
+}
+
+static UINT request_text(ash_session* s)
+{
+    if (!s->from_remote || !s->clip || !s->clip_ready || goCancelled(s->token))
+        return CHANNEL_RC_OK;
+    CLIPRDR_FORMAT_DATA_REQUEST req = { 0 };
+    req.common.msgType = CB_FORMAT_DATA_REQUEST;
+    req.requestedFormatId = FORMAT_UNICODE_TEXT;
+    s->superseded = FALSE;
+    s->requesting = TRUE;
+    UINT rc = s->clip->ClientFormatDataRequest(s->clip, &req);
+    if (rc != CHANNEL_RC_OK)
+        s->requesting = FALSE;
+    return rc;
+}
+
+static UINT server_list(CliprdrClientContext* c, const CLIPRDR_FORMAT_LIST* list)
+{
+    ash_session* s = c->custom;
+    BOOL text = FALSE;
+    for (UINT32 i = 0; s->from_remote && !text && i < list->numFormats; i++)
+        if (list->formats[i].formatId == FORMAT_UNICODE_TEXT &&
+            ((!s->files.to && !s->files.from) || !list->formats[i].formatName || !*list->formats[i].formatName))
+            text = TRUE;
+    CLIPRDR_FORMAT_LIST_RESPONSE rsp = { 0 };
+    rsp.common.msgType = CB_FORMAT_LIST_RESPONSE;
+    rsp.common.msgFlags = CB_RESPONSE_OK;
+    EnterCriticalSection(&s->lock);
+    if (c != s->clip)
+    {
+        LeaveCriticalSection(&s->lock);
+        return CHANNEL_RC_OK;
+    }
+    ash_clear_text(s);
+    ash_files_changed(s, list);
+    pcCliprdrClientFormatListResponse ack = s->files.ack ? s->files.ack : c->ClientFormatListResponse;
+    UINT rc = ack(c, &rsp);
+    /* CLIPRDR responses have no request id. Discard the old response before
+       asking for a replacement if the owner changes mid-request. */
+    if (s->requesting || s->files.descriptor_wait)
+    {
+        s->superseded = TRUE;
+        s->request_again = text;
+    }
+    else if (text && rc == CHANNEL_RC_OK && c == s->clip)
+        rc = request_text(s);
+    LeaveCriticalSection(&s->lock);
+    return rc;
+}
+
+static UINT server_data(CliprdrClientContext* c, const CLIPRDR_FORMAT_DATA_RESPONSE* rsp)
+{
+    ash_session* s = c->custom;
+    UINT rc = CHANNEL_RC_OK;
+    EnterCriticalSection(&s->lock);
+    if (c == s->clip && ash_files_descriptor(s, rsp))
+    {
+        if (s->request_again)
+        {
+            s->request_again = FALSE;
+            rc = request_text(s);
+        }
+    }
+    else if (s->from_remote && s->clip_ready && s->requesting && c == s->clip && !goCancelled(s->token))
+    {
+        if (!s->superseded && rsp->common.msgFlags == CB_RESPONSE_OK &&
+            rsp->requestedFormatData && rsp->common.dataLen <= 524290)
+            goClipboard(s->token, (uint8_t*)rsp->requestedFormatData, rsp->common.dataLen);
+        s->requesting = s->superseded = FALSE;
+        if (s->request_again)
+        {
+            s->request_again = FALSE;
+            rc = request_text(s);
+        }
+    }
+    LeaveCriticalSection(&s->lock);
+    return rc;
+}
+
+static void channel_up(void* ctx, const ChannelConnectedEventArgs* e)
+{
+    ash_session* s = ctx;
+    if (!e->pInterface)
+        return;
+    EnterCriticalSection(&s->lock);
+    if (strcmp(e->name, DISP_DVC_CHANNEL_NAME) == 0)
+    {
+        s->max_area = 0;
+        s->display = e->pInterface;
+        s->display->custom = s;
+        s->display->DisplayControlCaps = display_caps;
+    }
+    else if (strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME) == 0 &&
+             freerdp_settings_get_bool(s->context.settings, FreeRDP_RedirectClipboard))
+    {
+        CliprdrClientContext* c = e->pInterface;
+        s->clip_ready = FALSE;
+        s->clip = c;
+        c->custom = s;
+        c->MonitorReady = monitor_ready;
+        c->ServerFormatList = server_list;
+        c->ServerFormatDataRequest = server_request;
+        c->ServerFormatDataResponse = server_data;
+        ash_files_bind(s);
+    }
+    LeaveCriticalSection(&s->lock);
+}
+
+static void channel_down(void* ctx, const ChannelDisconnectedEventArgs* e)
+{
+    ash_session* s = ctx;
+    EnterCriticalSection(&s->lock);
+    if (strcmp(e->name, DISP_DVC_CHANNEL_NAME) == 0)
+    {
+        s->display = NULL;
+        s->max_area = 0;
+    }
+    else if (strcmp(e->name, RDPDR_SVC_CHANNEL_NAME) == 0)
+    {
+        map_retire(&s->mapping, s->token, ASH_UNKNOWN);
+        s->drive_state = ASH_UNKNOWN;
+    }
+    else if (strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME) == 0 &&
+             (!e->pInterface || e->pInterface == s->clip))
+    {
+        ash_files_close(s);
+        s->clip = NULL;
+        s->clip_ready = s->requesting = s->superseded = s->request_again = FALSE;
+        ash_clear_text(s);
+    }
+    LeaveCriticalSection(&s->lock);
+}
+
+ash_capabilities ash_snapshot(ash_session* s)
+{
+    EnterCriticalSection(&s->lock);
+    ash_capabilities caps = {
+        .drive = s->drive_state,
+        .clip = !s->clip || !(s->to_remote || s->from_remote) ? ASH_UNKNOWN :
+                s->clip_ready ? ASH_ALLOWED : ASH_NEGOTIATING,
+        .display = !s->display ? ASH_UNKNOWN :
+                   s->max_area ? ASH_ALLOWED : ASH_NEGOTIATING,
+    };
+    LeaveCriticalSection(&s->lock);
+    return caps;
+}
+
+BOOL ash_subscribe(ash_session* s)
+{
+    return PubSub_SubscribeChannelConnected(s->context.pubSub, channel_up) >= 0 &&
+           PubSub_SubscribeChannelDisconnected(s->context.pubSub, channel_down) >= 0;
+}

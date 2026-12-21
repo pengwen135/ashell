@@ -28,6 +28,7 @@ import {
 } from "naive-ui"
 
 import { useI18n } from "vue-i18n"
+import { defaultProfile, parseAccount, validSize, hostProtocol } from "@/utils/rdp"
 import { uploadPrivateKey } from "@/utils/fileInterop"
 import { useHostStore } from "@/stores/hosts"
 import { useIconStore } from "@/stores/icons"
@@ -66,6 +67,7 @@ interface FormState {
   icon: string | null
   color: string
   desc: string
+  profile: ReturnType<typeof defaultProfile>
   protocol: HostProtocol
   baud_rate: number
   data_bits: number
@@ -91,7 +93,7 @@ function makeInitial(): FormState {
     gid: init?.gid ?? props.defaultGid ?? 0,
     name: init?.name ?? "",
     addr: init?.addr ?? "",
-    port: init?.port ?? "22",
+    port: init?.port ?? (init?.protocol === "rdp" ? "3389" : "22"),
     username: init?.username ?? "",
     password: "",
     private_key: "",
@@ -100,6 +102,7 @@ function makeInitial(): FormState {
     icon: init?.icon ?? "",
     color: init?.color ?? "",
     desc: init?.desc ?? "",
+    profile: { ...defaultProfile(), ...init?.rdp_profile },
     protocol: init?.protocol ?? "ssh",
     baud_rate: init?.baud_rate ?? 9600,
     data_bits: init?.data_bits ?? 8,
@@ -122,6 +125,8 @@ const form = reactive<FormState>(makeInitial())
 watch(
   () => [props.initial, props.defaultGid, props.mode] as const,
   () => {
+    switched.value = false
+    askPassword.value = initialAskPassword()
     Object.assign(form, makeInitial())
     passwordRevealed.value = false
     passwordVisible.value = false
@@ -230,6 +235,29 @@ const renderIconTag: SelectRenderTag = ({ option }) => {
   )
 }
 
+const isRdp = computed(() => form.protocol === "rdp")
+const switched = ref(false)
+function initialAskPassword() {
+  const host = props.initial
+  return props.mode === "edit" && host?.protocol === "rdp" &&
+    "has_password" in host && host.has_password === false
+}
+const askPassword = ref(initialAskPassword())
+
+function changeProtocol(value: unknown) {
+  const protocol = hostProtocol(value)
+  if (!protocol || form.protocol === protocol) return
+  switched.value = true
+  askPassword.value = passwordVisible.value = passwordRevealed.value = false
+  Object.assign(form, {
+    protocol, port: { ssh: "22", telnet: "23", rdp: "3389", serial: "" }[protocol],
+    password: "", private_key: "", private_key_path: "", key_passphrase: "",
+    username: "", profile: defaultProfile(), jump_host_id: null, bastion: false,
+    tmux_enabled: false, tmux_session: "", connect_command: "",
+    keepalive_interval: null, inactivity_timeout: null, idle_send_interval: null,
+  })
+}
+
 const isSerial = computed(() => form.protocol === "serial")
 const isSsh = computed(() => form.protocol === "ssh")
 
@@ -300,14 +328,20 @@ async function submit() {
     return
   }
 
+  if (!hostProtocol(form.protocol)) return message.error(t("rdp.protocol"))
+  const account = isRdp.value ? parseAccount(form.username, form.profile.domain) : null
+  if (isRdp.value && !account) return message.error(t("rdp.conflict"))
+  if (isRdp.value && !validSize(form.profile.width, form.profile.height)) return message.error(t("rdp.invalidSize"))
+  const rdp_profile = account ? { ...form.profile, domain: account.domain } : undefined
   if (props.mode === "create") {
     const payload: HostCreate = {
       gid: form.gid,
       name: form.name.trim(),
       addr: form.addr.trim(),
       port: form.port.trim(),
-      username: form.username.trim(),
-      password: emptyToNull(form.password),
+      username: account?.username ?? form.username.trim(),
+      rdp_profile,
+      password: askPassword.value ? null : emptyToNull(form.password),
       private_key: emptyToNull(form.private_key),
       private_key_path: emptyToNull(form.private_key_path),
       key_passphrase: emptyToNull(form.key_passphrase),
@@ -336,7 +370,8 @@ async function submit() {
       name: form.name.trim(),
       addr: form.addr.trim(),
       port: form.port.trim(),
-      username: form.username.trim(),
+      username: account?.username ?? form.username.trim(),
+      rdp_profile,
       icon: emptyToNull(form.icon),
       color: emptyToNull(form.color),
       desc: emptyToNull(form.desc),
@@ -357,7 +392,11 @@ async function submit() {
       tmux_enabled: isSsh.value && !form.bastion && form.tmux_enabled,
       tmux_session: emptyToNull(form.tmux_session),
     }
-    if (form.password.length > 0) payload.password = form.password
+    if (switched.value || form.password.length || (askPassword.value && !initialAskPassword())) payload.password = askPassword.value ? "" : form.password
+    if (switched.value) {
+      payload.private_key = ""
+      payload.key_passphrase = ""
+    }
     if (form.private_key.length > 0) payload.private_key = form.private_key
     payload.private_key_path = emptyToNull(form.private_key_path)
     // passphrase 与密码同语义：留空 = 不修改；有输入 = 更新
@@ -378,7 +417,7 @@ const revealTarget = ref<"password" | "private_key">("password")
 const passwordVisible = ref(false)
 const passwordRevealed = ref(false)
 
-const isEditableHost = computed(() => props.mode === "edit" && !!props.initial?.id)
+const isEditableHost = computed(() => props.mode === "edit" && !switched.value && !!props.initial?.id)
 
 async function startReveal(field: "password" | "private_key") {
   revealTarget.value = field
@@ -407,6 +446,7 @@ async function onOpPasswordVerified(password: string) {
   if (!props.initial?.id) return
   try {
     const result = await revealCredentials(props.initial.id, password)
+    if (!isEditableHost.value) return
     if (revealTarget.value === "password") {
       form.password = result.password ?? ""
       passwordRevealed.value = true
@@ -490,12 +530,13 @@ function onOpPasswordDone() {
 
         <NFormItem :label="t('hosts.form.protocol')" path="protocol">
           <NSelect
-            v-model:value="form.protocol"
-            :options="[
+            :value="form.protocol" :options="[
               { label: 'SSH', value: 'ssh' },
+              { label: t('rdp.title'), value: 'rdp' },
               { label: 'Telnet', value: 'telnet' },
               { label: t('hosts.form.protocolSerial'), value: 'serial' },
             ]"
+            @update:value="changeProtocol"
           />
         </NFormItem>
 
@@ -519,7 +560,19 @@ function onOpPasswordDone() {
                 <NInput v-model:value="form.username" :placeholder="t('hosts.form.usernamePlaceholder')" />
               </NFormItem>
 
-              <NFormItem :label="t('hosts.form.password')" path="password">
+              <template v-if="isRdp">
+                <NFormItem :label="t('rdp.domain')"><NInput v-model:value="form.profile.domain" /></NFormItem>
+                <NGrid :cols="2" :x-gap="12">
+                  <NGi><NFormItem :label="t('rdp.width')"><NInputNumber v-model:value="form.profile.width" :min="200" :max="8192" /></NFormItem></NGi>
+                  <NGi><NFormItem :label="t('rdp.height')"><NInputNumber v-model:value="form.profile.height" :min="200" :max="8192" /></NFormItem></NGi>
+                </NGrid>
+                <NFormItem :label="t('rdp.scale')">
+                  <NSelect v-model:value="form.profile.scale" :options="[{ label: t('rdp.fit'), value: 'fit' }, { label: t('rdp.original'), value: 'original' }]" />
+                </NFormItem>
+                <NFormItem :label="t('rdp.dynamic')"><NSwitch v-model:value="form.profile.dynamic_resolution" /></NFormItem>
+                <NFormItem :label="t('rdp.ask')"><NSwitch v-model:value="askPassword" /></NFormItem>
+              </template>
+              <NFormItem v-if="!askPassword" :label="t('hosts.form.password')" path="password">
                 <NInput
                   v-model:value="form.password"
                   :type="isEditableHost ? (passwordVisible ? 'text' : 'password') : 'password'"
@@ -806,6 +859,8 @@ function onOpPasswordDone() {
 <style scoped>
 .host-form {
   padding: 4px 2px 0;
+  max-height: 78vh;
+  overflow: auto;
 }
 .host-form-columns {
   display: flex;
@@ -882,5 +937,10 @@ function onOpPasswordDone() {
 }
 .eye-toggle:hover {
   color: inherit;
+}
+@media (max-width: 600px) {
+  .host-form-columns { display: block; }
+  .host-form-col:first-child { padding-right: 0; border-right: 0; }
+  .host-form-col:last-child { padding-left: 0; }
 }
 </style>

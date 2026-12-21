@@ -13,6 +13,7 @@ pub mod local_pty_winpty;
 pub mod notify;
 pub mod op_password;
 pub mod phrase;
+pub mod rdp;
 pub mod serial;
 pub mod sftp;
 pub mod sftp_backup;
@@ -35,4 +36,5 @@ use crate::models::DbPool;
 pub struct AppState {
     pub db: DbPool,
     pub config: Arc<AppConfig>,
+    pub desktop: bool,
 }

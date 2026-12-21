@@ -83,3 +83,7 @@ connect 同样默认复用该主机已有会话（探活后复用），传 fresh
   - 全局令牌定位是临时协作：桌面形态重启即失效；服务器 / serve 形态的 web-token 是长期凭据，
     不要当临时令牌发放。需要可观测让 agent 走 terminal-exec（屏幕可见）；exec 是静默通道
     （Agent 令牌需在创建时开启「允许终端复用」，默认关）。
+
+下载与反馈
+  https://github.com/pengwen135/ashell/releases
+  https://github.com/pengwen135/ashell/issues

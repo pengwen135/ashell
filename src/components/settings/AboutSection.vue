@@ -2,7 +2,6 @@
 import {
   RiBox3Line,
   RiDownloadCloudLine,
-  RiGitBranchLine,
   RiGithubLine,
   RiLoopLeftLine,
 } from "@remixicon/vue";
@@ -21,14 +20,11 @@ import { useI18n } from "vue-i18n";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
 import { openExternal, isTauri } from "@/utils/platform";
+import { FORK_URL, isForkLink } from "@/utils/forkRelease";
 import { useUpdater } from "@/composables/useUpdater";
 
 const { t } = useI18n();
 const message = useMessage();
-
-const GITHUB_URL = "https://github.com/vcqr/ashell";
-const GITEE_URL = "https://gitee.com/vcqr/ashell";
-const DOCKER_URL = "https://github.com/vcqr/ashell/pkgs/container/ashell-server";
 
 const version = ref<string>("");
 
@@ -45,7 +41,18 @@ const renderedReleaseNotes = computed(() => {
   if (!releaseBody.value) return "";
   try {
     const raw = marked.parse(releaseBody.value) as string;
-    return DOMPurify.sanitize(raw);
+    const fragment = DOMPurify.sanitize(raw, {
+      RETURN_DOM_FRAGMENT: true,
+      ALLOWED_TAGS: ["a", "p", "br", "ul", "ol", "li", "h1", "h2", "h3", "strong", "em", "code", "pre", "blockquote"],
+      ALLOWED_ATTR: ["href"],
+    });
+    if (!fragment) return "";
+    for (const link of fragment.querySelectorAll("a")) {
+      if (!isForkLink(link.href)) link.removeAttribute("href");
+    }
+    const container = document.createElement("div");
+    container.append(fragment);
+    return container.innerHTML;
   } catch {
     return "";
   }
@@ -77,8 +84,10 @@ function open(url: string) {
 
 async function handleCheck() {
   try {
-    const found = await checkForUpdates();
-    if (!found) {
+    const result = await checkForUpdates();
+    if (result === "unavailable") {
+      message.warning(t("settings.about.updateUnavailable"));
+    } else if (result === "current") {
       message.success(t("settings.about.upToDate"));
     }
   } catch (e) {
@@ -100,7 +109,7 @@ function handleReleaseNotesClick(e: MouseEvent) {
   const anchor = (e.target as HTMLElement)?.closest("a");
   if (anchor?.href) {
     e.preventDefault();
-    open(anchor.href);
+    if (isForkLink(anchor.href)) open(anchor.href);
   }
 }
 </script>
@@ -122,33 +131,25 @@ function handleReleaseNotesClick(e: MouseEvent) {
           version || t("settings.about.loadingVersion")
         }}</NDescriptionsItem>
         <NDescriptionsItem :label="t('settings.about.github')">
-          <NButton text type="primary" @click="open(GITHUB_URL)">
+          <NButton text type="primary" @click="open(FORK_URL)">
             <template #icon>
               <NIcon><RiGithubLine /></NIcon>
             </template>
-            {{ GITHUB_URL }}
-          </NButton>
-        </NDescriptionsItem>
-        <NDescriptionsItem :label="t('settings.about.gitee')">
-          <NButton text type="primary" @click="open(GITEE_URL)">
-            <template #icon>
-              <NIcon><RiGitBranchLine /></NIcon>
-            </template>
-            {{ GITEE_URL }}
+            {{ FORK_URL }}
           </NButton>
         </NDescriptionsItem>
         <NDescriptionsItem :label="t('settings.about.docker')">
-          <NButton text type="primary" @click="open(DOCKER_URL)">
+          <NButton text type="primary" @click="open(`${FORK_URL}/pkgs/container/ashell-server`)">
             <template #icon>
               <NIcon><RiBox3Line /></NIcon>
             </template>
-            {{ DOCKER_URL }}
+            {{ FORK_URL }}/pkgs/container/ashell-server
           </NButton>
         </NDescriptionsItem>
       </NDescriptions>
     </div>
 
-    <div class="settings-block update-card">
+    <div v-if="isTauri" class="settings-block update-card">
       <div class="update-area">
         <NButton
           size="small"
@@ -261,7 +262,15 @@ function handleReleaseNotesClick(e: MouseEvent) {
 }
 
 .settings-section :deep(.n-descriptions .n-button) {
+  max-width: 100%;
+  height: auto;
   font-size: calc(13px * var(--ashell-ui-font-scale, 1));
+}
+
+.settings-section :deep(.n-descriptions .n-button__content) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
 }
 
 .update-area {

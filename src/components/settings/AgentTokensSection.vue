@@ -17,6 +17,7 @@ import { useI18n } from "vue-i18n"
 import { ApiError } from "@/api/client"
 import { useHostStore } from "@/stores/hosts"
 import { getOpPasswordStatus } from "@/api/security"
+import { FORK_URL, isCliUnavailable } from "@/utils/forkRelease"
 import { isWeb, openExternal } from "@/utils/platform"
 import { pickTransferDir, saveTextFile } from "@/utils/fileInterop"
 import {
@@ -98,8 +99,7 @@ const cliPathAdded = ref(false)
 /** 下载进度百分比（Content-Length 缺失时为 null，进度条只转圈） */
 const cliProgress = ref<number | null>(null)
 let cliUnlisten: (() => void) | null = null
-/** 与本应用同版本的 Release 页：GitHub 直连失败时从这里手动下载 */
-const cliReleaseUrl = ref("https://github.com/vcqr/ashell/releases")
+const cliReleaseUrl = `${FORK_URL}/releases`
 /** 技能文档落盘路径（null = 未安装） */
 const skillGlobal = ref<string | null>(null)
 const skillInstalling = ref<"global" | "pick" | null>(null)
@@ -116,16 +116,10 @@ async function refreshCli() {
   } catch {
     /* 检测失败按未安装处理 */
   }
-  try {
-    const { getVersion } = await import("@tauri-apps/api/app")
-    cliReleaseUrl.value = `https://github.com/vcqr/ashell/releases/tag/v${await getVersion()}`
-  } catch {
-    cliReleaseUrl.value = "https://github.com/vcqr/ashell/releases"
-  }
 }
 
 function onManualDownload() {
-  openExternal(cliReleaseUrl.value)
+  openExternal(cliReleaseUrl)
 }
 
 async function onInstallSkillGlobal() {
@@ -180,7 +174,8 @@ async function onInstallCli() {
     cliPath.value = await installCli()
     message.success(t("settings.agentTokens.cliInstalled"))
   } catch (e) {
-    message.error(errMsg(e))
+    if (isCliUnavailable(e)) message.warning(t("settings.agentTokens.cliUnavailable"))
+    else message.error(errMsg(e))
   } finally {
     cliUnlisten?.()
     cliUnlisten = null

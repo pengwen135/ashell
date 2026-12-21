@@ -44,7 +44,7 @@ interface AggTab {
 
 const allTabs = computed<AggTab[]>(() =>
   store.getAllTabs(
-    props.tabs.map((t) => ({
+    props.tabs.filter((t) => t.kind !== "rdp").map((t) => ({
       key: t.key,
       title: t.title,
       kind: t.kind ?? "ssh",

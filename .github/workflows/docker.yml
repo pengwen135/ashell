@@ -5,7 +5,7 @@ name: docker
 # 产物标签：{version}、{major}.{minor}、latest
 # 与 scripts/build-server-image.sh 同一套产物流程：
 #   前端 dist + ashell-server / ashell-cli（musl 静态）+ sidecar app-ai（bun musl）
-# → 极简 COPY 镜像（docker/Dockerfile）
+# → 独立 musl Helper 构建 + 仅使用 docker/ 上下文的运行时镜像
 #
 # 使用发布的镜像（免本地交叉编译）：
 #   docker run -d -p 8090:8090 -v ~/.ashell:/data/.ashell ghcr.io/vcqr/ashell-server:latest
@@ -56,6 +56,11 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          targets: wasm32-unknown-unknown,${{ matrix.target }}
+      - run: python3 scripts/rdp-build.py wasm --work "$RUNNER_TEMP/rdp-web"
       - run: npm run build
 
       - name: 交叉编译 AI sidecar（bun 单文件）
@@ -72,10 +77,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools musl-dev cmake perl pkg-config
-      - name: 编译 ashell-server / ashell-cli（musl 静态）
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
@@ -98,6 +99,38 @@ jobs:
           rm -rf docker/dist && cp -R dist docker/dist
 
       - uses: docker/setup-buildx-action@v3
+      - name: Build native musl RDP helper and verify standalone Web payload
+        run: |
+          set -euo pipefail
+          bash scripts/rdp-docker.sh "${{ matrix.platform }}"
+          stage="$RUNNER_TEMP/ashell-web"
+          mkdir "$stage"
+          cp -R docker/rdp/. docker/ashell-server docker/ashell-cli docker/app-ai docker/dist "$stage/"
+          docker run --rm --network none -v "$stage:/app:ro" -v "$PWD/scripts/rdp-stage.py:/check/rdp-stage.py:ro" \
+            python:3.12-alpine3.22@sha256:a190708a2dec1bd18b1decb539f8e8f5407abaa9bf39cacda583f7f8c11db322 \
+            python /check/rdp-stage.py server /app
+          tar -C "$stage" -czf "ashell-web-${{ matrix.target }}.tar.gz" .
+      - name: Check headless image and extracted Web archive offline
+        timeout-minutes: 15
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          python3 scripts/rdp-container-test.py
+          extracted="$(mktemp -d "$RUNNER_TEMP/rdp-web.XXXXXXXX")"
+          tar -xzf "ashell-web-$TARGET.tar.gz" -C "$extracted"
+          chmod 755 "$extracted"
+          image="ashell-rdp-check:$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-${PLATFORM#linux/}"
+          docker buildx build --platform "$PLATFORM" --build-arg RDP=on \
+            --load --tag "$image" docker
+          trap 'docker --host=unix:///var/run/docker.sock image rm "$image" >/dev/null' EXIT
+          python3 scripts/rdp-container.py "$PLATFORM" "$image" "$extracted"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ashell-web-${{ matrix.target }}
+          path: ashell-web-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -107,6 +140,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: docker
+          build-args: RDP=on
           platforms: ${{ matrix.platform }}
           push: true
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true

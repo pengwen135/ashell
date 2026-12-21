@@ -1,0 +1,81 @@
+import assert from "node:assert/strict"
+
+// Mutate a verified numeric trace, never a socket or live WebView.
+export function rejectCursorMutations(lines,check,options){
+  function find(pattern,end=lines.length){
+    const i=lines.slice(0,end).findLastIndex(s=>pattern.test(s))
+    assert.ok(i>=0,"missing cursor mutation target")
+    return i
+  }
+  function reject(label,edit,flags=options){
+    const copy=lines.slice()
+    edit(copy)
+    assert.throws(()=>check(copy,flags),{code:"ERR_ASSERTION",message:/cursor /},label)
+    console.log("Rejected cursor",label)
+  }
+  const remove=(label,i)=>reject(label,t=>t.splice(i,1))
+  const change=(label,i,k,value)=>reject(label,t=>{
+    const row=t[i].split(" ")
+    row[k]=value
+    t[i]=row.join(" ")
+  })
+  const insert=(label,i,line)=>reject(label,t=>t.splice(i,0,line))
+  const swap=(label,i,j)=>reject(label,t=>{[t[i],t[j]]=[t[j],t[i]]})
+  const begin=find(/^JS 2 312 /)
+  const [, , ,epoch,r]=lines[begin].split(" ")
+  const receipt=find(new RegExp("^JS 2 212 "+epoch+" "+r+"$"),begin)
+  const fence=find(new RegExp("^C_FENCE [0-9]+ [0-9]+ 2 "+epoch+" "+r+" 0$"),receipt)
+  const [,id,serial]=lines[fence].split(" ")
+  const layout=find(new RegExp("^C_LAYOUT "+id+" "+serial+" 2 "+epoch+" "+r+" 1 0$"),fence)
+  const call=find(new RegExp("^C_CALL 1 2 2 "+r+" 1 0$"),layout)
+  const offer=find(/^JS 2 112 /,call)
+  const present=find(new RegExp("^C_PRESENT "+id+" 2 "+epoch+" [0-9]+ 1 1$"),offer)
+  const first=find(/^C_CALL 1 2 2 /,find(new RegExp("^BIND "+id+" ")))
+  const mainSerial=lines[find(/^C_LAYOUT [0-9]+ [0-9]+ 1 /,first)].split(" ")[2]
+  reject("silently disabled strict mode",()=>{},{...options,requireCursor:false})
+  remove("guest observer missing",find(/^JS 2 100 /))
+  change("extended first wire layout",first,5,1)
+  change("missing explicit null",call,5,2)
+  change("focused window",call,6,1)
+  change("non-null pointer",layout,7,1)
+  change("foreign WebView serial",layout,2,mainSerial)
+  change("foreign authority generation",layout,3,3)
+  change("inconsistent layout epoch",layout,4,0)
+  remove("production offer missing",present)
+  change("unsupported version",present,6,0)
+  change("delta used for negotiation",present,5,0)
+  remove("WebView offer missing",offer)
+  swap("layout before offer",offer,call)
+  swap("feedback before fence",receipt,fence)
+  remove("completion missing",fence)
+  change("foreign completion",fence,2,mainSerial)
+  change("hidden without focus",fence,6,1)
+  remove("feedback missing after refresh",receipt)
+  change("guest feedback to main",receipt,1,1)
+  change("other session feedback",find(/^JS 1 221 /),2,211)
+  change("stale revision",receipt,4,+r-1)
+  change("stale generation",receipt,2,211)
+  change("stale epoch",receipt,3,+epoch+1)
+  for(const code of [311,313]){
+    const start=lines.findIndex(s=>s.startsWith("JS 1 "+code+" "))
+    assert.ok(start>0,"missing main cursor checkpoint")
+    remove("main feedback generation "+code%10,find(new RegExp("^JS 1 "+(code-100)+" "),start))
+  }
+  insert("guest preview feedback",find(/^JS 2 61 1 1$/),"JS 2 211 "+epoch+" "+r)
+  insert("unowned layout extension",find(/^JS 2 61 1 1$/),"C_FOREIGN 2")
+  insert("return preview feedback",find(/^JS 1 61 1 1$/),"JS 1 212 "+epoch+" "+r)
+  insert("retired guest feedback",find(/^DESTROY 2$/),lines[receipt])
+  insert("destroyed guest feedback",find(/^DESTROY 2$/)+1,lines[receipt])
+  insert("late completion",find(/^DESTROY 2$/)+1,lines[fence])
+  insert("canvas cursor while native",begin,"JS 2 612 "+epoch+" 0")
+  insert("pixel violation",begin,"JS 2 999 12 0")
+  insert("invalid hideLocal",begin,"JS 2 999 15 0")
+  insert("local hide",begin,"JS 2 999 2 0")
+  insert("unexpected focus",begin,"C_FOCUS 2")
+  insert("extra pipe ACK",begin+1,"ACK 1 4294967295")
+  insert("extra WS ACK",begin+1,"JS 2 62 1 4294967295")
+  insert("extra shared frame",begin+1,"SHARED "+id+" "+epoch+" 4294967295 1 0 0")
+  insert("extra refresh during draw",fence,"C_REFRESH 1 0")
+  insert("extra refresh after feedback",begin+1,"C_REFRESH 1 0")
+  remove("missing quiet interval",begin)
+}

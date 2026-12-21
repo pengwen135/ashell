@@ -54,6 +54,9 @@ use crate::config::AppConfig;
 #[cfg(feature = "desktop")]
 use crate::service::AppState;
 
+#[cfg(feature = "desktop")]
+const FORK_URL: &str = "https://github.com/pengwen135/ashell";
+
 /// 暴露给前端的 API 信息
 #[derive(Debug, Clone, Serialize)]
 #[cfg(feature = "desktop")]
@@ -184,6 +187,8 @@ async fn start_api_server() -> anyhow::Result<ApiInfo> {
         .await
         .map_err(|e| anyhow::anyhow!("init db: {e}"))?;
 
+    crate::service::rdp::recover(&cfg.db_path);
+
     // 3) 绑定随机端口（127.0.0.1:0）
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let local_addr: SocketAddr = listener.local_addr()?;
@@ -198,8 +203,10 @@ async fn start_api_server() -> anyhow::Result<ApiInfo> {
     let state = AppState {
         db: pool,
         config: cfg_arc,
+        desktop: true,
     };
 
+    service::rdp::mapping::desktop::install(&state.db);
     let app = routers::build_router(state);
 
     let info = ApiInfo {
@@ -277,6 +284,11 @@ fn reattach_console_for_logging() {
 #[cfg(feature = "desktop")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    service::rdp::native::prepare_x11();
     #[cfg(windows)]
     reattach_console_for_logging();
     // 初始化日志
@@ -329,7 +341,18 @@ pub fn run() {
             // 退出策略下若仍有活动连接，交由前端弹窗确认（tray-quit-confirm 事件），
             // 仅在只剩主窗口时拦截——还有独立窗口时关主窗口并不退出应用。
             // 其余动态窗口（ashell-win/sftp/ai-*）不拦截，照常关闭。
+            #[cfg(any(
+                windows,
+                all(
+                    any(target_os = "linux", target_os = "macos"),
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            ))]
+            service::rdp::native::window_event(window.label(), event);
             match event {
+                tauri::WindowEvent::DragDrop(event) => {
+                    service::rdp::upload::drag_event(window, event);
+                }
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     if window.label() != "main" {
                         return;
@@ -347,12 +370,17 @@ pub fn run() {
                     }
                 }
                 tauri::WindowEvent::Destroyed => {
+                    service::rdp::save::window_destroyed(window.label());
+                    service::rdp::upload::window_destroyed(window.label());
+                    service::rdp::mapping::desktop::window_destroyed(window.label());
+                    service::rdp::file_clipboard::window_destroyed(window.label());
                     tray::remove_active_conns(window.label());
                 }
                 _ => {}
             }
         })
         .setup(|app| {
+            service::rdp::file_clipboard::install(app.handle());
             // 首启带目录参数（资源管理器右键「在 Ashell 中打开」）：
             // 存入 PENDING_DIR，等前端主窗口挂载后 launch_take_dir 领取
             #[cfg(windows)]
@@ -365,14 +393,11 @@ pub fn run() {
                 .version(Some(env!("CARGO_PKG_VERSION").to_string()))
                 .short_version(Some(env!("CARGO_PKG_VERSION").to_string()))
                 .copyright(Some("© 2026 vcqr. All rights reserved.".to_string()))
-                .credits(Some(
-                    "GitHub: https://github.com/vcqr/ashell\nGitee: https://gitee.com/vcqr/ashell"
-                        .to_string(),
-                ))
+                .credits(Some(format!("GitHub: {FORK_URL}")))
                 .authors(Some(vec![env!("CARGO_PKG_AUTHORS").to_string()]))
                 .comments(Some(env!("CARGO_PKG_DESCRIPTION").to_string()))
                 .license(Some(env!("CARGO_PKG_LICENSE").to_string()))
-                .website(Some(env!("CARGO_PKG_REPOSITORY").to_string()))
+                .website(Some(FORK_URL.to_string()))
                 .website_label(Some("GitHub".to_string()))
                 .icon(Some(icon))
                 .build();
@@ -436,6 +461,14 @@ pub fn run() {
                 // 关闭 WebView2 浏览器快捷键（仅 Windows 生效，其它平台无此机制）
                 #[cfg(windows)]
                 disable_browser_accelerators(&win);
+                #[cfg(any(
+                    windows,
+                    all(
+                        any(target_os = "linux", target_os = "macos"),
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    )
+                ))]
+                service::rdp::native::register(&win);
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                     if win.is_visible().ok() == Some(false) {
@@ -474,6 +507,21 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_api_info,
+            service::rdp::native::rdp_native_layout,
+            service::rdp::native::rdp_native_detach,
+            service::rdp::save::rdp_save_choose,
+            service::rdp::save::rdp_save_download,
+            service::rdp::save::rdp_save_cancel,
+            service::rdp::upload::rdp_upload_choose,
+            service::rdp::upload::rdp_upload_collect,
+            service::rdp::upload::rdp_upload_send,
+            service::rdp::upload::rdp_upload_release,
+            service::rdp::mapping::desktop::rdp_mapping_choose,
+            service::rdp::mapping::desktop::rdp_mapping_discard,
+            service::rdp::mapping::desktop::rdp_mapping_bind,
+            service::rdp::file_clipboard::desktop::rdp_file_clipboard_prepare,
+            service::rdp::file_clipboard::desktop::rdp_file_clipboard_commit,
+            service::rdp::file_clipboard::desktop::rdp_file_clipboard_cancel,
             commands::fonts::list_system_fonts,
             open_icons_dir,
             get_ai_dir,
@@ -545,10 +593,12 @@ pub fn run() {
                         api.prevent_exit();
                     } else {
                         // 应用退出时清理所有 sidecar 子进程，避免僵尸进程
+                        crate::service::rdp::shutdown();
                         sidecar::kill_all_sidecars();
                     }
                 }
                 tauri::RunEvent::Exit => {
+                    crate::service::rdp::shutdown();
                     sidecar::kill_all_sidecars();
                 }
                 // macOS：窗口最小化到托盘后点 Dock 图标恢复主窗口

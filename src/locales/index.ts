@@ -2,6 +2,8 @@ import { createI18n } from "vue-i18n"
 import type { Ref } from "vue"
 import { ref } from "vue"
 
+import zhCNRdp from "./zh-CN/rdp"
+import enUSRdp from "./en-US/rdp"
 import zhCNCommon from "./zh-CN/common"
 import zhCNApp from "./zh-CN/app"
 import zhCNSettings from "./zh-CN/settings"
@@ -37,6 +39,7 @@ const STORAGE_KEY = "ashell:locale"
 
 const messages = {
   "zh-CN": {
+    rdp: zhCNRdp,
     common: zhCNCommon,
     app: zhCNApp,
     settings: zhCNSettings,
@@ -52,6 +55,7 @@ const messages = {
     auth: zhCNAuth,
   },
   "en-US": {
+    rdp: enUSRdp,
     common: enUSCommon,
     app: enUSApp,
     settings: enUSSettings,

@@ -18,7 +18,7 @@ struct RequestMakeSpan;
 
 impl<B> MakeSpan<B> for RequestMakeSpan {
     fn make_span(&mut self, request: &axum::http::Request<B>) -> tracing::Span {
-        if cfg!(debug_assertions) {
+        if cfg!(debug_assertions) && !request.uri().path().starts_with("/api/rdp/") {
             tracing::info_span!(
                 "request",
                 method = %request.method(),
@@ -56,6 +56,34 @@ pub fn build_router(state: AppState) -> Router {
         )
         // Web 版登录（免鉴权）：校验访问令牌，签发 Bearer token
         .route("/api/auth/login", post(handlers::auth::login));
+
+    use handlers::rdp;
+    let rdp_routes = Router::new()
+        .route("/api/rdp/capabilities", get(rdp::capabilities))
+        .route("/api/rdp/sessions", post(rdp::create))
+        .route("/api/rdp/sessions/{sid}", axum::routing::delete(rdp::close))
+        .route("/api/rdp/sessions/{sid}/tickets", post(rdp::tickets))
+        .route("/api/rdp/sessions/{sid}/sharing", put(rdp::sharing))
+        .route("/api/rdp/sessions/{sid}/files", get(rdp::files))
+        .route(
+            "/api/rdp/sessions/{sid}/transfers",
+            get(rdp::tasks).post(rdp::start),
+        )
+        .route(
+            "/api/rdp/sessions/{sid}/transfers/{id}",
+            axum::routing::delete(rdp::cancel),
+        )
+        .route(
+            "/api/rdp/sessions/{sid}/transfers/{id}/content",
+            get(rdp::download).put(rdp::upload),
+        )
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(axum_mw::from_fn_with_state(state.clone(), auth_middleware))
+        .route("/api/rdp/stream", get(rdp::stream))
+        .layer(axum_mw::from_fn_with_state(
+            state.clone(),
+            crate::middleware::auth::rdp_boundary,
+        ));
 
     // 业务路由（需鉴权）
     let api = Router::new()
@@ -396,6 +424,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .merge(public)
         .merge(api)
+        .merge(rdp_routes)
         .merge(agent)
         .layer(cors::cors_layer())
         .layer(

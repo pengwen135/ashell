@@ -30,6 +30,28 @@ pub struct GroupUpdate {
     pub parent_id: Option<i64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct RdpProfile {
+    pub domain: String,
+    pub width: i64,
+    pub height: i64,
+    pub scale: String,
+    pub dynamic_resolution: bool,
+}
+
+impl Default for RdpProfile {
+    fn default() -> Self {
+        Self {
+            domain: String::new(),
+            width: 1280,
+            height: 720,
+            scale: "fit".into(),
+            dynamic_resolution: false,
+        }
+    }
+}
+
 /// 主机
 #[allow(non_snake_case)]
 #[derive(Debug, Default, sqlx::FromRow, Clone, Serialize, Deserialize)]
@@ -55,8 +77,11 @@ pub struct Host {
     /// 私钥 passphrase（数据库中以 AES-GCM 密文存储）；接口出参隐藏
     #[serde(skip_serializing)]
     pub key_passphrase: Option<String>,
-    /// 连接协议：ssh（默认）/ telnet / serial
+    /// 连接协议：ssh（默认）/ telnet / serial / rdp
     pub protocol: String,
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rdp_profile: Option<RdpProfile>,
     /// 串口波特率（仅 protocol=serial）
     pub baud_rate: Option<i64>,
     /// 串口数据位（仅 protocol=serial）
@@ -95,6 +120,7 @@ pub struct HostCreate {
     pub icon: Option<String>,
     pub color: Option<String>,
     pub addr: String,
+    #[serde(default)]
     pub port: String,
     pub username: String,
     pub password: Option<String>,
@@ -103,8 +129,9 @@ pub struct HostCreate {
     pub private_key_path: Option<String>,
     /// 私钥 passphrase（明文入参，落库前加密；空串按未设置处理）
     pub key_passphrase: Option<String>,
-    /// 连接协议：ssh（默认）/ telnet / serial
+    /// 连接协议：ssh（默认）/ telnet / serial / rdp
     pub protocol: Option<String>,
+    pub rdp_profile: Option<RdpProfile>,
     pub baud_rate: Option<i64>,
     pub data_bits: Option<i64>,
     pub stop_bits: Option<i64>,
@@ -142,6 +169,7 @@ pub struct HostUpdate {
     /// 与 password/private_key 同一套「空串即清除」语义
     pub key_passphrase: Option<String>,
     pub protocol: Option<String>,
+    pub rdp_profile: Option<RdpProfile>,
     pub baud_rate: Option<i64>,
     pub data_bits: Option<i64>,
     pub stop_bits: Option<i64>,
@@ -205,6 +233,9 @@ pub struct HostWithGroup {
     #[serde(skip_serializing)]
     pub key_passphrase: Option<String>,
     pub protocol: String,
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rdp_profile: Option<RdpProfile>,
     pub baud_rate: Option<i64>,
     pub data_bits: Option<i64>,
     pub stop_bits: Option<i64>,

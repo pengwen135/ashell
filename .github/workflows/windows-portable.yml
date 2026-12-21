@@ -1,0 +1,82 @@
+name: Windows x64 portable
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    if: github.repository == 'pengwen135/ashell' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      HUSKY: '0'
+      PYTHONUTF8: '1'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.1'
+          architecture: x64
+          cache: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          targets: x86_64-pc-windows-msvc,wasm32-unknown-unknown
+      - name: Check native toolchain and use repository winpty
+        run: |
+          $bin = (Resolve-Path src-tauri/resources/winpty/x86_64).Path
+          foreach ($file in 'winpty-agent.exe','winpty.dll','winpty.lib') {
+            Get-Item -LiteralPath (Join-Path $bin $file) -ErrorAction Stop
+          }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $bin
+          Get-Command nuget.exe, bun.exe, python.exe, go.exe -ErrorAction Stop
+          if ((rustc -vV) -notcontains "host: $env:TARGET") { throw 'MSVC host required' }
+          if (Test-Path src-tauri/target) { throw 'Fresh desktop target required' }
+          if ($env:RUNNER_TEMP -match '\s') { throw 'SDK needs a space-free workspace' }
+      - name: Check packaging contracts
+        run: python scripts/rdp-portable-test.py
+      - run: npm ci
+      - run: npm ci --prefix sidecar-ai
+      - name: Build locked Wasm and native SSPI helper
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python scripts/rdp-build.py wasm --work "$env:RUNNER_TEMP/rdp-web"
+          python scripts/rdp-stage.py wasm public
+          python scripts/rdp-build.py helper --work "$env:RUNNER_TEMP/rdp-sdk" --stage "$env:RUNNER_TEMP/rdp-stage"
+          python scripts/rdp-stage.py desktop "$env:RUNNER_TEMP/rdp-stage" --target $env:TARGET
+          python scripts/rdp-portable.py prepare
+      - name: Build unsigned Tauri release with embedded frontend
+        run: |
+          $config = (Resolve-Path src-tauri/tauri.rdp.generated.json).Path
+          npm run tauri -- build --ci --target $env:TARGET --config $config --features tauri/custom-protocol --no-bundle -- --locked
+      - name: Run pre-bundle checks explicitly and verify extracted ZIP
+        id: package
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          node scripts/sign-macos.mjs
+          python scripts/rdp-stage.py bundle --target $env:TARGET
+          python scripts/rdp-portable.py package
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.package.outputs.zip }}
+          archive: false
+          if-no-files-found: error

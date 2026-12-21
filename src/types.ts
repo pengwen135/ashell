@@ -24,7 +24,15 @@ export interface GroupUpdate {
 }
 
 /** 连接协议 */
-export type HostProtocol = 'ssh' | 'telnet' | 'serial'
+export interface RdpProfile {
+  domain: string
+  width: number
+  height: number
+  scale: 'fit' | 'original'
+  dynamic_resolution: boolean
+}
+
+export type HostProtocol = 'ssh' | 'telnet' | 'serial' | 'rdp'
 
 /** 主机（不含密文字段） */
 export interface Host {
@@ -43,7 +51,8 @@ export interface Host {
   private_key_path?: string | null
   /** 是否已配置私钥 passphrase（后端不回传内容，仅用于表单展示判断可省） */
   key_passphrase?: string | null
-  /** 连接协议：ssh（默认）/ telnet / serial */
+  rdp_profile?: RdpProfile
+  /** 连接协议：ssh（默认）/ telnet / serial / rdp */
   protocol: HostProtocol
   /** 串口波特率（仅 protocol=serial） */
   baud_rate?: number | null
@@ -95,6 +104,7 @@ export interface HostCreate {
   private_key_path?: string | null
   /** 私钥 passphrase（明文入参，后端加密落盘；空串按未设置处理） */
   key_passphrase?: string | null
+  rdp_profile?: RdpProfile
   protocol?: HostProtocol
   baud_rate?: number | null
   data_bits?: number | null
@@ -128,6 +138,7 @@ export interface HostUpdate {
   private_key_path?: string | null
   /** 私钥 passphrase（明文入参，后端加密落盘）；编辑表单仅在有输入时发送，缺省 = 不修改 */
   key_passphrase?: string | null
+  rdp_profile?: RdpProfile
   protocol?: HostProtocol
   baud_rate?: number | null
   data_bits?: number | null
@@ -237,7 +248,7 @@ export interface HostNode {
   color?: string | null
   desc?: string | null
   gid?: number
-  /** 连接协议：ssh / telnet / serial */
+  /** 连接协议：ssh / telnet / serial / rdp */
   protocol?: HostProtocol
   /** folder 节点附带的字段 */
   parentId?: number
@@ -250,7 +261,7 @@ export interface TerminalTab {
   key: string
   title: string
   /** tab 类型；省略视为 'ssh'（兼容旧持久化数据） */
-  kind?: 'ssh' | 'local' | 'telnet' | 'serial'
+  kind?: HostProtocol | 'local'
   /** 关联的主机 id（仅远程 tab 有） */
   hostId?: number
   /** 后端会话 id（来自 WebSocket 首帧 ready） */

@@ -5,6 +5,7 @@
 #   docker/ashell-server   musl 静态二进制
 #   docker/ashell-cli      Agent 命令行 / MCP 服务端（musl 静态二进制）
 #   docker/dist            前端构建产物
+#   docker/rdp             RDP=on 时提供的连接进程和私有运行库
 #   docker/Dockerfile      极简 COPY 式镜像
 #
 # 用法：
@@ -18,6 +19,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 TARGET="${TARGET:-aarch64-unknown-linux-musl}"
+RDP="${RDP:-off}"
+case "$RDP" in
+  on) python3 scripts/rdp-build.py wasm --work "${RDP_WORK:?set RDP_WORK outside the checkout}" ;;
+  off) ;;
+  *) echo "RDP must be on or off" >&2; exit 2 ;;
+esac
 
 echo "==> 1/5 前端构建（dist/）"
 npm run build
@@ -29,8 +36,8 @@ cd ..
 
 # sidecar（AI 引擎，bun 单文件可执行）同样交叉编译；musl 目标 alpine 直接可跑
 case "$TARGET" in
-  aarch64-unknown-linux-musl) BUN_TARGET="bun-linux-aarch64-musl" ;;
-  x86_64-unknown-linux-musl)  BUN_TARGET="bun-linux-x64-musl" ;;
+  aarch64-unknown-linux-musl) BUN_TARGET="bun-linux-aarch64-musl"; PLATFORM=linux/arm64 ;;
+  x86_64-unknown-linux-musl)  BUN_TARGET="bun-linux-x64-musl"; PLATFORM=linux/amd64 ;;
   *) echo "不支持的 TARGET: $TARGET"; exit 1 ;;
 esac
 echo "==> 3/5 交叉编译 sidecar（${BUN_TARGET}）"
@@ -43,9 +50,12 @@ cp "src-tauri/target/$TARGET/release/ashell-server" docker/ashell-server
 cp "src-tauri/target/$TARGET/release/ashell-cli" docker/ashell-cli
 rm -rf docker/dist
 cp -R dist docker/dist
+if [[ "$RDP" == on ]]; then
+  bash scripts/rdp-docker.sh "$PLATFORM"
+fi
 
 echo "==> 5/5 构建镜像"
-docker build -f docker/Dockerfile -t ashell-server:latest docker/
+docker build --platform "$PLATFORM" --build-arg RDP="$RDP" -f docker/Dockerfile -t ashell-server:latest docker/
 
 echo "完成：ashell-server:latest"
 echo "运行：docker compose up -d"

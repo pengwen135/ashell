@@ -26,6 +26,7 @@ import { currentLocale } from "@/locales";
 
 import TabBar from "@/components/TabBar.vue";
 import HostsDrawer from "@/components/HostsDrawer.vue";
+import RdpView from "@/components/RdpView.vue";
 import TerminalView from "@/components/TerminalView.vue";
 import AiAssistant from "@/components/AiAssistant.vue";
 import AiWindow from "@/components/AiWindow.vue";
@@ -152,8 +153,12 @@ const {
   activeLocalTab,
   hasLocalTab,
   restoredTabKeys,
+  uncheckedTabs,
+  checkingTabs,
+  checkRestoredHosts,
   terminalRefs,
   aiAssistantRef,
+  setRdpRef,
   setTerminalRef,
   openHost,
   openLocal,
@@ -282,6 +287,8 @@ const appContentRef = ref<HTMLDivElement | null>(null);
 /** 当前布局的窗格槽数：双格 2，四格 4。 */
 const splitSlotCount = computed(() => (splitGrid.value ? 4 : 2));
 
+const hostDrawer = ref<InstanceType<typeof HostsDrawer> | null>(null);
+
 /** 当前实际可见的 tab key 集合（v-show 判定源）。 */
 const visiblePaneKeys = computed<Set<string>>(() => {
   if (!splitEnabled.value) {
@@ -350,7 +357,7 @@ const emptyPaneIdx = computed<SplitPaneIdx | -1>(() => {
  */
 function onPaneMousedown(key: string, e: MouseEvent) {
   const el = e.target as HTMLElement | null;
-  if (!el || !el.closest(".terminal-host")) return;
+  if (!el || !el.closest(".terminal-host, .rdp-view")) return;
   const idx = paneIndex(key);
   if (idx >= 0) focusPane(idx as SplitPaneIdx);
 }
@@ -485,6 +492,7 @@ watch(settingsOpen, (open) => {
 // （providers/api init/theme），但只渲染对应 solo 布局。
 const launchParams = new URLSearchParams(window.location.search);
 const soloKind = launchParams.get("newwin") === "1" ? launchParams.get("kind") : null;
+const soloRdp = soloKind === "rdp";
 const soloSftp = soloKind === "sftp";
 const soloAi = soloKind === "ai";
 const soloHostInfo = soloKind === "hostinfo";
@@ -673,11 +681,12 @@ if (!isTauri) {
         <NNotificationProvider>
           <NotifyBridge />
           <LoginGate>
-            <UpdateChecker v-if="isTauri && !soloSftp && !soloAi && !soloHostInfo" />
-            <SftpWindow v-if="soloSftp" />
+            <UpdateChecker v-if="isTauri && !soloRdp && !soloSftp && !soloAi && !soloHostInfo" />
+            <RdpView v-if="soloRdp" standalone active visible :host-id="0" />
+            <SftpWindow v-else-if="soloSftp" />
             <AiWindow v-else-if="soloAi" />
             <HostInfoWindow v-else-if="soloHostInfo" />
-            <div v-else class="app-root">
+            <div v-else class="app-root" @vue:mounted="checkRestoredHosts">
               <!-- 毛玻璃浓度色罩：原生毛玻璃（Windows 的 Acrylic 走 DWM 系统背景
                    路径不接受自定义色罩，macOS 的 UnderWindowBackground 同样无浓度
                    参数），浓度统一由这层 DOM 色罩控制（透明度 = 磨砂浓度滑杆）。
@@ -813,7 +822,23 @@ if (!isTauri) {
                   :style="paneStyle(tab.key)"
                   @mousedown.capture="onPaneMousedown(tab.key, $event)"
                 >
+                  <div v-if="uncheckedTabs.has(tab.key)" class="pane-placeholder">
+                    <p>{{ t(checkingTabs ? "rdp.loading" : "rdp.restoreFailed") }}</p>
+                    <NButton v-if="!checkingTabs" @click="checkRestoredHosts">{{ t("rdp.refresh") }}</NButton>
+                  </div>
+                  <RdpView
+                    v-else-if="tab.kind === 'rdp' && tab.hostId != null"
+                    :ref="(el) => setRdpRef(tab.key, el)"
+                    :host-id="tab.hostId"
+                    :active="tab.key === activeTabKey && !splitDragging && !settingsOpen && !quickConnectOpen && !quitConfirmOpen"
+                    :visible="visiblePaneKeys.has(tab.key)"
+                    :obstructed="splitDragging || settingsOpen || quickConnectOpen || quitConfirmOpen"
+                    :restored="restoredTabKeys.has(tab.key)"
+                    @status="onStatusChange(tab.key, $event)"
+                    @edit="hostDrawer?.onEditHost($event)"
+                  />
                   <TerminalView
+                    v-else-if="tab.kind !== 'rdp'"
                     :ref="(el) => setTerminalRef(tab.key, el)"
                     :tab="tab"
                     :active="tab.key === activeTabKey"
@@ -960,7 +985,7 @@ if (!isTauri) {
                 @toggle-local-files="toggleLocalFiles"
               />
 
-              <HostsDrawer v-model:open="hostsOpen" @open-host="openHost" />
+              <HostsDrawer ref="hostDrawer" v-model:open="hostsOpen" @open-host="openHost" />
               <QuickConnectPalette
                 v-model:open="quickConnectOpen"
                 @open-host="openHost"

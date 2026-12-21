@@ -1,0 +1,385 @@
+package main
+
+/*
+#cgo pkg-config: freerdp-client3 freerdp3 winpr3
+#include "bridge.h"
+#include <winpr/path.h>
+*/
+import "C"
+
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"runtime/cgo"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf16"
+	"unsafe"
+)
+
+type device struct {
+	p          *C.ash_session
+	pumpBuffer []byte
+}
+
+func flag(v bool) C.int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+func (d device) key(code int, extended, down bool) bool {
+	return C.ash_key(d.p, C.int(code), flag(extended), flag(down)) != 0
+}
+func (d device) mouse(x, y, flags int) bool {
+	return C.ash_mouse(d.p, C.int(x), C.int(y), C.int(flags)) != 0
+}
+func (d device) text(text string) int {
+	units := utf16.Encode([]rune(text))
+	defer clear(units)
+	return int(C.ash_text(d.p, (*C.uint16_t)(unsafe.Pointer(unsafe.SliceData(units))), C.size_t(len(units))))
+}
+func (d device) clipboard(data []byte) bool {
+	return C.ash_clipboard(d.p, (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(data))), C.size_t(len(data))) != 0
+}
+func (d device) resize(w, h int) bool { return C.ash_layout(d.p, C.int(w), C.int(h)) != 0 }
+
+// The SDK pump owns this memory. Copy pixel bytes only for a new shape
+// or epoch, before the next dispatch can replace the cache entry.
+func (d device) cursor(previous uint64, full bool) (cursorState, payload) {
+	p := C.ash_cursor_get(d.p)
+	state := cursorState{revision: uint64(p.revision), positioned: p.positioned != 0,
+		x: uint32(p.x), y: uint32(p.y)}
+	if !full && previous == state.revision {
+		return state, nil
+	}
+	if shape := p.shape; shape != nil {
+		return state, payload{"kind": "rgba", "width": uint32(shape.width), "height": uint32(shape.height),
+			"hotX": uint32(shape.hot_x), "hotY": uint32(shape.hot_y),
+			"pixels": C.GoBytes(unsafe.Pointer(&shape.rgba[0]), C.int(shape.width*shape.height*4))}
+	}
+	if p.hidden != 0 {
+		return state, payload{"kind": "hidden"}
+	}
+	return state, payload{"kind": "default"}
+}
+
+func (d device) configure(c *connect) bool {
+	host, user, domain := C.CString(c.Host), C.CString(c.Username), C.CString(c.Domain)
+	password, drive := C.CString(c.Password), C.CString(c.DrivePath)
+	c.Password = ""
+	defer C.ash_secret_free(password)
+	defer C.free(unsafe.Pointer(host))
+	defer C.free(unsafe.Pointer(user))
+	defer C.free(unsafe.Pointer(domain))
+	defer C.free(unsafe.Pointer(drive))
+	if C.ash_configure(d.p, host, C.int(c.Port), user, domain, password,
+		C.int(c.Width), C.int(c.Height), drive, flag(c.TextToRemote), flag(c.TextFromRemote),
+		flag(c.FileVersion == 1 && c.FileClipboard && c.FileToRemote),
+		flag(c.FileVersion == 1 && c.FileClipboard && c.FileFromRemote)) == 0 {
+		return false
+	}
+	return c.Mapping == nil || (c.Mapping.valid() && C.ash_map_configure(d.p, flag(c.Mapping.creates())) != 0)
+}
+
+// Only a numeric cgo.Handle is stored in the native context.
+func callback(token C.uintptr_t) *session { return cgo.Handle(token).Value().(*session) }
+
+//export goDriveEvent
+func goDriveEvent(token C.uintptr_t, kind C.int, fields *C.uint8_t, length, total C.size_t) {
+	if d := callback(token).drive; d != nil {
+		d.event(int(kind), unsafe.Slice((*byte)(unsafe.Pointer(fields)), int(length)), uint64(total))
+	}
+}
+
+//export goCancelled
+func goCancelled(token C.uintptr_t) C.int {
+	return flag(callback(token).ctx.Err() != nil)
+}
+
+//export goCertificate
+func goCertificate(token C.uintptr_t, data *C.uint8_t, n C.size_t, host *C.char, port C.uint16_t, changed, anomaly C.int) C.int {
+	return flag(callback(token).verify(C.GoBytes(unsafe.Pointer(data), C.int(n)), C.GoString(host), int(port), changed != 0, anomaly != 0))
+}
+
+//export goDesktop
+func goDesktop(token C.uintptr_t, width, height C.uint32_t, initial C.int) C.int {
+	s := callback(token)
+	if !s.screen.reset(int(width), int(height)) {
+		return 0
+	}
+	if initial == 0 {
+		return flag(s.emit("resize", payload{"width": int(width), "height": int(height)}))
+	}
+	return 1
+}
+
+//export goDirty
+func goDirty(token C.uintptr_t, x, y, w, h C.int) {
+	callback(token).screen.mark(int(x), int(y), int(w), int(h))
+}
+
+//export goFileRevision
+func goFileRevision(token C.uintptr_t, revision C.uint32_t) {
+	// Can run on the channel thread under the SDK lock. Never call back
+	// into the SDK or write to the pipe here.
+	if f := callback(token).files; f != nil {
+		f.live.Store(uint32(revision))
+	}
+}
+
+//export goClipboard
+func goClipboard(token C.uintptr_t, data *C.uint8_t, n C.uint32_t) {
+	callback(token).remoteClipboard(unsafe.Slice((*byte)(unsafe.Pointer(data)), int(n)))
+}
+
+func (d device) publish(s *session) bool {
+	screen := &s.screen
+	if screen.paused || screen.pending != 0 || !screen.painted || s.busy.Load() || (screen.shared != nil && screen.shared.seq != 0) {
+		return true
+	}
+	var stride C.uint32_t
+	pixel := C.ash_pixels(d.p, C.int(screen.w), C.int(screen.h), &stride)
+	if pixel == nil {
+		return false
+	}
+	// AsyncUpdate is disabled. The C buffer is valid up to the next protocol
+	// dispatch only; capture copies every selected row before returning.
+	src := unsafe.Slice((*byte)(unsafe.Pointer(pixel)), int(stride)*screen.h)
+	return s.publishPixels(src, int(stride))
+}
+
+func (d device) failure(s *session, fallback string) string {
+	if s.ctx.Err() != nil {
+		return ""
+	}
+	if s.failure != "" {
+		return s.failure
+	}
+	switch C.ash_error(d.p) {
+	case 1:
+		return "RDP_AUTHENTICATION_FAILED"
+	case 2:
+		return "RDP_TLS_FAILED"
+	case 3:
+		return "RDP_CONNECTION_FAILED"
+	case 4:
+		return "RDP_CONFIGURATION_FAILED"
+	case 5:
+		return "RDP_NLA_REQUIRED"
+	case 6:
+		return "RDP_DESKTOP_FAILED"
+	case 7:
+		return "RDP_POST_CONNECT_FAILED"
+	case 8:
+		return "RDP_CERTIFICATE_INVALID"
+	}
+	return fallback
+}
+
+// The parent owns the private root. Never fall back to the process's
+// default profile or temp directory if the root was omitted or replaced.
+func privateProfile(root string) (home, config, licenses string, err error) {
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root || (runtime.GOOS == "windows" && strings.HasPrefix(root, `\`)) {
+		return "", "", "", invalid
+	}
+	if st, e := os.Lstat(root); e != nil || !st.IsDir() || !ordinary(st) {
+		return "", "", "", invalid
+	}
+	home, err = os.MkdirTemp(root, "ashell-freerdp-")
+	if err != nil {
+		return
+	}
+	defer func() {
+		if err != nil {
+			os.RemoveAll(home)
+		}
+	}()
+	app := filepath.Join(home, "AppData")
+	roaming, local := filepath.Join(app, "Roaming"), filepath.Join(app, "Local")
+	config = filepath.Join(roaming, "FreeRDP")
+	licenses = filepath.Join(config, "licenses")
+	// SHGetKnownFolderPath requires these directories to exist on Windows.
+	for _, dir := range []string{app, roaming, local, config, licenses} {
+		if err = os.Mkdir(dir, 0700); err != nil {
+			return
+		}
+		if st, e := os.Lstat(dir); e != nil || !st.IsDir() || !ordinary(st) {
+			err = invalid
+			return
+		}
+	}
+	for k, v := range map[string]string{"USERPROFILE": home, "HOME": home, "APPDATA": roaming,
+		"LOCALAPPDATA": local, "XDG_CONFIG_HOME": roaming, "XDG_CACHE_HOME": local} {
+		if err = os.Setenv(k, v); err != nil {
+			return
+		}
+	}
+	return
+}
+
+func (d device) capabilities() capabilities {
+	snapshot := C.ash_snapshot(d.p)
+	state := func(n C.int) capability {
+		switch n {
+		case C.ASH_NEGOTIATING:
+			return negotiating
+		case C.ASH_ALLOWED:
+			return allowed
+		case C.ASH_DENIED:
+			return denied
+		default:
+			return unknown
+		}
+	}
+	return capabilities{state(snapshot.drive), state(snapshot.clip), state(snapshot.display)}
+}
+
+func runNative(s *session, c *connect) string {
+	scratch, config, licenses, err := privateProfile(os.Getenv("ASHELL_RDP_SCRATCH"))
+	if err != nil {
+		return "RDP_CONFIGURATION_FAILED"
+	}
+	defer os.RemoveAll(scratch)
+	h, conf, lic := C.CString(scratch), C.CString(config), C.CString(licenses)
+	defer C.free(unsafe.Pointer(h))
+	defer C.free(unsafe.Pointer(conf))
+	defer C.free(unsafe.Pointer(lic))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	token := cgo.NewHandle(s)
+	defer token.Delete()
+	if runtime.GOOS == "windows" {
+		// Check the Shell result too. A redirected profile could ignore
+		// USERPROFILE and let WinPR derive paths from the logged-in user.
+		roaming := C.GetKnownPath(C.KNOWN_PATH_XDG_CONFIG_HOME)
+		if roaming == nil {
+			return "RDP_CONFIGURATION_FAILED"
+		}
+		found := C.GoString(roaming)
+		C.free(unsafe.Pointer(roaming))
+		if !strings.EqualFold(filepath.Clean(found), filepath.Dir(config)) {
+			return "RDP_CONFIGURATION_FAILED"
+		}
+	}
+	dev := device{p: C.ash_new(C.uintptr_t(token), h, conf, lic)}
+	if s.mapping != nil {
+		dev.pumpBuffer = make([]byte, C.ASH_MAP_INPUT)
+		defer clear(dev.pumpBuffer)
+	}
+	if dev.p == nil {
+		return "RDP_LIBRARY_UNAVAILABLE"
+	}
+	defer C.ash_destroy(dev.p)
+	defer s.screen.closeShared()
+	if !dev.configure(c) {
+		return "RDP_CONFIGURATION_FAILED"
+	}
+	if c.DrivePath != "" {
+		limit, err := strconv.ParseUint(os.Getenv("ASHELL_RDP_DRIVE_FILE_BYTES"), 10, 32)
+		if err != nil || limit > driveMax || limit == 0 {
+			limit = driveMax
+		}
+		C.ash_drive_file_limit(dev.p, C.uint32_t(limit))
+		s.drive = inheritedDrive(c.DrivePath)
+		if s.drive != nil {
+			defer s.drive.stop()
+			if C.ash_drive_listen(dev.p) == 0 {
+				s.drive.stop()
+			}
+		}
+	}
+
+	// FreeRDP may block in DNS/TLS/NLA or wait in a certificate callback. The
+	// cancellation goroutine must exit before freeing the C context or handle.
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		select {
+		case <-s.ctx.Done():
+			C.ash_abort(dev.p)
+		case <-stop:
+		}
+	}()
+	defer func() { close(stop); <-done }()
+	if s.ctx.Err() != nil {
+		return ""
+	}
+	if C.ash_connect(dev.p) == 0 {
+		return dev.failure(s, "RDP_CONNECT_FAILED")
+	}
+	if s.screen.w == 0 {
+		return "RDP_DESKTOP_FAILED"
+	}
+	cursor := cursorStream{enabled: os.Getenv("ASHELL_RDP_CURSOR") == "1"}
+	ready := cursor.ready(&s.screen)
+	if s.mapping != nil {
+		ready["directoryMapping"] = s.mapping.grant
+		s.mapping.enabled.Store(true)
+		defer s.mapping.stop(dev)
+	}
+	if s.files != nil {
+		s.files.ready(ready)
+		defer s.files.stop(dev)
+	}
+	if s.drive != nil && !s.drive.stopped {
+		ready["driveClose"] = 1
+	}
+	if !s.emit("ready", ready) {
+		return "RDP_OUTPUT_FAILED"
+	}
+	defer s.release(dev)
+	var nextWarning time.Time
+	var previous capabilities
+	for s.ctx.Err() == nil {
+		// Publish only from the pump, never from a channel callback. The first
+		// complete snapshot precedes the first frame even if no channel joined.
+		if current := dev.capabilities(); current != previous {
+			if !s.emit("capabilities", current.payload()) {
+				return "RDP_OUTPUT_FAILED"
+			}
+			previous = current
+		}
+		if !s.drain(dev) {
+			return "RDP_INPUT_FAILED"
+		}
+		if !dev.publish(s) {
+			return "RDP_FRAME_FAILED"
+		}
+		cursor.publish(s, dev, time.Now())
+		if s.files != nil && s.ctx.Err() == nil {
+			s.files.pump(dev, time.Now())
+		}
+		if s.mapping != nil && s.ctx.Err() == nil {
+			s.mapping.pump(dev, time.Now())
+		}
+		if c.DrivePath != "" && C.ash_drive_warning(dev.p) != 0 && !time.Now().Before(nextWarning) {
+			s.warnLimit()
+			nextWarning = time.Now().Add(time.Second)
+		}
+		C.ash_drive_mode(dev.p, C.uint32_t(s.driveMode.Load()))
+		epoch := s.screen.epoch
+		switch C.ash_poll(dev.p) {
+		case -1:
+			return dev.failure(s, "RDP_TRANSPORT_FAILED")
+		case 0:
+			return dev.failure(s, "")
+		}
+		if s.screen.epoch != epoch && !s.release(dev) {
+			return "RDP_INPUT_FAILED"
+		}
+	}
+	return ""
+}
+
+func main() {
+	if len(os.Args) != 1 {
+		os.Exit(2)
+	}
+	// Never let library diagnostics or user-selected appenders enter the IPC.
+	os.Setenv("WLOG_LEVEL", "OFF")
+	os.Exit(serve(os.Stdin, os.Stdout, runNative))
+}

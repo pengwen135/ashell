@@ -1,0 +1,174 @@
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"image"
+	"image/png"
+)
+
+const tile = 128
+
+type desktop struct {
+	shared                        *surface
+	paused                        bool
+	w, h, cols                    int
+	epoch, seq, base, pending     uint32
+	dirty                         []bool
+	painted, valid, full, enabled bool
+}
+
+func (d *desktop) reset(w, h int) bool {
+	if !dimensions(w, h) || d.epoch == ^uint32(0) {
+		return false
+	}
+	d.closeShared()
+	d.w, d.h, d.cols = w, h, (w+tile-1)/tile
+	d.dirty = make([]bool, d.cols*((h+tile-1)/tile))
+	d.valid = false
+	d.refresh()
+	return true
+}
+func (d *desktop) refresh() {
+	// seq stays globally unique because the parent ACK has no epoch field.
+	d.epoch++
+	d.base, d.pending = 0, 0
+	d.painted = d.valid
+	d.enabled, d.full = false, true
+}
+func (d *desktop) mark(x, y, w, h int) {
+	x1, y1 := min(x+w, d.w), min(y+h, d.h)
+	x, y = max(x, 0), max(y, 0)
+	if x >= x1 || y >= y1 {
+		return
+	}
+	d.painted, d.valid = true, true
+	if d.full {
+		return
+	}
+	for j := y / tile; j <= (y1-1)/tile; j++ {
+		for i := x / tile; i <= (x1-1)/tile; i++ {
+			d.dirty[j*d.cols+i] = true
+		}
+	}
+}
+func (d *desktop) ack(seq uint32) {
+	if seq != 0 && seq == d.pending {
+		d.pending = 0
+		d.base = seq
+		d.enabled = true
+	}
+}
+
+type part struct {
+	x, y, w, h int
+	data       []byte
+}
+type batch struct {
+	epoch, seq, base uint32
+	full             bool
+	parts            []part
+}
+
+// Only the protocol thread touches GDI. The encoder owns an immutable copy of
+// changed tiles. While waiting for ACK we retain a bitmap, never a frame queue.
+func (d *desktop) capture(src []byte, stride int) (*batch, error) {
+	return d.captureInto(src, stride, nil)
+}
+
+// The shared path writes GDI rows directly into the slot. The pipe encoder
+// instead receives independent tiles, which may outlive this dispatch.
+func (d *desktop) captureInto(src []byte, stride int, dst []byte) (*batch, error) {
+	if d.pending != 0 || !d.painted || d.paused {
+		return nil, nil
+	}
+	if stride < d.w*4 || stride > 1<<20 || len(src) < stride*(d.h-1)+d.w*4 || d.seq == ^uint32(0) {
+		return nil, invalid
+	}
+	b := &batch{epoch: d.epoch, seq: d.seq + 1, base: d.base, full: d.full}
+	used := 0
+	for n, dirty := range d.dirty {
+		if !dirty && !d.full {
+			continue
+		}
+		x, y := (n%d.cols)*tile, (n/d.cols)*tile
+		w, h := min(tile, d.w-x), min(tile, d.h-y)
+		var out []byte
+		if dst != nil {
+			// An initial full texture requires just one GPU upload.
+			if d.full {
+				w, h = d.w, d.h
+			}
+			size := w * h * 4
+			if size > len(dst)-used {
+				return nil, invalid
+			}
+			out = dst[used : used+size : used+size]
+			used += size
+		} else {
+			out = make([]byte, w*h*4)
+		}
+		for row := 0; row < h; row++ {
+			start := (y+row)*stride + x*4
+			copy(out[row*w*4:], src[start:start+w*4])
+		}
+		// PIXEL_FORMAT_RGBX32. GDI does not guarantee the value of X.
+		for i := 3; i < len(out); i += 4 {
+			out[i] = 255
+		}
+		b.parts = append(b.parts, part{x, y, w, h, out})
+		if dst != nil && d.full {
+			break
+		}
+	}
+	if len(b.parts) == 0 {
+		return nil, nil
+	}
+	d.seq, d.pending = b.seq, b.seq
+	d.full, d.painted = false, false
+	clear(d.dirty)
+	return b, nil
+}
+
+type pngPool struct{ buf *png.EncoderBuffer }
+
+func (p *pngPool) Get() *png.EncoderBuffer  { return p.buf }
+func (p *pngPool) Put(b *png.EncoderBuffer) { p.buf = b }
+
+func (b *batch) encode() ([]byte, error) {
+	var data []byte
+	put := func(n uint32) { data = binary.LittleEndian.AppendUint32(data, n) }
+	put(1)
+	put(b.epoch)
+	put(b.seq)
+	put(b.base)
+	if b.full {
+		put(1)
+	} else {
+		put(0)
+	}
+	put(uint32(len(b.parts)))
+	enc := png.Encoder{CompressionLevel: png.BestSpeed, BufferPool: &pngPool{}}
+	var buf bytes.Buffer
+	for _, p := range b.parts {
+		put(uint32(p.x))
+		put(uint32(p.y))
+		put(uint32(p.w))
+		put(uint32(p.h))
+		buf.Reset()
+		img := &image.RGBA{Pix: p.data, Stride: p.w * 4, Rect: image.Rect(0, 0, p.w, p.h)}
+		if err := enc.Encode(&buf, img); err != nil {
+			return nil, err
+		}
+		payload := p.data
+		if buf.Len() < len(payload) {
+			put(1)
+			payload = buf.Bytes()
+		} else {
+			put(0)
+		}
+		put(uint32(len(payload)))
+		data = append(data, payload...)
+	}
+	return data, nil
+}

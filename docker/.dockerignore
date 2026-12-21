@@ -1,0 +1,13 @@
+**
+!ashell-server
+!ashell-cli
+!app-ai
+!dist/
+!dist/**
+!rdp/
+!rdp/ashell-rdp
+!rdp/rdp-manifest.json
+!rdp/rdp-lib/
+!rdp/rdp-lib/**
+!rdp/rdp-licenses/
+!rdp/rdp-licenses/**

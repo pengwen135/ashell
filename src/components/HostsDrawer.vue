@@ -132,6 +132,7 @@ onBeforeUnmount(() => {
 function onClose() {
   emit("update:open", false)
 }
+defineExpose({ onEditHost })
 </script>
 
 <template>

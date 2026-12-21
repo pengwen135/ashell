@@ -1,0 +1,2751 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import { readFileSync } from "node:fs"
+import { stripTypeScriptTypes } from "node:module"
+import * as diagnosticsHelpers from "../rdpDiagnostics.ts"
+import * as protocol from "../rdp.ts"
+import * as channels from "../rdpChannels.ts"
+import * as fileClipboard from "../rdpFileClipboard.ts"
+import * as mapping from "../rdpDirectoryMapping.ts"
+import zh from "../../locales/zh-CN/rdp.ts"
+import en from "../../locales/en-US/rdp.ts"
+import { createRdpIme } from "../rdpIme.ts"
+import { computed, reactive, ref as vueRef, shallowRef, watch } from "vue"
+
+const script = readFileSync(new URL("../../components/RdpView.vue", import.meta.url), "utf8")
+  .split("</script>")[0].split('<script setup lang="ts">')[1].replace(/^import .*$/gm,"")
+const code = stripTypeScriptTypes(script)
+const size = { width:1280, height:720 }
+const grant = { active:true, controlToken:"new", drive:true, textClipboard:true }
+const ready = { ...size, preview:true }
+
+const rendezvousId="d2fdfc01-788a-4633-88e5-91c460acf567"
+const search="?newwin=1&kind=rdp&rendezvous="+rendezvousId
+function setup(standalone = false, handover = true, clipboardDirections, desktop=false, clipboard) {
+  const calls = [], sockets = [], messages = []
+  const initial = { hostId:1, active:true, visible:true, standalone }
+  const props = clipboard ? reactive(initial) : initial
+  const events = new EventTarget()
+  const doc = Object.assign(new EventTarget(), {hidden:false,hasFocus:()=>true,execCommand:()=>false})
+  const ref = value => ({value})
+  const port = { postMessage(data) { messages.push(data) }, close() { this.closed = true } }
+  let target, mounted, unmount, open
+  class Socket {
+    static OPEN = 1
+    readyState = 1
+    sent = []
+    constructor(url) { assert.equal(url,"wss://app/api/rdp/stream"); sockets.push(this) }
+    send(data) { this.sent.push(JSON.parse(data)) }
+    close() { this.readyState = 3 }
+    event(type,payload,generation = 1) {
+      this.onmessage({data:protocol.rdpEnvelope("sid",this.sent[0].viewId,1,type,payload,generation)})
+    }
+  }
+  const bindings = {
+    ...diagnosticsHelpers,...protocol,...channels, defineProps:()=>props,defineEmits:()=>()=>{},useI18n:()=>({t:k=>k}),
+    ...fileClipboard,
+    ...mapping,
+    createDirectoryMapping:render=>mapping.createDirectoryMapping(render,clipboard?.mapping ??
+      (async()=>{throw Error("No native calls in this fixture")})),
+    createFileClipboard:(access,render)=>fileClipboard.createFileClipboard(access,render,
+      clipboard?.files ?? {invoke(){throw Error("No native calls in this fixture")}}),
+    useHostStore:()=>({}),ref,shallowRef:ref,computed:f=>({ get value(){ return f() } }),
+    watch(){},onMounted(fn){ mounted=fn },onBeforeUnmount(fn){ unmount=fn },defineExpose(){},
+    window:{ confirm:()=>true,close:()=>calls.push("window.close"),setTimeout:()=>0,setInterval:()=>0,
+      addEventListener:events.addEventListener.bind(events),removeEventListener:events.removeEventListener.bind(events) },
+    document:doc, navigator:{clipboard:undefined},nextTick:()=>Promise.resolve(),takeOsDrop:event=>event.paths,
+    pasteText:()=>clipboard?.read() ?? Promise.reject(Error("disabled")),
+    copyText:()=>clipboard?.write() ?? Promise.reject(Error("disabled")),
+    isWeb:!desktop,location:{protocol:"https:",search},WebSocket:Socket,
+    rdpRendezvous:new Function(pairingCode)().rdpRendezvous,
+    getHost:async()=>({id:1,protocol:"rdp",name:"test"}),streamUrl:async()=>"wss://app/api/rdp/stream",
+    openRdpWindow(_,approve,failed,desktopDirect){open={approve,failed,desktopDirect}; return ()=>{}},
+    pairRdpWindow:async (id,desktopDirect)=>{target=id; port.desktopDirect=desktopDirect; return port},
+    rdp:{
+      capabilities:async()=>({available:true,renderers:["canvas2d"],fileTransfer:true,handover,clipboardDirections}),
+      create:async body=>{calls.push(body.sharing,"login");return {sid:"sid",controlToken:"old",ticket:"first"}},
+      close:async c=>{calls.push(["delete",c]);return {closed:true}},
+      ticket:async (c,id,generation,purpose)=>{
+        calls.push(["ticket",c.controlToken,id,generation,purpose])
+        return {ticket:"once",expiresIn:15,generation}
+      },
+    },
+  }
+  if (clipboard) Object.assign(bindings, {
+    ref:vueRef, shallowRef, computed, watch, useHostStore:()=>({findHost:()=>undefined}),
+  })
+  const view = new Function(...Object.keys(bindings),code+
+    ";const directory={mappingCaps,mappingMode,mappingStage,chooseMapping,resetMapping,boundMode,mappingPeer,mappingRevoker,mappingController,mappingBound,mappingHint};"+
+    ";return {canResume,reopen,canClose,reconnectSharing,link,size,directory,nativeCopyConfirmation,fileStageLabel,fileAction,fileState,fileGrants,filePeer,fileAllowed,fileCanOperate,fileSupportV1,hasFileClip,fileClipHint,sharingState,drop,nativeDrop,fileRevoker,reconnect,clip,toggle,notice,sendText,caps,profile,remote,resizeEnabled,rdp,detail,canRemember,filesRevision,pathAccess,driveStatus,driveBlocked,revokeText,inbound,outbound,login,decision,move,screen,files,control,preview,send,onSynced,phase,moved,interactive,requestReturn,drive,toRemote,fromRemote,pairing,resume,disconnect,pagehide}")(...Object.values(bindings))
+  view.screen.value = {
+    release(){},reset(...args){calls.push(["reset",...args])},
+    bindNative:async()=>calls.push("detach"),activate:()=>calls.push("activate"),detachNative:async()=>{},
+    accept:()=>calls.push("draw"),
+  }
+  return {
+    ...view, ...view.directory, calls, sockets, port, messages, props, mounted, unmount, events, doc,
+    confirm(fn){bindings.window.confirm=fn},
+    get ws(){return sockets.at(-1)},get target(){return target},get open(){return open},
+    async start(receive=false){
+      await mounted()
+      view.fromRemote.value=receive
+      view.drive.value = view.toRemote.value = true
+      await view.login()
+      this.ws.onopen()
+      this.ws.event("ready",size)
+      view.onSynced(true)
+    },
+    ack(seq=1){ view.send("ack",{seq});view.onSynced(true) },
+  }
+}
+
+async function clipPanel(directional=true,receive=false) {
+  const reads=[], writes=[]
+  const pending=list=>{
+    const operation=Promise.withResolvers()
+    list.push(operation)
+    return operation.promise
+  }
+  const ui=setup(false,true,directional,false,{read:()=>pending(reads),write:()=>pending(writes)})
+  await ui.start(receive)
+  ui.toggle("clipboard")
+  return {...ui,reads,writes}
+}
+
+test("only the newest explicit clipboard read may fill the edit field, including legacy home",async()=>{
+  for(const directional of [true,false]){
+    const ui=await clipPanel(directional)
+    const first=ui.clip(true), second=ui.clip(true), last=ui.clip(true)
+    ui.reads[0].resolve("older")
+    await first
+    assert.equal(ui.outbound.value,"")
+    ui.reads[2].resolve("latest")
+    await last
+    ui.reads[1].reject(Error("private"))
+    await second
+    assert.equal(ui.outbound.value,"latest")
+    assert.equal(ui.notice.value,"")
+    assert.equal(ui.ws.sent.length,1)
+    const late=ui.clip(true)
+    ui.sendText()
+    ui.sendText()
+    ui.reads.at(-1).resolve("discard")
+    await late
+    assert.equal(ui.outbound.value,"")
+    assert.deepEqual(ui.ws.sent.slice(1).map(m=>[m.type,m.payload]),[["clipboard",{text:"latest"}]])
+    ui.unmount()
+  }
+})
+
+test("clipboard read and rejection expire even if panel or authority is restored in one tick",async()=>{
+  for(const change of [
+    ui=>{ui.outbound.value="edit";ui.outbound.value=""}, ui=>{ui.outbound.value="manual"},
+    ui=>{ui.toggle("");ui.toggle("clipboard")},ui=>{ui.toggle("display");ui.toggle("clipboard")},
+    ui=>{ui.props.active=false;ui.props.active=true},ui=>{ui.props.visible=false;ui.props.visible=true},
+    ui=>{ui.props.obstructed=true;ui.props.obstructed=false},
+    ui=>{ui.onSynced(false);ui.onSynced(true)},ui=>ui.events.dispatchEvent(new Event("blur")),
+    ui=>ui.doc.dispatchEvent(new Event("visibilitychange")),ui=>ui.pagehide(),
+    ui=>{ui.ws.event("capabilities",{textClipboard:false});ui.ws.event("capabilities",{textClipboard:true})},
+    ui=>{ui.move();ui.ws.event("handoverFailed",{})},
+    ui=>ui.ws.event("ownership",{active:false},2),
+    ui=>ui.ws.onclose(),ui=>ui.disconnect(),ui=>{ui.doc.hasFocus=()=>false},
+    async ui=>{
+      ui.rdp.share=async(_,request)=>({...request,requiresReconnect:false,disconnected:false})
+      await ui.revokeText("to")
+    },
+  ]) for(const reject of [false,true]){
+    const ui=await clipPanel()
+    const read=ui.clip(true)
+    await change(ui)
+    const before=[ui.outbound.value,ui.notice.value]
+    if(reject) ui.reads[0].reject(Error("private"))
+    else ui.reads[0].resolve("expired")
+    await read
+    assert.deepEqual([ui.outbound.value,ui.notice.value],before)
+    assert.ok(!ui.ws.sent.some(m=>m.type==="clipboard"))
+    ui.unmount()
+  }
+})
+
+test("manual text remains available after permission denial and inactive views cannot copy or send",async()=>{
+  const ui=await clipPanel(true,true)
+  ui.outbound.value="manual"
+  ui.ws.event("clipboard",{text:"received"})
+  ui.props.active=false
+  await ui.clip(true)
+  await ui.clip(false)
+  ui.sendText()
+  assert.deepEqual([ui.reads.length,ui.writes.length,ui.ws.sent.length],[0,0,1])
+  ui.props.active=true
+  for(const read of [true,false]){
+    ui.notice.value=""
+    const result=ui.clip(read)
+    const operations=read?ui.reads:ui.writes
+    operations.at(-1).reject(Error("private"))
+    await result
+    assert.equal(ui.notice.value,"rdp.manual")
+    assert.deepEqual([ui.outbound.value,ui.inbound.value],["manual","received"])
+  }
+  const stale=ui.clip(false)
+  ui.toggle("")
+  ui.notice.value="other"
+  ui.writes.at(-1).reject(Error("private"))
+  await stale
+  assert.equal(ui.notice.value,"other")
+  assert.equal(ui.ws.sent.length,1)
+  ui.disconnect()
+  assert.deepEqual([ui.outbound.value,ui.inbound.value],["",""])
+  ui.unmount()
+})
+
+test("partial legacy capabilities, release and resume cannot grant local permissions", async () => {
+  const ui=setup()
+  await ui.start()
+  ui.caps.value.dynamicResolution=true
+  ui.profile.value.dynamic_resolution=true
+  const resize=()=>ui.send("resize",size)
+  resize()
+  ui.ws.event("capabilities",{dynamicResolution:false,dynamicResolutionState:"negotiating",fileTransfer:false})
+  resize()
+  assert.equal(ui.ws.sent.length,1)
+  ui.ws.event("capabilities",{dynamicResolution:true})
+  ui.ws.event("capabilities",{textClipboard:true})
+  assert.equal(ui.fromRemote.value,false)
+  ui.ws.event("clipboard",{text:"not authorized"})
+  assert.equal(ui.inbound.value,"")
+  assert.equal(ui.remote.value.fileTransfer,"denied")
+  resize()
+  assert.equal(ui.ws.sent.at(-1).type,"resize")
+  ui.outbound.value="discard"
+  ui.ws.event("capabilities",{textClipboard:false,fileTransfer:null})
+  assert.equal(ui.outbound.value,"")
+  assert.equal(ui.remote.value.textClipboard,"denied")
+  ui.ws.event("capabilities",{textClipboard:null,dynamicResolution:false})
+  assert.deepEqual(ui.remote.value,channels.initialChannels())
+  resize()
+  assert.equal(ui.ws.sent.length,2)
+  ui.ws.event("capabilities",{dynamicResolutionState:"allowed",fileTransferState:"denied"})
+  ui.profile.value.dynamic_resolution=false
+  resize()
+  assert.equal(ui.ws.sent.length,2)
+  ui.ws.onclose()
+  await ui.resume()
+  assert.deepEqual(ui.remote.value,channels.initialChannels())
+  assert.equal(ui.caps.value.dynamicResolution,true)
+})
+
+test("missing private runtime stops before login and shows repair guidance", async () => {
+  const home=setup()
+  home.rdp.capabilities=async()=>({available:false,reason:"RDP_RUNTIME_UNAVAILABLE"})
+  await home.mounted()
+  assert.equal(home.phase.value,"error")
+  assert.equal(home.detail.value,"rdp.runtimeUnavailable")
+  assert.equal(home.sockets.length,0)
+})
+
+test("manual pin needs explicit eligibility, identity and a current canonical UTC interval",async()=>{
+  const certificate={host:"rdp.invalid",port:3389,fingerprint:"AB".repeat(32),subject:"CN=test",issuer:"test CA",
+    pinEligible:true,remembered:true,validFrom:"2020-01-02T03:04:05Z",validTo:"2099-01-02T03:04:05Z"}
+  const {canRemember}=setup()
+  const start=Date.parse(certificate.validFrom),end=Date.parse(certificate.validTo)
+  assert.equal(canRemember(certificate,start-1),false)
+  assert.equal(canRemember(certificate,start),true)
+  assert.equal(canRemember(certificate,end-1),true)
+  assert.equal(canRemember(certificate,end),false)
+  for(const patch of [{pinEligible:false},{pinEligible:undefined},{pinEligible:"true"},{issuer:" "},{subject:"a\nb"},
+    {validFrom:null},{validTo:undefined},{validTo:"2099-02-30T00:00:00Z"},{validFrom:"2020-01-02T03:04:05.000Z"},
+    {validFrom:"2098-01-02T03:04:05Z"},{validTo:"2021-01-02T03:04:05Z"}]){
+    const home=setup()
+    const value={...certificate,...patch}
+    assert.equal(canRemember(value,Date.now()),false)
+    await home.mounted()
+    await home.login()
+    home.ws.onopen()
+    home.ws.event("certificate",value)
+    home.decision(true,true)
+    assert.equal(home.phase.value,"certificate")
+    assert.deepEqual(home.ws.sent.map(m=>m.type),["attach"])
+    home.decision(true)
+    assert.deepEqual(home.ws.sent[1].payload,{accept:true,remember:false})
+  }
+})
+
+test("a certificate prompt always needs a manual decision, even with remembered and pinEligible", async () => {
+  for(const dates of [{}, {validFrom:"2020-01-02T03:04:05Z",validTo:"2099-01-02T03:04:05Z"}]){
+    const home=setup()
+    await home.mounted()
+    await home.login()
+    home.ws.onopen()
+    home.ws.event("certificate",{host:"rdp.invalid",port:3389,fingerprint:"AB".repeat(32),
+      remembered:true,changed:false,pinEligible:true,...dates})
+    assert.equal(home.phase.value,"certificate")
+    assert.deepEqual(home.ws.sent.map(m=>m.type),["attach"])
+    home.decision(false)
+    home.decision(true,true)
+    assert.deepEqual(home.ws.sent.map(m=>m.type),["attach","certificateDecision"])
+    assert.deepEqual(home.ws.sent[1].payload,{accept:false,remember:false})
+    home.ws.event("closed",{})
+    assert.equal(home.phase.value,"closed")
+    assert.ok(!home.calls.some(c=>c[0]==="delete"))
+  }
+})
+
+test("direct two-phase handover and reclaim rotate owner without relaying bytes, input or credentials", async () => {
+  const home=setup(), guest=setup(true)
+  await home.start()
+  home.move()
+  await guest.mounted()
+  await home.open.approve(home.port,guest.target)
+  assert.deepEqual(home.calls.slice(-2),["detach",["ticket","old",guest.target,1,"handover"]])
+  assert.deepEqual(home.messages,[{sid:"sid",viewId:guest.target,generation:1,ticket:"once",original:false,dynamic:false}])
+  guest.port.onmessage({data:home.messages[0]})
+  guest.ws.onopen()
+  assert.deepEqual(guest.ws.sent,[{type:"attach",ticket:"once",viewId:guest.target}])
+  assert.ok(home.interactive.value)
+  home.ws.onmessage({data:new ArrayBuffer(16)})
+  home.send("key",{down:true})
+  assert.equal(home.ws.sent.at(-1).type,"key")
+  assert.equal(home.calls.at(-1),"draw")
+  guest.ws.event("ready",ready)
+  guest.ws.event("capabilities",{fileTransferState:"denied",dynamicResolution:true,textClipboard:true})
+  guest.ws.event("ready",ready)
+  assert.equal(guest.remote.value.fileTransfer,"denied")
+  assert.equal(guest.resizeEnabled.value,false)
+  guest.ws.onmessage({data:new ArrayBuffer(16)})
+  assert.equal(guest.calls.at(-1),"draw")
+  guest.send("key",{})
+  guest.send("releaseAll",{})
+  guest.send("refresh",{})
+  guest.ws.event("ownership",grant,2)
+  assert.equal(guest.control.value,undefined)
+  assert.equal(guest.ws.sent.length,1)
+  guest.ack()
+  assert.equal(guest.ws.sent.at(-1).generation,1)
+  assert.equal(guest.interactive.value,false)
+  guest.ws.event("ownership",grant,3)
+  assert.equal(guest.control.value,undefined)
+  guest.ws.event("ownership",grant,2)
+  home.ws.event("ownership",{active:false},2)
+  assert.equal(home.control.value,undefined)
+  assert.equal(home.moved.value,true)
+  assert.equal(home.ws.readyState,1)
+  assert.equal(guest.control.value.controlToken,"new")
+  assert.equal(guest.drive.value,true)
+  assert.equal(guest.remote.value.fileTransfer,"denied")
+  assert.deepEqual(home.remote.value,channels.initialChannels())
+  assert.equal(guest.toRemote.value || guest.fromRemote.value,false)
+  assert.ok(guest.interactive.value)
+  const count = guest.ws.sent.length
+  guest.send("clipboard",{text:"must not forward"})
+  assert.equal(guest.ws.sent.length,count)
+  guest.send("mouse",{x:1,y:2,flags:2048})
+  assert.equal(guest.ws.sent.at(-1).generation,2)
+  guest.ws.event("closed",{},1)
+  assert.ok(guest.interactive.value)
+  home.send("key",{})
+  home.send("ack",{seq:4})
+  home.ws.onmessage({data:new ArrayBuffer(16)})
+  assert.equal(home.ws.sent.at(-1).type,"key")
+  home.move()
+  assert.equal(home.ws.sent.at(-1).type,"reclaim")
+  assert.equal(home.ws.sent.at(-1).generation,2)
+  home.props.visible=false
+  home.ws.event("ready",ready,2)
+  home.ws.event("capabilities",{fileTransfer:true,textClipboard:true},2)
+  assert.deepEqual(home.calls.at(-1),["reset",1280,720,true,undefined,true])
+  home.ack(3)
+  assert.equal(home.ws.sent.at(-1).generation,2)
+  home.ws.event("ownership",{...grant,controlToken:"rotated"},3)
+  home.ws.event("capabilities",{fileTransfer:false},2)
+  assert.equal(home.remote.value.fileTransfer,"allowed")
+  guest.ws.event("ownership",{active:false},3)
+  assert.equal(home.control.value.controlToken,"rotated")
+  assert.equal(home.moved.value,false)
+  assert.ok(home.toRemote.value && !home.fromRemote.value)
+  assert.ok(guest.calls.includes("window.close"))
+  assert.equal(guest.messages.length,0)
+  assert.equal(home.messages.length,1)
+  guest.unmount()
+  assert.equal(guest.calls.some(c=>c[0]==="delete"),false)
+  home.ws.onclose()
+  await home.resume()
+  assert.deepEqual(home.calls.at(-1),["ticket","rotated",home.sockets[0].sent[0].viewId,3,undefined])
+  assert.equal(home.calls.filter(c=>c==="login").length,1)
+  assert.equal(guest.calls.includes("login"),false)
+})
+
+test("blocked popup and timeout preserve owner, closing dormant home does not DELETE or cancel tasks", async () => {
+  const home=setup()
+  await home.start()
+  home.move()
+  home.open.failed()
+  assert.equal(home.pairing.value,false)
+  assert.ok(home.interactive.value)
+  home.move()
+  await home.open.approve(home.port,crypto.randomUUID())
+  home.ws.event("handoverFailed",{})
+  assert.equal(home.control.value.controlToken,"old")
+  assert.equal(home.pairing.value,false)
+  assert.equal(home.moved.value,false)
+  home.move()
+  await home.open.approve(home.port,crypto.randomUUID())
+  let relinquished=0
+  home.files.value={relinquish(){relinquished++},cancelAll(){assert.fail()}}
+  home.ws.event("ownership",{active:false},2)
+  assert.equal(relinquished,1)
+  home.unmount()
+  assert.equal(home.calls.some(c=>c[0]==="delete"),false)
+})
+
+test("return requests use the guest WS, and guest offline cannot delete the session", async () => {
+  const guest=setup(true)
+  await guest.mounted()
+  guest.port.onmessage({data:{sid:"sid",viewId:guest.target,generation:3,ticket:"once"}})
+  guest.ws.onopen()
+  guest.ws.event("ready",ready,3)
+  guest.ack()
+  guest.ws.event("ownership",grant,4)
+  guest.requestReturn()
+  assert.equal(guest.ws.sent.at(-1).type,"return")
+  assert.equal(guest.ws.sent.at(-1).generation,4)
+  guest.ws.event("handoverFailed",{},4)
+  assert.ok(guest.interactive.value)
+  guest.pagehide()
+  guest.unmount()
+  assert.equal(guest.calls.some(c=>c[0]==="delete"),false)
+})
+
+test("legacy capability fallback keeps one socket and forwards only on the legacy channel", async () => {
+  const home=setup(false,false)
+  await home.start()
+  home.move()
+  await home.open.approve(home.port,crypto.randomUUID())
+  assert.deepEqual(home.messages[0],{type:"size",...size})
+  const frame=new ArrayBuffer(64)
+  home.ws.onmessage({data:frame})
+  assert.equal(home.messages[1],frame)
+  home.port.onmessage({data:{type:"ack",payload:{seq:1}}})
+  assert.equal(home.moved.value,true)
+  home.port.onmessage({data:{type:"mouse",payload:{flags:2048,x:1,y:1}}})
+  assert.equal(home.ws.sent.at(-1).type,"mouse")
+  assert.equal(home.calls.some(c=>c[0]==="ticket"),false)
+  home.move()
+  assert.equal(home.moved.value,false)
+  home.unmount()
+})
+
+const pairingSource = readFileSync(new URL("../newWindow.ts",import.meta.url),"utf8")
+  .split("// Only a rendezvous ID")[1].split("\n").slice(1).join("\n")
+  .replace(/^export /gm,"").replaceAll('import("@tauri-apps/api/webviewWindow")',"Promise.resolve(platform)")
+const pairingCode = stripTypeScriptTypes(pairingSource) + ";return {openRdpWindow,pairRdpWindow,rdpRendezvous}"
+
+test("native pairing rejects ambiguous URLs, noncanonical IDs, foreign labels and targets before hello",async()=>{
+  const create=new Function("window","location","isTauri","platform",pairingCode)
+  const pair=(search,label="ashell-rdp-"+rendezvousId,id=rendezvousId)=>create({setTimeout},{search},true,{
+    getCurrentWebviewWindow:()=>({label,listen(){assert.fail("unexpected listener")}}),
+  }).pairRdpWindow(id,true)
+  for(const invalid of [search+"&newwin=1",search+"&kind=rdp",search+"&%72endezvous="+rendezvousId,
+    search+"&extra=1",search.replace("rdp","ssh"),search.replace("newwin=1","newwin=0"),
+    search.replace(rendezvousId,rendezvousId.toUpperCase()),search.replace(rendezvousId,"-".repeat(36)),
+    search.replace(rendezvousId,"a".repeat(36)),search.replace("&kind=rdp","")]){
+    await assert.rejects(pair(invalid),error=>error.constructor===Error)
+  }
+  for(const label of ["main","ashell-rdp-"+crypto.randomUUID(),"ashell-win-"+rendezvousId])
+    await assert.rejects(pair(search,label),error=>error.constructor===Error)
+  await assert.rejects(pair(search,undefined,crypto.randomUUID()),error=>error.constructor===Error)
+})
+
+test("native opener refuses a private reply for another target before issuing a ticket",async()=>{
+  const ports=[]
+  class Port {
+    constructor(){ports.push(this)}
+    close(){this.closed=true}
+  }
+  const home=new Function("window","location","isTauri","platform","BroadcastChannel",pairingCode)(
+    {setTimeout},new URL("https://app.example"),true,{},Port)
+  let rejected=0
+  home.openRdpWindow("RDP",()=>assert.fail(),()=>rejected++,true)
+  ports[1].onmessage({data:{viewId:crypto.randomUUID()}})
+  assert.equal(rejected,1)
+  assert.ok(ports.every(port=>port.closed))
+})
+
+const nativeCaps={available:true,handover:true,nativeWindow:true,renderers:["canvas2d","native-wgpu"]}
+async function previewGuest(patch={},desktop=true,clipboard) {
+  const guest=setup(true,true,undefined,desktop,clipboard)
+  guest.rdp.capabilities=async()=>({...nativeCaps,...patch})
+  guest.activations=[]
+  guest.screen.value.activate=binding=>guest.activations.push(binding)
+  await guest.mounted()
+  guest.port.onmessage({data:{sid:"sid",viewId:guest.target,generation:1,ticket:"once"}})
+  guest.ws.onopen()
+  guest.ws.event("ready",ready)
+  return guest
+}
+
+const mappingV1={directoryMappingVersion:1,directoryMappingReadOnly:true,directoryMappingWrite:true,
+  directoryMappingWriteScope:"createFiles",fileTransfer:true}
+const mapped={remoteName:"AShellDir",mode:"readOnly"}
+const selection={...mapped,mappingId:"1".repeat(32)}
+async function mappingHome({desktop=true,features=mappingV1,choose,bind}={}){
+  const commands=[],requests=[]
+  const ui=setup(false,true,true,desktop,{mapping:async(command,args)=>{
+    commands.push([command,args])
+    if(command==="rdp_mapping_choose") return choose?choose(args):{...selection,mode:args.mode}
+    if(command==="rdp_mapping_bind") return bind?bind(args):{...mapped,status:"bound"}
+    return true
+  }})
+  const featuresBefore=ui.rdp.capabilities, create=ui.rdp.create
+  ui.rdp.capabilities=async()=>({...await featuresBefore(),...features})
+  ui.rdp.create=body=>{requests.push(body);return create(body)}
+  await ui.mounted()
+  return Object.assign(ui,{commands,requests,deletes:()=>ui.calls.filter(c=>c[0]==="delete")})
+}
+async function mappedHome(){
+  const ui=await mappingHome()
+  await ui.chooseMapping()
+  await ui.login()
+  ui.ws.onopen()
+  ui.ws.event("ready",size)
+  ui.onSynced(true)
+  ui.toggle("files")
+  return ui
+}
+
+test("mapping never changes HTTP create or enables exchange or clipboard, including on legacy hosts",async()=>{
+  for(const options of [{desktop:false},{features:{}},{features:{...mappingV1,handover:false}},
+    {features:{...mappingV1,directoryMappingReadOnly:false}},{}]){
+    const ui=await mappingHome(options)
+    const supported=!Object.keys(options).length
+    assert.equal(ui.mappingCaps.value.readOnly,supported)
+    assert.equal(ui.mappingHint(),supported?"rdp.mappingNames":"")
+    assert.equal(ui.mappingMode.value,"readOnly")
+    await ui.chooseMapping()
+    await ui.login()
+    assert.equal(ui.requests.length,1)
+    assert.deepEqual(Object.keys(ui.requests[0]).sort(),["height","hostId","password","sharing","width"])
+    assert.deepEqual(ui.requests[0].sharing,protocol.sharingRequest(true,false,false,false))
+    assert.deepEqual(ui.commands.map(c=>c[0]),supported?["rdp_mapping_choose","rdp_mapping_bind"]:[])
+    ui.ws.onopen()
+    assert.ok(!JSON.stringify([ui.requests,ui.messages,ui.ws.sent]).includes(selection.mappingId))
+    ui.unmount()
+  }
+  const plain=await mappingHome()
+  await plain.login()
+  assert.equal(plain.commands.length,0)
+  plain.ws.onopen()
+  plain.ws.event("ready",size)
+  plain.onSynced(true)
+  plain.toggle("files")
+  plain.ws.event("capabilities",{directoryMapping:"allowed"})
+  assert.equal(plain.mappingHint(),"")
+  plain.unmount()
+  for(const locale of [zh,en]){
+    for(const key of ["mapping","mappingChoose","mappingReplace","mappingWrite","mapping_readOnly","mapping_readWrite",
+      "mapping_unverified","mapping_selected","mapping_choosing","mapping_error","mappingFailed","mappingUnknown",
+      "mappingReconnect","mappingWarning","mappingRevoke","mappingRevoked"]) assert.ok(locale[key])
+    assert.match(locale.mapping_readWrite,/原件|originals/)
+    assert.match(locale.mappingWrite,/本机系统窗口二次确认|second confirmation in the system dialog/)
+    assert.match(locale.mapping_readWrite,/已有子目录.*普通文件|regular files.*existing subfolders/)
+    assert.match(locale.mapping_readWrite,/重名.*拒绝.*不自动改名|conflicts.*rejected.*without automatic renaming/)
+    assert.match(locale.mapping_readWrite,/不能.*新建目录.*覆盖.*截断.*删除.*属性|cannot.*create folders.*overwrite.*truncate.*delete.*attributes/)
+    assert.match(locale.mappingCreateRisk,/本机.*空间.*断开.*保留|space on this computer.*remain after disconnecting/)
+    assert.match(locale.mappingCreateRisk,/不可信主机.*敏感目录|untrusted hosts.*sensitive folders/)
+    assert.match(locale.mappingWarning,/已创建.*保留|created there will remain/)
+    assert.match(locale.mappingBound,/本机|locally/)
+    assert.match(locale.mappingNames,/可能|may/)
+    assert.match(locale.mappingLocation,/此电脑|This PC/)
+    assert.match(locale.mappingExchangeOff,/不依赖交换区|independently/)
+    for(const hint of [locale.mappingNames,locale.mappingLocation]){
+      assert.match(hint,/AShellDir.*ASHDIR/)
+      assert.ok(!hint.includes("\\"))
+    }
+    assert.match(locale.mappingWarning,/交换区|exchange/)
+  }
+})
+
+test("missing or malformed create scope keeps v1 read-only and never starts a write picker",async()=>{
+  const {directoryMappingWriteScope,...legacy}=mappingV1
+  for(const features of [legacy,{...mappingV1,directoryMappingWrite:1},
+    {...mappingV1,directoryMappingWriteScope:"readWrite"},{...mappingV1,directoryMappingWriteScope:["createFiles"]}]){
+    const ui=await mappingHome({features})
+    assert.deepEqual(ui.mappingCaps.value,{readOnly:true,readWrite:false})
+    ui.mappingMode.value="readWrite"
+    await ui.chooseMapping()
+    assert.deepEqual(ui.commands,[])
+    ui.mappingMode.value="readOnly"
+    await ui.chooseMapping()
+    await ui.login()
+    assert.equal(ui.boundMode.value,"readOnly")
+    assert.deepEqual(ui.commands[0],["rdp_mapping_choose",{hostId:1,mode:"readOnly"}])
+    ui.unmount()
+  }
+})
+
+test("changing create scope retires late or selected tickets and interrupts a pending write bind",async()=>{
+  for(const stage of ["choosing","selected","binding"]){
+    const reply=Promise.withResolvers(),started=Promise.withResolvers()
+    const write={...selection,mode:"readWrite"}
+    const ui=await mappingHome({choose:()=>stage==="choosing"?reply.promise:write,
+      bind:()=>{started.resolve();return reply.promise}})
+    ui.mappingMode.value="readWrite"
+    const choosing=ui.chooseMapping()
+    if(stage!=="choosing")await choosing
+    const login=stage==="binding"?ui.login():undefined
+    if(login)await started.promise
+    assert.equal(ui.mappingStage.value,stage)
+    ui.caps.value.directoryMappingWriteScope="other"
+    ui.caps.value.directoryMappingWriteScope="createFiles"
+    reply.resolve(login?{...mapped,mode:"readWrite",status:"bound"}:write)
+    await choosing
+    await login
+    assert.equal(ui.mappingStage.value,"idle")
+    assert.equal(ui.mappingMode.value,"readOnly")
+    assert.equal(ui.boundMode.value,undefined)
+    assert.deepEqual(ui.commands.map(c=>c[0]),["rdp_mapping_choose",...(login?["rdp_mapping_bind"]:[]),"rdp_mapping_discard"])
+    assert.deepEqual(ui.commands.at(-1)[1],{mappingId:selection.mappingId})
+    assert.equal(ui.sockets.length,0)
+    assert.equal(ui.deletes().length,login?1:0)
+    ui.unmount()
+  }
+})
+
+test("downgraded write bind cannot attach and an unconfirmed close remains revocable",async()=>{
+  const ui=await mappingHome()
+  const close=ui.rdp.close
+  ui.rdp.close=async()=>{throw Error("private")}
+  ui.mappingMode.value="readWrite"
+  await ui.chooseMapping()
+  await ui.login()
+  assert.equal(ui.boundMode.value,"unverified")
+  assert.equal(ui.phase.value,"revokeUnknown")
+  assert.equal(ui.detail.value,"rdp.mappingUnknown")
+  assert.equal(ui.sockets.length,0)
+  assert.deepEqual(ui.commands.map(c=>c[0]),["rdp_mapping_choose","rdp_mapping_bind","rdp_mapping_discard"])
+  assert.deepEqual(ui.commands[0][1],{hostId:1,mode:"readWrite"})
+  await ui.reconnect()
+  assert.equal(ui.requests.length,1)
+  ui.rdp.close=close
+  await ui.disconnect()
+  assert.equal(ui.deletes().length,1)
+  assert.equal(ui.detail.value,"rdp.mappingFailed")
+  assert.equal(ui.boundMode.value,undefined)
+  ui.unmount()
+})
+
+test("bound create scope loss is sticky and revocable independently of remote permission",async()=>{
+  const ui=await mappingHome({bind:()=>({...mapped,mode:"readWrite",status:"bound"})})
+  ui.mappingMode.value="readWrite"
+  await ui.chooseMapping()
+  await ui.login()
+  ui.ws.onopen()
+  ui.ws.event("ready",size)
+  ui.onSynced(true)
+  ui.toggle("files")
+  ui.ws.event("capabilities",{directoryMapping:"denied"})
+  assert.equal(ui.boundMode.value,"readWrite")
+  assert.equal(ui.mappingPeer.value,"denied")
+  ui.ws.event("capabilities",{directoryMapping:"allowed"})
+  assert.equal(ui.mappingHint(),"rdp.mappingLocation")
+  ui.caps.value.directoryMappingWrite=false
+  assert.equal(ui.boundMode.value,"unverified")
+  assert.equal(ui.mappingPeer.value,"unknown")
+  ui.caps.value.directoryMappingWrite=true
+  ui.ws.event("capabilities",{directoryMapping:"allowed",directoryMappingWriteScope:"createFiles"})
+  assert.equal(ui.mappingBound(),false)
+  assert.equal(ui.mappingHint(),"")
+  assert.equal(ui.mappingPeer.value,"unknown")
+  await ui.mappingRevoker.value()
+  assert.equal(ui.deletes().length,1)
+  ui.unmount()
+})
+
+test("ownership cannot supply missing HTTP write scope or enable a browser mapping",async()=>{
+  for(const features of [{...mappingV1,directoryMappingWriteScope:undefined},
+    {...mappingV1,directoryMappingWriteScope:"all"},{...mappingV1,directoryMappingWrite:false}]){
+    const guest=await previewGuest(features)
+    guest.ack()
+    guest.ws.event("ownership",{...grant,directoryMappingMode:"readWrite",directoryMappingWriteScope:"createFiles"},2)
+    guest.toggle("files")
+    guest.ws.event("capabilities",{directoryMapping:"allowed"},2)
+    assert.equal(guest.boundMode.value,"unverified")
+    assert.equal(guest.mappingPeer.value,"unknown")
+    assert.equal(guest.mappingHint(),"")
+    await guest.mappingRevoker.value()
+    assert.equal(guest.detail.value,"rdp.mappingRevoked")
+    guest.unmount()
+  }
+  const web=await previewGuest(mappingV1,false)
+  web.ack()
+  web.ws.event("ownership",{...grant,directoryMappingMode:"readWrite"},2)
+  web.toggle("files")
+  assert.equal(web.boundMode.value,undefined)
+  assert.equal(web.mappingRevoker.value,undefined)
+  web.unmount()
+})
+
+test("short display name cannot replace the canonical choose or bind receipt",async()=>{
+  const picker=await mappingHome({choose:()=>({...selection,remoteName:"ASHDIR"})})
+  await picker.chooseMapping()
+  assert.equal(picker.mappingStage.value,"error")
+  assert.deepEqual(picker.commands.at(-1),["rdp_mapping_discard",{mappingId:selection.mappingId}])
+  picker.unmount()
+  const ui=await mappingHome({bind:()=>({...mapped,remoteName:"ASHDIR",status:"bound"})})
+  await ui.chooseMapping()
+  await ui.login()
+  assert.equal(ui.sockets.length,0)
+  assert.equal(ui.detail.value,"rdp.mappingFailed")
+  assert.equal(ui.boundMode.value,undefined)
+  assert.equal(ui.deletes().length,1)
+  ui.unmount()
+})
+
+test("local mapping without exchange only gives directions after independent permission",async()=>{
+  const ui=await mappedHome()
+  assert.equal(ui.drive.value,false)
+  assert.equal(ui.mappingBound(),true)
+  ui.ws.event("capabilities",{fileTransfer:true})
+  assert.equal(ui.mappingHint(),"rdp.mappingNames")
+  for(const state of ["negotiating","denied","allowed","unknown"]){
+    ui.ws.event("capabilities",{directoryMapping:state,fileTransfer:false})
+    assert.equal(ui.mappingHint(),state==="allowed"?"rdp.mappingLocation":"rdp.mappingNames")
+    assert.equal(typeof ui.mappingRevoker.value,"function")
+    assert.equal(ui.drive.value,false)
+  }
+  ui.toggle("clipboard")
+  assert.equal(ui.mappingHint(),"")
+  assert.equal(ui.commands.length,2)
+  ui.unmount()
+})
+
+test("picker blur preserves selection, mode changes require a fresh choice and cancellation releases late tickets",async()=>{
+  const picker=Promise.withResolvers(), ui=await mappingHome({choose:()=>picker.promise})
+  const choosing=ui.chooseMapping()
+  await ui.chooseMapping()
+  await ui.login()
+  assert.equal(ui.requests.length,0)
+  ui.doc.hasFocus=()=>false
+  ui.events.dispatchEvent(new Event("blur"))
+  picker.resolve(selection)
+  await choosing
+  assert.equal(ui.mappingStage.value,"selected")
+  await ui.login()
+  assert.equal(ui.requests.length,0)
+  ui.mappingMode.value="readWrite"
+  assert.equal(ui.mappingStage.value,"idle")
+  assert.deepEqual(ui.commands.map(c=>c[0]),["rdp_mapping_choose","rdp_mapping_discard"])
+  ui.unmount()
+  for(const invalidate of [v=>v.resetMapping(),v=>v.pagehide(),v=>v.unmount(),v=>{v.props.hostId=2},
+    v=>{v.props.active=false;v.props.active=true}]){
+    const pending=Promise.withResolvers(), home=await mappingHome({choose:()=>pending.promise})
+    const wait=home.chooseMapping()
+    invalidate(home)
+    pending.resolve(selection)
+    await wait
+    assert.equal(home.mappingStage.value,"idle")
+    assert.deepEqual(home.commands.at(-1),["rdp_mapping_discard",{mappingId:selection.mappingId}])
+    assert.equal(home.requests.length,0)
+  }
+  const writable=await mappingHome({bind:()=>({...mapped,mode:"readWrite",status:"bound"})})
+  writable.mappingMode.value="readWrite"
+  await writable.chooseMapping()
+  await writable.login()
+  assert.equal(writable.boundMode.value,"readWrite")
+  await writable.reconnect()
+  assert.equal(writable.mappingMode.value,"readOnly")
+  assert.equal(writable.boundMode.value,undefined)
+  await writable.login()
+  assert.equal(writable.commands.length,2)
+  writable.unmount()
+})
+
+test("create precedes bind, no attach on stale identity, mismatched bind or canceled login",async()=>{
+  for(const change of [ui=>{ui.props.hostId=2},ui=>ui.disconnect(),ui=>ui.unmount(),()=>{}]){
+    const binding=Promise.withResolvers(),started=Promise.withResolvers()
+    const ui=await mappingHome({bind:()=>{started.resolve();return binding.promise}})
+    await ui.chooseMapping()
+    const login=ui.login()
+    await started.promise
+    assert.equal(ui.requests.length,1)
+    assert.equal(ui.sockets.length,0)
+    change(ui)
+    binding.resolve({...mapped,status:"bound",extra:true})
+    await login
+    assert.equal(ui.sockets.length,0)
+    assert.equal(ui.deletes().length,1)
+    assert.equal(ui.commands.filter(c=>c[0]==="rdp_mapping_discard").length,1)
+  }
+  const created=Promise.withResolvers(),ui=await mappingHome()
+  ui.rdp.create=()=>created.promise
+  await ui.chooseMapping()
+  const login=ui.login()
+  ui.props.hostId=2
+  ui.props.hostId=1
+  created.resolve({sid:"sid",controlToken:"old",ticket:"never"})
+  await login
+  assert.equal(ui.sockets.length,0)
+  assert.equal(ui.deletes().length,1)
+  assert.equal(ui.detail.value,"rdp.mappingFailed")
+  assert.deepEqual(ui.commands.map(c=>c[0]),["rdp_mapping_choose","rdp_mapping_discard"])
+})
+
+test("failed bind never attaches, even if closing fails and must be retried manually",async()=>{
+  const ui=await mappingHome({bind:()=>({...mapped,mode:"readWrite",status:"bound"})})
+  const close=ui.rdp.close
+  ui.rdp.close=async()=>{throw Error("private")}
+  await ui.chooseMapping()
+  await ui.login()
+  assert.equal(ui.sockets.length,0)
+  assert.equal(ui.phase.value,"revokeUnknown")
+  assert.equal(ui.detail.value,"rdp.mappingUnknown")
+  await ui.reconnect()
+  assert.equal(ui.requests.length,1)
+  ui.rdp.close=close
+  await ui.disconnect()
+  assert.equal(ui.detail.value,"rdp.mappingFailed")
+  assert.equal(ui.control.value,undefined)
+  assert.equal(ui.sockets.length,0)
+})
+
+test("mapping scope survives resume but peer permission requires a fresh owner event",async()=>{
+  const ui=await mappedHome()
+  ui.ws.event("capabilities",{fileTransfer:true,directoryMapping:true})
+  assert.equal(ui.mappingPeer.value,"unknown")
+  ui.ws.event("capabilities",{directoryMapping:"allowed"})
+  assert.equal(ui.mappingPeer.value,"allowed")
+  ui.send("refresh")
+  assert.equal(ui.mappingPeer.value,"unknown")
+  ui.ws.event("capabilities",{directoryMapping:"allowed"})
+  ui.ws.onclose()
+  await ui.resume()
+  ui.ws.onopen()
+  ui.ws.event("ready",size)
+  ui.onSynced(true)
+  ui.toggle("files")
+  assert.equal(ui.mappingPeer.value,"unknown")
+  assert.equal(ui.boundMode.value,"readOnly")
+  const stale=ui.mappingRevoker.value
+  ui.ws.event("ownership",{active:false},2)
+  ui.ws.event("ready",ready,2)
+  ui.ws.event("capabilities",{directoryMapping:"allowed"},2)
+  assert.equal(ui.mappingController(),false)
+  assert.equal(ui.mappingHint(),"")
+  ui.ack(2)
+  ui.ws.event("ownership",{...grant,directoryMappingMode:"readOnly"},3)
+  ui.toggle("files")
+  await stale()
+  assert.equal(ui.deletes().length,0)
+  assert.equal(ui.mappingPeer.value,"unknown")
+  ui.ws.event("capabilities",{directoryMapping:"allowed"},3)
+  assert.equal(ui.mappingPeer.value,"allowed")
+  assert.equal(ui.commands.length,2)
+  ui.unmount()
+})
+
+test("guest cannot select or revoke in preview, active direct controller can disconnect even after denial",async()=>{
+  for(const mode of [null,"bad","readOnly","readWrite"]){
+    const guest=await previewGuest(mappingV1)
+    assert.equal(guest.mappingHint(),"")
+    await guest.chooseMapping()
+    guest.ws.event("capabilities",{directoryMapping:"allowed"})
+    assert.equal(guest.mappingRevoker.value,undefined)
+    guest.ack()
+    guest.ws.event("ownership",{...grant,directoryMappingMode:mode},2)
+    guest.toggle("files")
+    assert.equal(guest.mappingPeer.value,"unknown")
+    if(mode==="readOnly"||mode==="readWrite"){
+      guest.ws.event("capabilities",{directoryMapping:"denied"},2)
+      assert.equal(guest.mappingPeer.value,"denied")
+      await guest.mappingRevoker.value()
+      assert.equal(guest.detail.value,"rdp.mappingRevoked")
+      assert.deepEqual(guest.calls.filter(c=>c[0]==="delete"),[["delete",{sid:"sid",controlToken:"new"}]])
+    }else assert.equal(guest.mappingRevoker.value,undefined)
+    guest.unmount()
+  }
+})
+
+test("return to the home window cannot silently downgrade an approved create scope",async()=>{
+  for(const mode of ["readOnly",undefined,"readWrite"]){
+    const ui=await mappingHome({bind:()=>({...mapped,mode:"readWrite",status:"bound"})})
+    ui.mappingMode.value="readWrite"
+    await ui.chooseMapping()
+    await ui.login()
+    ui.ws.onopen()
+    ui.ws.event("ready",size)
+    ui.onSynced(true)
+    ui.ws.event("capabilities",{directoryMapping:"allowed"})
+    ui.ws.event("ownership",{active:false},2)
+    ui.ws.event("ready",ready,2)
+    ui.ack(2)
+    ui.ws.event("ownership",{...grant,directoryMappingMode:mode},3)
+    ui.toggle("files")
+    assert.equal(ui.mappingPeer.value,"unknown")
+    ui.ws.event("capabilities",{directoryMapping:"allowed"},3)
+    assert.equal(ui.boundMode.value,mode==="readWrite"?"readWrite":"unverified")
+    assert.equal(ui.mappingPeer.value,mode==="readWrite"?"allowed":"unknown")
+    assert.equal(ui.commands.length,2)
+    await ui.mappingRevoker.value()
+    assert.equal(ui.deletes().length,1)
+    ui.unmount()
+  }
+})
+
+test("contradictory home scope cannot silently upgrade a read-only selection",async()=>{
+  const ui=await mappedHome()
+  ui.ws.event("ownership",{active:false},2)
+  ui.ws.event("ready",ready,2)
+  ui.ack(2)
+  ui.ws.event("ownership",{...grant,directoryMappingMode:"readWrite"},3)
+  ui.toggle("files")
+  ui.ws.event("capabilities",{directoryMapping:"allowed"},3)
+  assert.equal(ui.boundMode.value,"unverified")
+  assert.equal(ui.mappingHint(),"")
+  assert.equal(ui.mappingPeer.value,"unknown")
+  await ui.mappingRevoker.value()
+  assert.equal(ui.deletes().length,1)
+})
+
+test("revocation needs focus, confirmation and successful close, not just a socket shutdown",async()=>{
+  const ui=await mappedHome(), revoke=ui.mappingRevoker.value
+  ui.ws.event("capabilities",{directoryMapping:"negotiating"})
+  ui.confirm(()=>false)
+  await revoke()
+  ui.confirm(()=>true)
+  ui.doc.hasFocus=()=>false
+  await revoke()
+  assert.equal(ui.deletes().length,0)
+  ui.doc.hasFocus=()=>true
+  const closing=Promise.withResolvers(), close=ui.rdp.close
+  let n=0
+  ui.rdp.close=()=>{n++;return closing.promise}
+  const pending=revoke()
+  await revoke()
+  ui.disconnect()
+  ui.ws.onclose()
+  assert.equal(n,1)
+  closing.reject(Error("private"))
+  await pending
+  assert.equal(ui.detail.value,"rdp.mappingUnknown")
+  assert.equal(ui.phase.value,"revokeUnknown")
+  ui.rdp.close=close
+  await ui.disconnect()
+  assert.equal(ui.detail.value,"rdp.mappingRevoked")
+  assert.equal(ui.control.value,undefined)
+  ui.unmount()
+  assert.equal(ui.deletes().length,1)
+})
+
+const fileV1={fileClipboardVersion:1,fileClipboardToRemote:true,fileClipboardFromRemote:true}
+const fileSignals={fileClipboardToRemote:"allowed",fileClipboardFromRemote:"allowed"}
+const fileOffer={offerId:"f".repeat(32),count:1,bytesTotal:3,names:["报告.txt"]}
+async function clipboardHome({desktop=true,features=fileV1,from=true,to=true,drive=false,text=false,
+  direct=true,prepare=()=>fileOffer,commit,cancel,folder=false}={}){
+  const commands=[]
+  const reads=[]
+  const writes=[]
+  const ui=setup(false,direct,true,desktop,{
+    mapping:folder?async command=>command==="rdp_mapping_choose"?selection:{...mapped,status:"bound"}:undefined,
+    read:async()=>{reads.push("text");return ""},write:async value=>{writes.push(value)},files:{async invoke(command,args){
+    commands.push([command,args])
+    if(command==="rdp_file_clipboard_prepare")return prepare()
+    if(command==="rdp_file_clipboard_commit"&&commit)return commit(args)
+    if(command==="rdp_file_clipboard_cancel")return cancel?cancel(args):true
+    return {offerId:args.offerId,direction:args.direction,status:args.direction==="toRemote"?"offered":"clipboardReady"}
+  }}})
+  const capabilities=ui.rdp.capabilities
+  ui.rdp.capabilities=async()=>({...await capabilities(),...features,...(folder?mappingV1:{})})
+  await ui.mounted()
+  if(folder)await ui.chooseMapping()
+  assert.deepEqual({...ui.fileGrants.value},{toRemote:false,fromRemote:false})
+  ui.loginHint=ui.fileClipHint.value
+  ui.writes=writes
+  ui.fileGrants.value={toRemote:to,fromRemote:from}
+  ui.drive.value=drive
+  ui.toRemote.value=text
+  await ui.login()
+  ui.ws.onopen()
+  ui.ws.event("ready",size)
+  ui.onSynced(true)
+  ui.toggle("clipboard")
+  ui.commands=commands
+  ui.reads=reads
+  ui.sharing=ui.calls.find(c=>typeof c?.fileClipboard==="boolean")
+  return ui
+}
+
+test("Web, older hosts, invalid versions and unchecked grants keep the old request even with WS permissions",async()=>{
+  for(const options of [{desktop:false},{features:{}},{features:{...fileV1,fileClipboardVersion:"1"}},
+    {features:{...fileV1,fileClipboardVersion:true}},{to:false,from:false}]){
+    const ui=await clipboardHome(options)
+    assert.deepEqual(ui.sharing,protocol.sharingRequest(true,false,false,false))
+    ui.ws.event("capabilities",fileSignals)
+    for(const d of fileClipboard.fileDirections)await ui.fileAction("prepare",d)()
+    assert.deepEqual(ui.commands,[])
+    ui.unmount()
+  }
+})
+
+test("file clipboard needs an independent grant and fresh direction, fromRemote warns before local replacement",async()=>{
+  for(const d of fileClipboard.fileDirections){
+    const other=d==="toRemote"?"fromRemote":"toRemote"
+    const key=d==="toRemote"?"fileClipboardToRemote":"fileClipboardFromRemote"
+    const ui=await clipboardHome({features:{...fileV1,fileClipboardToRemote:d==="toRemote",fileClipboardFromRemote:d==="fromRemote"}})
+    assert.deepEqual(ui.sharing,protocol.sharingRequest(true,false,false,false,{toRemote:d==="toRemote",fromRemote:d==="fromRemote"}))
+    for(const state of [true,"negotiating","unknown","denied",undefined]){
+      ui.ws.event("capabilities",{fileTransfer:true,textClipboard:true,fileClipboard:true,[key]:state})
+      await ui.fileAction("prepare",d)()
+    }
+    assert.deepEqual(ui.commands,[])
+    ui.ws.event("capabilities",{...fileSignals,fileTransfer:false,textClipboard:false})
+    await ui.fileAction("prepare",other)()
+    assert.deepEqual(ui.commands,[])
+    await ui.fileAction("prepare",d)()
+    assert.equal(ui.fileState.value.stage,"review")
+    assert.deepEqual(ui.commands,[["rdp_file_clipboard_prepare",{sid:"sid",controlToken:"old",
+      viewId:ui.ws.sent[0].viewId,generation:1,direction:d}]])
+    const prompts=[]
+    ui.confirm(key=>{prompts.push(key);return false})
+    const confirm=ui.fileAction("commit")
+    await confirm()
+    assert.deepEqual(prompts,[d==="toRemote"?"rdp.fileOfferConfirm":"rdp.fileReceiveConfirm"])
+    assert.equal(ui.commands.length,1)
+    ui.confirm(()=>true)
+    await confirm()
+    const stage=d==="toRemote"?"offered":"clipboardReady"
+    assert.equal(ui.fileState.value.stage,stage)
+    ui.toggle("")
+    ui.doc.hasFocus=()=>false
+    ui.events.dispatchEvent(new Event("blur"))
+    ui.doc.hasFocus=()=>true
+    ui.events.dispatchEvent(new Event("focus"))
+    ui.toggle("clipboard")
+    await confirm()
+    assert.equal(ui.fileState.value.stage,stage)
+    assert.equal(ui.commands.length,2)
+    ui.ws.event("fileClipboardEnded",{offerId:fileOffer.offerId,reason:"changed"},2)
+    assert.equal(ui.fileState.value.stage,stage)
+    await ui.fileAction("cancel")()
+    assert.equal(ui.fileState.value.stage,"canceled")
+    assert.equal(ui.commands.length,3)
+    assert.equal(ui.ws.sent.length,1)
+    ui.unmount()
+  }
+})
+
+const nativeCopyCaps={...fileV1,fileClipboardNativeCopyConfirmation:true}
+const copiedReceipt={offerId:fileOffer.offerId,direction:"fromRemote",status:"clipboardReady"}
+function fileFocus(ui,focused){
+  ui.doc.hasFocus=()=>focused
+  ui.events.dispatchEvent(new Event(focused?"focus":"blur"))
+}
+
+test("native copy is a strict inbound UI hint and never grants access or comes from WS",async()=>{
+  for(const locale of [zh,en]){
+    for(const key of ["fileNativeSteps","fileNativeConfirm"]){
+      assert.match(locale[key],/Finder/)
+      assert.match(locale[key],/替换|replace/)
+      assert.match(locale[key],/本机系统窗口|system dialog/)
+    }
+    assert.ok(locale.fileNativeReceive && locale.fileNativeReceiving)
+    assert.match(locale.fileNativeReady,/Finder/)
+  }
+  for(const options of [{desktop:false},{from:false},{features:{fileClipboardNativeCopyConfirmation:true}},
+    {features:{...nativeCopyCaps,fileClipboardVersion:"1"}},{features:{...nativeCopyCaps,fileClipboardFromRemote:false}}]){
+    const ui=await clipboardHome({features:nativeCopyCaps,...options})
+    ui.ws.event("capabilities",fileSignals)
+    assert.equal(ui.nativeCopyConfirmation("fromRemote"),false)
+    await ui.fileAction("prepare","fromRemote")()
+    assert.deepEqual(ui.commands,[])
+    ui.unmount()
+  }
+  for(const flag of [undefined,false,1,"true",null]){
+    const ui=await clipboardHome({features:{...fileV1,fileClipboardNativeCopyConfirmation:flag}})
+    ui.ws.event("capabilities",{...fileSignals,fileClipboardNativeCopyConfirmation:true})
+    assert.equal(ui.nativeCopyConfirmation("fromRemote"),false)
+    await ui.fileAction("prepare","fromRemote")()
+    const prompts=[]
+    ui.confirm(key=>{prompts.push(key);return true})
+    await ui.fileAction("commit")()
+    assert.deepEqual(prompts,["rdp.fileReceiveConfirm"])
+    assert.equal(ui.fileStageLabel(ui.fileState.value),"rdp.fileStage_clipboardReady")
+    ui.unmount()
+  }
+})
+
+test("native copy waits for the exact receipt and foreground in either order, without JS clipboard access",async()=>{
+  for(const focusFirst of [true,false]){
+    const reply=Promise.withResolvers()
+    const ui=await clipboardHome({features:nativeCopyCaps,commit:()=>reply.promise})
+    assert.deepEqual(ui.sharing,protocol.sharingRequest(true,false,false,false,{toRemote:true,fromRemote:true}))
+    for(const permission of ["unknown","negotiating","denied",true]){
+      ui.ws.event("capabilities",{fileClipboardFromRemote:permission})
+      assert.equal(ui.nativeCopyConfirmation("fromRemote"),false)
+      await ui.fileAction("prepare","fromRemote")()
+    }
+    ui.ws.event("capabilities",fileSignals)
+    assert.equal(ui.nativeCopyConfirmation("fromRemote"),true)
+    assert.equal(ui.nativeCopyConfirmation("toRemote"),false)
+    assert.deepEqual(ui.commands,[])
+    await ui.fileAction("prepare","fromRemote")()
+    const prompts=[]
+    ui.confirm(key=>{prompts.push(key);return prompts.length===2})
+    const confirm=ui.fileAction("commit")
+    await confirm()
+    assert.equal(ui.commands.length,1)
+    const pending=confirm()
+    assert.deepEqual(prompts,["rdp.fileNativeConfirm","rdp.fileNativeConfirm"])
+    fileFocus(ui,false)
+    ui.ws.event("capabilities",fileSignals)
+    if(focusFirst)fileFocus(ui,true)
+    else reply.resolve(copiedReceipt)
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(ui.fileStageLabel(ui.fileState.value),"rdp.fileNativeReceiving")
+    if(focusFirst)reply.resolve(copiedReceipt)
+    else fileFocus(ui,true)
+    await pending
+    assert.equal(ui.fileStageLabel(ui.fileState.value),"rdp.fileNativeReady")
+    fileFocus(ui,false)
+    assert.equal(ui.fileState.value.stage,"clipboardReady")
+    const [prepare,cancel]=reviewCommands(ui.ws.sent[0].viewId,"fromRemote")
+    assert.deepEqual(ui.commands,[prepare,["rdp_file_clipboard_commit",{...cancel[1],direction:"fromRemote"}]])
+    assert.deepEqual([ui.reads,ui.writes,ui.ws.sent.length],[[],[],1])
+    fileFocus(ui,true)
+    ui.send("refresh")
+    ui.ws.event("capabilities",fileSignals)
+    assert.equal(ui.fileState.value.stage,"clipboardReady")
+    ui.ws.event("fileClipboardEnded",{offerId:fileOffer.offerId,reason:"expired"})
+    assert.equal(ui.fileState.value.stage,"expired")
+    assert.equal(ui.fileState.value.offer,undefined)
+    assert.equal(ui.commands.length,2)
+    ui.unmount()
+  }
+})
+
+test("refresh while the native confirmation dialog owns focus preserves the matching receipt only",async()=>{
+  for(const expired of [true,false]){
+    const reply=Promise.withResolvers()
+    const ui=await clipboardHome({features:nativeCopyCaps,commit:()=>reply.promise})
+    ui.ws.event("capabilities",fileSignals)
+    await ui.fileAction("prepare","fromRemote")()
+    const pending=ui.fileAction("commit")()
+    fileFocus(ui,false)
+    ui.send("refresh")
+    ui.ws.event("capabilities",fileSignals)
+    if(expired)ui.ws.event("fileClipboardEnded",{offerId:fileOffer.offerId,reason:"expired"})
+    reply.resolve(copiedReceipt)
+    fileFocus(ui,true)
+    await pending
+    assert.equal(ui.fileState.value.stage,expired?"expired":"clipboardReady")
+    assert.equal(ui.commands.length,2)
+    ui.unmount()
+  }
+})
+
+test("a hidden or retired native copy cannot become ready on refocus or regrant",async()=>{
+  for(const invalidate of [
+    ui=>{ui.doc.hidden=true;ui.doc.dispatchEvent(new Event("visibilitychange"))
+      ui.doc.hidden=false;ui.doc.dispatchEvent(new Event("visibilitychange"))},
+    ui=>{ui.props.active=false;ui.props.active=true},
+    ui=>{ui.toggle("display");ui.toggle("clipboard")},
+    ui=>{ui.fileGrants.value.fromRemote=false;ui.fileGrants.value.fromRemote=true},
+    ui=>ui.ws.event("capabilities",{fileClipboardFromRemote:"denied"}),
+    ui=>ui.ws.event("fileClipboardEnded",{offerId:fileOffer.offerId,reason:"changed"}),
+    ui=>ui.ws.event("ownership",{active:false},2),
+    ui=>{ui.send("refresh");ui.ws.event("fileClipboardEnded",{offerId:fileOffer.offerId,reason:"changed"})},
+  ]){
+    const reply=Promise.withResolvers()
+    const ui=await clipboardHome({features:nativeCopyCaps,commit:()=>reply.promise})
+    ui.ws.event("capabilities",fileSignals)
+    await ui.fileAction("prepare","fromRemote")()
+    const pending=ui.fileAction("commit")()
+    fileFocus(ui,false)
+    reply.resolve(copiedReceipt)
+    await new Promise(resolve=>setImmediate(resolve))
+    invalidate(ui)
+    ui.ws.event("capabilities",fileSignals)
+    fileFocus(ui,true)
+    await pending
+    assert.ok(["check","idle","changed"].includes(ui.fileState.value.stage))
+    assert.equal(ui.commands.length,2)
+    assert.deepEqual([ui.reads,ui.writes],[[],[]])
+    ui.unmount()
+  }
+})
+
+const attemptSignal={fileClipboardToRemote:"unknown",fileClipboardCanAttemptToRemote:true}
+const accepted={offerId:fileOffer.offerId,direction:"toRemote",status:"offered"}
+
+test("one-way file clipboard explains local limitations independently of peer and grant changes",async()=>{
+  for(const local of fileClipboard.fileDirections){
+    const missing=local==="toRemote"?"fromRemote":"toRemote"
+    const field=missing==="toRemote"?"fileClipboardToRemote":"fileClipboardFromRemote"
+    const key="fileClipUnavailable_"+missing
+    for(const locale of [zh,en]){
+      assert.match(locale[key],/当前桌面端无法|unavailable in this desktop app/)
+      assert.match(locale.fileClipExchange,/本机授权且远端允许|authorize it locally and the remote computer allows/)
+    }
+    for(const unavailable of [false,null,"true",undefined]){
+      const features={...fileV1,[field]:unavailable}
+      if(unavailable===undefined)delete features[field]
+      const ui=await clipboardHome({features})
+      const grants={toRemote:local==="toRemote",fromRemote:local==="fromRemote"}
+      assert.equal(ui.hasFileClip.value,true)
+      assert.equal(ui.loginHint,"rdp."+key+" rdp.fileClipExchange")
+      assert.deepEqual({...ui.fileGrants.value},grants)
+      assert.deepEqual(ui.sharing,protocol.sharingRequest(true,false,false,false,grants))
+      for(const state of ["negotiating","unknown","denied","allowed"]){
+        ui.ws.event("capabilities",{fileClipboardToRemote:state,fileClipboardFromRemote:state})
+        assert.equal(ui.fileClipHint.value,"rdp."+key+" rdp.fileClipExchange")
+        assert.equal(ui.sharingState(ui.filePeer.value[local]),"rdp."+(state==="denied"?"remoteDenied":state))
+        assert.equal(ui.fileCanOperate(local),state==="allowed")
+        assert.equal(ui.fileCanOperate(missing),false)
+        await ui.fileAction("prepare",missing)()
+      }
+      ui.ws.event("capabilities",attemptSignal)
+      assert.equal(ui.fileCanOperate("toRemote"),local==="toRemote")
+      assert.equal(ui.fileAllowed("toRemote"),false)
+      ui.fileGrants.value[local]=false
+      assert.equal(ui.fileCanOperate(local),false)
+      assert.equal(ui.fileClipHint.value,"rdp."+key+" rdp.fileClipExchange")
+      await ui.fileAction("prepare",local)()
+      await ui.fileAction("prepare",missing)()
+      assert.deepEqual(ui.commands,[])
+      assert.deepEqual(ui.reads,[])
+      ui.unmount()
+    }
+    const ui=await clipboardHome({features:{...fileV1,[field]:false,fileTransfer:false}})
+    assert.equal(ui.fileClipHint.value,"rdp."+key)
+    ui.unmount()
+  }
+})
+
+test("no one-way notice or new actions on Web, older, disabled or fully capable desktops",async()=>{
+  for(const options of [{desktop:false,features:{...fileV1,fileClipboardFromRemote:false}},
+    {features:{}},{features:{fileClipboardToRemote:true}},
+    {features:{fileClipboardVersion:1,fileClipboardToRemote:false,fileClipboardFromRemote:false}},
+    {features:fileV1,to:false,from:false}]){
+    const ui=await clipboardHome(options)
+    ui.ws.event("capabilities",fileSignals)
+    assert.equal(ui.hasFileClip.value,options.features===fileV1)
+    assert.equal(ui.loginHint,"")
+    assert.equal(ui.fileClipHint.value,"")
+    for(const direction of fileClipboard.fileDirections)await ui.fileAction("prepare",direction)()
+    assert.deepEqual(ui.commands,[])
+    assert.deepEqual(ui.reads,[])
+    ui.unmount()
+  }
+})
+
+test("first offer is opt-in and does not infer a grant from either receipt order",async()=>{
+  for(const locale of [zh,en]){
+    assert.ok(locale.fileAttempt)
+    for(const key of ["fileAttemptWarning","fileAttemptConfirm"])assert.match(locale[key],/拒绝|refus/i)
+  }
+  for(const wsFirst of [true,false]){
+    const result=Promise.withResolvers()
+    const ui=await clipboardHome({commit:()=>result.promise})
+    const [prepare,cancel]=reviewCommands(ui.ws.sent[0].viewId)
+    ui.ws.event("capabilities",attemptSignal)
+    assert.equal(ui.fileAllowed("toRemote"),false)
+    assert.equal(ui.fileCanOperate("toRemote"),true)
+    assert.equal(ui.fileCanOperate("fromRemote"),false)
+    assert.equal(ui.toRemote.value,false)
+    await ui.fileAction("prepare","fromRemote")()
+    assert.deepEqual(ui.commands,[])
+    await ui.fileAction("prepare","toRemote")()
+    const review=ui.fileState.value
+    assert.equal(review.stage,"review")
+    const confirm=ui.fileAction("commit")
+    ui.ws.event("capabilities",attemptSignal)
+    ui.ws.event("capabilities",{fileClipboardFromRemote:"unknown",textClipboard:false})
+    ui.ws.event("capabilities",{fileClipboardToRemote:"denied"},2)
+    assert.equal(ui.fileState.value,review)
+    const prompts=[]
+    ui.confirm(key=>{prompts.push(key);return prompts.length===2})
+    await confirm()
+    assert.deepEqual(ui.commands,[prepare])
+    const pending=confirm()
+    assert.deepEqual(prompts,["rdp.fileAttemptConfirm","rdp.fileAttemptConfirm"])
+    const allow=()=>ui.ws.event("capabilities",{fileClipboardToRemote:"allowed",fileClipboardCanAttemptToRemote:false})
+    if(wsFirst)allow()
+    else ui.ws.event("capabilities",attemptSignal)
+    assert.equal(ui.fileState.value.stage,"committing")
+    result.resolve(accepted)
+    await pending
+    assert.equal(ui.fileState.value.stage,"offered")
+    assert.equal(ui.fileAllowed("toRemote"),wsFirst)
+    ui.doc.hasFocus=()=>false
+    ui.events.dispatchEvent(new Event("blur"))
+    if(!wsFirst)allow()
+    ui.doc.hasFocus=()=>true
+    ui.events.dispatchEvent(new Event("focus"))
+    assert.equal(ui.fileState.value.stage,"offered")
+    await ui.fileAction("cancel")()
+    assert.equal(ui.fileState.value.stage,"canceled")
+    assert.deepEqual(ui.commands,[prepare,["rdp_file_clipboard_commit",{...cancel[1],direction:"toRemote"}],cancel])
+    assert.equal(ui.ws.sent.length,1)
+    ui.unmount()
+  }
+})
+
+test("attempt evidence cannot cross a controller, grant, denial after refresh or incompatible host",async()=>{
+  for(const options of [{desktop:false},{features:{}},{direct:false},{to:false},
+    {features:{...fileV1,fileClipboardToRemote:false}}]){
+    const ui=await clipboardHome(options)
+    ui.ws.event("capabilities",attemptSignal)
+    ui.fileGrants.value.toRemote=true
+    await ui.fileAction("prepare","toRemote")()
+    assert.equal(ui.fileCanOperate("toRemote"),false)
+    assert.deepEqual(ui.commands,[])
+    ui.unmount()
+  }
+  const guest=await previewGuest(fileV1)
+  guest.ws.event("capabilities",attemptSignal)
+  guest.ack()
+  guest.ws.event("ownership",{...grant,fileClipboard:true,fileClipboardToRemote:true,fileClipboardFromRemote:false},2)
+  guest.ws.event("capabilities",attemptSignal,1)
+  assert.equal(guest.fileCanOperate("toRemote"),false)
+  guest.ws.event("capabilities",attemptSignal,2)
+  assert.equal(guest.fileCanOperate("toRemote"),true)
+  guest.unmount()
+
+  for(const invalidate of [
+    ui=>{ui.send("refresh");ui.ws.event("capabilities",{fileClipboardToRemote:"denied"})},
+    ui=>{ui.fileGrants.value.toRemote=false;ui.fileGrants.value.toRemote=true},
+    ui=>ui.ws.event("ownership",{active:false},2),
+    ...[{fileClipboardToRemote:"unknown"},{fileClipboardCanAttemptToRemote:true},
+      {...attemptSignal,fileClipboardToRemote:"bad"},{...attemptSignal,fileClipboardCanAttemptToRemote:1},
+      {...attemptSignal,fileClipboardToRemote:"negotiating"}].map(p=>ui=>ui.ws.event("capabilities",p)),
+  ]){
+    const result=Promise.withResolvers()
+    const ui=await clipboardHome({prepare:()=>result.promise})
+    ui.ws.event("capabilities",attemptSignal)
+    const pending=ui.fileAction("prepare","toRemote")()
+    invalidate(ui)
+    ui.ws.event("capabilities",{fileTransfer:true})
+    assert.equal(ui.fileCanOperate("toRemote"),false)
+    result.resolve(fileOffer)
+    await pending
+    await ui.fileAction("commit")()
+    assert.equal(ui.fileState.value.stage,"idle")
+    assert.deepEqual(ui.commands,reviewCommands(ui.ws.sent[0].viewId))
+    ui.unmount()
+  }
+})
+
+test("a downgrade requires a fresh click and an isolated hint retires the review once",async()=>{
+  const ui=await clipboardHome()
+  ui.ws.event("capabilities",fileSignals)
+  const old=ui.fileAction("prepare","toRemote")
+  ui.ws.event("capabilities",attemptSignal)
+  await old()
+  assert.deepEqual(ui.commands,[])
+  await ui.fileAction("prepare","toRemote")()
+  const confirm=ui.fileAction("commit")
+  ui.ws.event("capabilities",{fileClipboardCanAttemptToRemote:true})
+  ui.ws.event("capabilities",attemptSignal)
+  await confirm()
+  assert.equal(ui.fileState.value.stage,"idle")
+  ui.unmount()
+  assert.deepEqual(ui.commands,reviewCommands(ui.ws.sent[0].viewId))
+})
+
+test("denial, end and manual cancel outrank a late first-offer receipt without retry",async()=>{
+  for(const stop of ["denied","ended","cancel"]){
+    const result=Promise.withResolvers()
+    const ui=await clipboardHome({commit:()=>result.promise})
+    ui.ws.event("capabilities",attemptSignal)
+    await ui.fileAction("prepare","toRemote")()
+    const pending=ui.fileAction("commit")()
+    if(stop==="denied")ui.ws.event("capabilities",{fileClipboardToRemote:"denied",fileClipboardCanAttemptToRemote:false})
+    if(stop==="ended")ui.ws.event("fileClipboardEnded",{offerId:fileOffer.offerId,reason:"failed"})
+    if(stop==="cancel")await ui.fileAction("cancel")()
+    ui.ws.event("capabilities",fileSignals)
+    result.resolve(accepted)
+    await pending
+    assert.equal(ui.fileState.value.stage,stop==="denied"?"idle":stop==="ended"?"failed":"canceled")
+    const [prepare,cancel]=reviewCommands(ui.ws.sent[0].viewId)
+    assert.deepEqual(ui.commands,[prepare,["rdp_file_clipboard_commit",{...cancel[1],direction:"toRemote"}],
+      ...(stop==="cancel"?[cancel]:[])])
+    ui.unmount()
+  }
+})
+
+test("refresh preserves published offers and direction grants without replaying native commands",async()=>{
+  const ui=await clipboardHome()
+  ui.ws.event("capabilities",fileSignals)
+  await ui.fileAction("prepare","toRemote")()
+  await ui.fileAction("commit")()
+  const oldCancel=ui.fileAction("cancel")
+  ui.send("refresh")
+  assert.equal(ui.fileAllowed("toRemote"),true)
+  ui.ws.event("capabilities",{fileClipboard:true,fileTransfer:true})
+  assert.equal(ui.fileAllowed("toRemote"),true)
+  ui.ws.event("capabilities",fileSignals)
+  assert.equal(ui.fileState.value.stage,"offered")
+  assert.equal(ui.commands.length,2)
+  await oldCancel()
+  assert.equal(ui.commands.length,3)
+  assert.equal(ui.fileState.value.stage,"canceled")
+  ui.unmount()
+})
+
+test("denial following refresh cannot revive the old offer on a later grant",async()=>{
+  const ui=await clipboardHome()
+  ui.ws.event("capabilities",fileSignals)
+  await ui.fileAction("prepare","toRemote")()
+  await ui.fileAction("commit")()
+  ui.send("refresh")
+  ui.ws.event("capabilities",{fileClipboardToRemote:"denied"})
+  ui.ws.event("capabilities",fileSignals)
+  assert.equal(ui.fileState.value.stage,"idle")
+  assert.equal(ui.commands.length,2)
+  ui.unmount()
+})
+
+test("legacy relay never inherits clipboard operations or remote permissions",async()=>{
+  const ui=await clipboardHome({direct:false})
+  ui.ws.event("capabilities",fileSignals)
+  await ui.fileAction("prepare","toRemote")()
+  await ui.fileAction("commit")()
+  ui.move()
+  assert.equal(ui.open,undefined)
+  assert.equal(ui.notice.value,"rdp.fileClipRelay")
+  await ui.fileAction("cancel")()
+  assert.equal(ui.commands.length,3)
+  const old=ui.fileAction("prepare","fromRemote")
+  ui.move()
+  await ui.open.approve(ui.port,"relay")
+  ui.port.onmessage({data:{type:"ack",payload:{seq:1}}})
+  ui.ws.event("capabilities",fileSignals)
+  await old()
+  await ui.fileAction("prepare","fromRemote")()
+  assert.equal(ui.commands.length,3)
+  assert.equal(ui.fileAllowed("fromRemote"),false)
+  ui.unmount()
+})
+
+function reviewCommands(viewId,direction="toRemote"){
+  const original={sid:"sid",viewId,controlToken:"old",generation:1}
+  return [
+    ["rdp_file_clipboard_prepare",{...original,direction}],
+    ["rdp_file_clipboard_cancel",{...original,offerId:fileOffer.offerId}],
+  ]
+}
+
+test("abandoned and late reviews use only their original window and grant for one cancellation",async()=>{
+  for(const late of [false,true])for(const invalidate of [
+    ui=>{ui.toggle("display");ui.toggle("clipboard")},
+    ui=>{ui.props.active=false;ui.props.active=true},
+    ui=>{ui.props.obstructed=true;ui.props.obstructed=false},
+    ui=>{ui.doc.hidden=true;ui.doc.dispatchEvent(new Event("visibilitychange"))},
+    ui=>{ui.doc.hasFocus=()=>false;ui.events.dispatchEvent(new Event("blur"))},
+    ui=>{ui.fileGrants.value.toRemote=false;ui.fileGrants.value.toRemote=true},
+    ui=>{ui.ws.event("capabilities",{fileClipboardToRemote:"denied"});ui.ws.event("capabilities",fileSignals)},
+    ui=>{ui.send("refresh");ui.ws.event("capabilities",{fileClipboardToRemote:"unknown"})},ui=>ui.onSynced(false),
+    ui=>ui.ws.onclose(),ui=>ui.ws.event("ownership",{active:false},2),ui=>ui.unmount(),
+  ]){
+    const result=Promise.withResolvers()
+    const ui=await clipboardHome({prepare:()=>late?result.promise:fileOffer})
+    ui.ws.event("capabilities",fileSignals)
+    const expected=reviewCommands(ui.ws.sent[0].viewId)
+    const stale=ui.fileAction("prepare","toRemote"),pending=stale()
+    if(!late)await pending
+    assert.equal(ui.fileState.value.stage,late?"preparing":"review")
+    const confirm=ui.fileAction("commit"),cancel=ui.fileAction("cancel")
+    invalidate(ui)
+    result.resolve(fileOffer)
+    await pending
+    await stale()
+    await confirm()
+    await cancel()
+    assert.equal(ui.fileState.value.stage,"idle")
+    assert.deepEqual(ui.commands,expected)
+    ui.unmount()
+    assert.deepEqual(ui.commands,expected)
+  }
+})
+
+test("guest needs explicit ownership directions, home intersects original grants and requires a fresh replay",async()=>{
+  const both={...grant,fileClipboard:true,fileClipboardToRemote:true,fileClipboardFromRemote:true}
+  for(const payload of [grant,{...grant,fileClipboard:true,fileClipboardToRemote:true},both]){
+    const guest=await previewGuest(fileV1)
+    guest.ws.event("capabilities",fileSignals)
+    guest.ack()
+    guest.ws.event("ownership",payload,2)
+    guest.toggle("clipboard")
+    assert.equal(guest.fileAllowed("toRemote"),false)
+    guest.ws.event("capabilities",fileSignals,2)
+    assert.equal(guest.fileAllowed("toRemote"),payload===both)
+    guest.rdp.share=async()=>assert.fail("guest tried to revoke")
+    await guest.fileAction("revoke","toRemote")()
+    assert.equal(guest.phase.value,"online")
+    guest.unmount()
+  }
+  const replacement={...fileOffer,offerId:"a".repeat(32)}
+  let selections=0
+  const ui=await clipboardHome({from:false,prepare:()=>selections++?replacement:fileOffer})
+  ui.ws.event("capabilities",fileSignals)
+  await ui.fileAction("prepare","toRemote")()
+  const viewId=ui.ws.sent[0].viewId
+  const old=ui.fileAction("commit")
+  ui.ws.event("ownership",{active:false},2)
+  ui.ws.event("ready",ready,2)
+  ui.ws.event("capabilities",fileSignals,2)
+  ui.ack(2)
+  ui.ws.event("ownership",both,3)
+  ui.toggle("clipboard")
+  assert.equal(ui.fileAllowed("toRemote"),false)
+  ui.ws.event("capabilities",fileSignals,3)
+  assert.equal(ui.fileAllowed("fromRemote"),false)
+  await old()
+  await ui.fileAction("prepare","toRemote")()
+  const expected=[...reviewCommands(viewId),
+    ["rdp_file_clipboard_prepare",{sid:"sid",viewId,controlToken:"new",generation:3,direction:"toRemote"}]]
+  assert.deepEqual(ui.commands,expected)
+  ui.ws.event("fileClipboardEnded",{offerId:fileOffer.offerId,reason:"expired"},3)
+  assert.equal(ui.fileState.value.stage,"review")
+  ui.ws.event("fileClipboardEnded",{offerId:replacement.offerId,reason:"expired"},3)
+  assert.equal(ui.fileState.value.stage,"expired")
+  ui.ws.onclose()
+  await ui.resume()
+  ui.ws.onopen()
+  ui.ws.event("ready",size,3)
+  ui.onSynced(true)
+  ui.toggle("clipboard")
+  await ui.fileAction("prepare","toRemote")()
+  assert.deepEqual(ui.commands,expected)
+  ui.unmount()
+  assert.deepEqual(ui.commands,expected)
+})
+
+function unloadProtected(ui){
+  const event=new Event("beforeunload",{cancelable:true})
+  Object.defineProperty(event,"returnValue",{writable:true,value:false})
+  ui.events.dispatchEvent(event)
+  assert.equal(event.returnValue,event.defaultPrevented)
+  return event.defaultPrevented
+}
+
+async function clipboardOffer(direction,options={}){
+  const ui=await clipboardHome(options)
+  ui.ws.event("capabilities",fileSignals)
+  await ui.fileAction("prepare",direction)()
+  await ui.fileAction("commit")()
+  return ui
+}
+
+test("clipboard alone protects tab close, disconnect and reconnect once in both directions",async()=>{
+  for(const locale of [zh,en]){
+    assert.match(locale.fileClipLoss,/取消断开.*粘贴.*核实.*放弃|Cancel.*past.*verify.*abandon/)
+    assert.doesNotMatch(locale.fileClipLoss,/删除|delete/i)
+  }
+  for(const direction of fileClipboard.fileDirections)for(const action of ["canClose","disconnect","reconnect","reconnectSharing"]){
+    const ui=await clipboardOffer(direction)
+    const state=ui.fileState.value,owner=ui.control.value
+    const calls=ui.calls.slice(),commands=ui.commands.slice(),sent=ui.ws.sent.slice()
+    const prompts=[]
+    assert.equal(state.stage,direction==="toRemote"?"offered":"clipboardReady")
+    assert.equal(unloadProtected(ui),true)
+    ui.confirm(message=>{
+      prompts.push(message)
+      assert.equal(ui.canClose(),false)
+      return false
+    })
+    const result=await ui[action]()
+    if(action==="canClose")assert.equal(result,false)
+    const message=action==="reconnectSharing"?"rdp.fileClipLoss\n\nrdp.restart":"rdp.fileClipLoss"
+    assert.deepEqual(prompts,[message])
+    assert.equal(ui.control.value,owner)
+    assert.equal(ui.fileState.value,state)
+    assert.deepEqual(ui.calls,calls)
+    assert.deepEqual(ui.commands,commands)
+    assert.deepEqual(ui.ws.sent,sent)
+    ui.confirm(message=>{prompts.push(message);return true})
+    const accepted=await ui[action]()
+    if(action==="canClose")assert.equal(accepted,true)
+    else assert.equal(unloadProtected(ui),false)
+    assert.deepEqual(prompts,[message,message])
+    ui.unmount()
+    assert.deepEqual(ui.calls.filter(c=>c[0]==="delete"),[["delete",owner]])
+  }
+})
+
+test("pending operations and uncertain references survive a canceled close and prompt blur",async()=>{
+  for(const stage of ["preparing","review","committing","canceling","check"]){
+    const wait=Promise.withResolvers()
+    const ui=await clipboardHome({
+      features:nativeCopyCaps,prepare:()=>stage==="preparing"?wait.promise:fileOffer,
+      commit:()=>stage==="committing"?wait.promise:null,cancel:()=>wait.promise,
+    })
+    ui.ws.event("capabilities",fileSignals)
+    let pending=ui.fileAction("prepare","fromRemote")()
+    if(stage!=="preparing")await pending
+    if(stage==="canceling")pending=ui.fileAction("cancel")()
+    if(stage==="committing"||stage==="check")pending=ui.fileAction("commit")()
+    if(stage==="check")await pending
+    assert.equal(ui.fileState.value.stage,stage)
+    assert.equal(unloadProtected(ui),true)
+    const commands=ui.commands.slice(),prompts=[]
+    ui.confirm(message=>{
+      prompts.push(message)
+      fileFocus(ui,false)
+      fileFocus(ui,true)
+      return false
+    })
+    ui.disconnect()
+    assert.deepEqual(prompts,["rdp.fileClipLoss"])
+    assert.deepEqual(ui.commands,commands)
+    assert.equal(ui.fileState.value.stage,stage)
+    assert.equal(ui.phase.value,"online")
+    wait.resolve(stage==="preparing"?fileOffer:stage==="canceling"?true:null)
+    await pending
+    assert.notEqual(ui.fileState.value.stage,"clipboardReady")
+    if(stage==="canceling")assert.equal(unloadProtected(ui),false)
+    ui.unmount()
+  }
+})
+
+test("one clipboard warning keeps the original sharing, exchange or mapping warning",async()=>{
+  for(const [action,key] of [["disconnect","loss"],["pending","transferLoss"],["folder","mappingWarning"],
+    ["mapping","mappingWarning"],["drive","revokeFilesWarning"],["text","revokeWarning"],["grant","fileClipRevokeWarning"]]){
+    const folder=action==="folder"||action==="mapping"
+    const ui=await clipboardOffer("toRemote",{drive:!folder,text:true,folder})
+    if(action==="mapping"||action==="drive")ui.toggle("files")
+    const prompts=[],effects=[]
+    ui.files.value={outstanding:action==="pending",revoke:()=>effects.push("revoke"),cancelAll:()=>effects.push("cancel")}
+    ui.rdp.share=async()=>{effects.push("share");return revokedDirections}
+    ui.confirm(message=>{prompts.push(message);return false})
+    if(action==="text")await ui.revokeText("to")
+    else if(action==="grant")await ui.fileAction("revoke","fromRemote")()
+    else if(action==="drive")await ui.fileRevoker.value()
+    else if(action==="mapping")await ui.mappingRevoker.value()
+    else await ui.disconnect()
+    assert.deepEqual(prompts,["rdp.fileClipLoss\n\nrdp."+key])
+    assert.deepEqual(effects,[])
+    assert.equal(ui.fileState.value.stage,"offered")
+    assert.equal(ui.commands.length,2)
+    assert.ok(!ui.calls.some(c=>c[0]==="delete"))
+    ui.unmount()
+  }
+})
+
+test("no clipboard warning for grants, text, empty or unreadable lists, cancellation or ended offers",async()=>{
+  for(const reason of ["idle","empty","check","cancel","expired","failed","changed","canceled"]){
+    const ui=await clipboardHome({text:true,prepare:()=>reason==="empty"?null:reason==="check"?{}:fileOffer})
+    ui.ws.event("capabilities",fileSignals)
+    if(reason!=="idle")await ui.fileAction("prepare","toRemote")()
+    if(ui.fileState.value.offer){
+      await ui.fileAction("commit")()
+      if(reason==="cancel")await ui.fileAction("cancel")()
+      else ui.ws.event("fileClipboardEnded",{offerId:fileOffer.offerId,reason})
+    }
+    assert.equal(ui.fileState.value.offer,undefined)
+    const prompts=[]
+    ui.confirm(message=>{prompts.push(message);return false})
+    assert.equal(unloadProtected(ui),false)
+    assert.equal(ui.canClose(),true)
+    await ui.disconnect()
+    assert.deepEqual(prompts,[])
+    assert.equal(ui.phase.value,"closed")
+    ui.unmount()
+  }
+})
+
+test("handover and remote termination never ask to discard clipboard offers or close a successor",async()=>{
+  for(const action of ["move","closed","onclose","rotate"]){
+    const ui=await clipboardOffer("toRemote")
+    const prompts=[]
+    ui.confirm(message=>{
+      prompts.push(message)
+      if(action==="rotate")ui.ws.event("ownership",{active:false},2)
+      return true
+    })
+    if(action==="closed")ui.ws.event("closed",{})
+    if(action==="onclose")ui.ws.onclose()
+    if(action==="rotate")ui.disconnect()
+    if(action==="move"){
+      ui.move()
+      assert.ok(ui.open)
+      ui.ws.event("ownership",{active:false},2)
+      ui.ws.event("ready",ready,2)
+      assert.equal(ui.canClose(),true)
+    }
+    assert.equal(unloadProtected(ui),false)
+    assert.deepEqual(prompts,action==="rotate"?["rdp.fileClipLoss"]:[])
+    assert.ok(!ui.calls.some(c=>c[0]==="delete"))
+    ui.unmount()
+  }
+})
+
+test("guest disconnect warns for its own offer, returning control does not",async()=>{
+  const commands=[],prompts=[]
+  const guest=await previewGuest(fileV1,true,{files:{async invoke(command){
+    commands.push(command)
+    return command==="rdp_file_clipboard_prepare"?fileOffer:copiedReceipt
+  }}})
+  assert.equal(unloadProtected(guest),false)
+  guest.ack()
+  guest.ws.event("ownership",{...grant,drive:false,fileClipboard:true,fileClipboardToRemote:false,fileClipboardFromRemote:true},2)
+  guest.ws.event("capabilities",fileSignals,2)
+  guest.toggle("clipboard")
+  await guest.fileAction("prepare","fromRemote")()
+  await guest.fileAction("commit")()
+  assert.equal(guest.fileState.value.stage,"clipboardReady")
+  guest.confirm(message=>{prompts.push(message);return false})
+  guest.disconnect()
+  assert.equal(guest.phase.value,"online")
+  await guest.requestReturn()
+  assert.equal(guest.ws.sent.at(-1).type,"return")
+  assert.equal(unloadProtected(guest),false)
+  assert.deepEqual(prompts,["rdp.fileClipLoss"])
+  assert.deepEqual(commands,["rdp_file_clipboard_prepare","rdp_file_clipboard_commit"])
+  guest.unmount()
+})
+
+test("each sharing PUT preserves unrelated file, drive and text grants and requires confirmed shutdown",async()=>{
+  for(const kind of ["drive","text","toRemote","fromRemote","last"]){
+    const ui=await clipboardHome({drive:true,text:true,from:kind!=="last"})
+    const puts=[]
+    ui.rdp.share=async(_,request)=>{puts.push(request);return revokedDirections}
+    if(kind==="drive"){ui.toggle("files");await ui.fileRevoker.value()}
+    else if(kind==="text")await ui.revokeText("to")
+    else {
+      const revoke=ui.fileAction("revoke",kind==="last"?"toRemote":kind)
+      ui.confirm(()=>false)
+      await revoke()
+      assert.equal(puts.length,0)
+      ui.confirm(()=>true)
+      await Promise.all([revoke(),revoke()])
+    }
+    assert.deepEqual(puts,[protocol.sharingRequest(true,kind!=="drive",kind!=="text",false,{
+      toRemote:kind!=="toRemote" && kind!=="last",fromRemote:kind!=="fromRemote" && kind!=="last",
+    })])
+    assert.equal(ui.phase.value,"closed")
+    assert.deepEqual(ui.commands,[])
+    ui.unmount()
+  }
+  const ui=await clipboardHome()
+  ui.rdp.share=async()=>({...revokedDirections,fileClipboardToRemote:true,fileClipboardFromRemote:false})
+  await ui.fileAction("revoke","toRemote")()
+  assert.equal(ui.phase.value,"revokeUnknown")
+  assert.ok(ui.control.value)
+  await ui.disconnect()
+  ui.unmount()
+})
+
+test("file paths require the session drive choice and a current explicit RDPDR grant",async()=>{
+  for(const handover of [true,false]){
+    const ui=setup(false,handover,true,false,{})
+    await ui.start(true)
+    ui.toggle("files")
+    const owner=ui.control.value
+    assert.equal(ui.caps.value.fileTransfer,true)
+    assert.equal(ui.pathAccess.value,undefined)
+    for(const payload of [{textClipboard:true,fileClipboard:true},{fileTransferState:"negotiating"},
+      {fileTransfer:true},{fileTransfer:null},{fileTransferState:"allowed",fileTransfer:false},{fileTransfer:"allowed"}]){
+      ui.ws.event("capabilities",payload)
+      assert.equal(ui.pathAccess.value,undefined)
+      assert.equal(ui.driveBlocked.value,false)
+    }
+    ui.ws.event("capabilities",{fileTransfer:true,fileTransferState:"allowed"})
+    const old=ui.pathAccess.value
+    assert.ok(old(owner))
+    assert.equal(old({...owner}),false)
+    ui.ws.event("capabilities",{textClipboard:false})
+    assert.ok(old(owner))
+    ui.ws.event("capabilities",{fileTransferState:"denied"})
+    assert.equal(ui.driveBlocked.value,true)
+    assert.equal(old(owner),false)
+    ui.ws.event("capabilities",{fileTransferState:"allowed"})
+    assert.equal(old(owner),false)
+    for(const key of ["active","visible","obstructed"]){
+      const prior=ui.pathAccess.value
+      assert.ok(prior(owner))
+      ui.props[key]=key==="obstructed"
+      assert.equal(prior(owner),false)
+      ui.props[key]=key!=="obstructed"
+      assert.equal(prior(owner),false)
+    }
+    const prior=ui.pathAccess.value
+    ui.toggle("files")
+    ui.toggle("files")
+    assert.equal(prior(owner),false)
+    assert.ok(ui.pathAccess.value(owner))
+    const visible=ui.pathAccess.value
+    ui.doc.hidden=true
+    ui.doc.dispatchEvent(new Event("visibilitychange"))
+    assert.equal(ui.pathAccess.value,undefined)
+    ui.doc.hidden=false
+    ui.doc.dispatchEvent(new Event("visibilitychange"))
+    assert.equal(visible(owner),false)
+    assert.ok(ui.pathAccess.value(owner))
+    const beforeRefresh=ui.pathAccess.value
+    ui.send("refresh")
+    assert.equal(beforeRefresh(owner),false)
+    for(const partial of [{fileTransfer:true},{textClipboard:true},{fileTransferState:"unknown"}]){
+      ui.ws.event("capabilities",partial)
+      assert.equal(ui.pathAccess.value,undefined)
+    }
+    ui.ws.event("capabilities",{fileTransferState:"allowed"})
+    assert.ok(ui.pathAccess.value(owner))
+    assert.equal(beforeRefresh(owner),false)
+    ui.drive.value=false
+    assert.equal(ui.pathAccess.value,undefined)
+    ui.unmount()
+  }
+  const noDrive=setup()
+  await noDrive.mounted()
+  await noDrive.login()
+  noDrive.ws.onopen()
+  noDrive.ws.event("ready",size)
+  noDrive.onSynced(true)
+  noDrive.drive.value=true
+  noDrive.toggle("files")
+  noDrive.ws.event("capabilities",{fileTransfer:true,fileTransferState:"allowed"})
+  assert.equal(noDrive.pathAccess.value,undefined)
+  assert.equal(noDrive.fileRevoker.value,undefined)
+  noDrive.unmount()
+})
+
+async function dropPanel(desktop){
+  const ui=setup(false,true,true,desktop,{})
+  await ui.start()
+  const received=[]
+  let revision=0
+  ui.files.value={
+    reserveDrop(){const request=++revision;return ()=>request===revision},
+    invalidateSelection(){revision++},cancelAll(){revision++},relinquish(){revision++},
+    offerLocal:paths=>received.push(paths),addFiles:files=>received.push(files.map(f=>f.name)),
+    dropEntries:entries=>received.push(entries.map(e=>e.name)),
+  }
+  ui.received=received
+  ui.submit=name=>desktop?ui.nativeDrop({paths:["/"+name]}):ui.drop({dataTransfer:{
+    files:[new File(["x"],name)],items:[{kind:"file",webkitGetAsEntry:()=>null}],
+  }})
+  return ui
+}
+
+test("drop survives picker blur but not same-tick close, denial, obstruction, handover or a newer drop",async()=>{
+  for(const desktop of [true,false]){
+    const ui=await dropPanel(desktop)
+    const first=ui.submit("first")
+    ui.doc.hasFocus=()=>false
+    ui.events.dispatchEvent(new Event("blur"))
+    await first
+    assert.deepEqual(ui.received,[[desktop?"/first":"first"]])
+    ui.doc.hasFocus=()=>true
+    ui.events.dispatchEvent(new Event("focus"))
+    for(const change of [
+      ()=>{ui.toggle("");ui.toggle("files")},
+      ()=>{ui.props.obstructed=true;ui.props.obstructed=false},
+      ()=>{ui.props.active=false;ui.props.active=true},
+      ()=>{ui.pairing.value=true;ui.pairing.value=false},
+      ()=>{ui.ws.event("capabilities",{fileTransfer:false});ui.ws.event("capabilities",{fileTransfer:true})},
+      ()=>ui.files.value.cancelAll(),
+    ]){
+      const late=ui.submit("late")
+      change()
+      await late
+      assert.equal(ui.received.length,1)
+    }
+    await Promise.all([ui.submit("old"),ui.submit("latest")])
+    assert.deepEqual(ui.received.slice(1),[[desktop?"/latest":"latest"]])
+    const retired=ui.submit("retired")
+    ui.ws.event("ownership",{active:false},2)
+    await retired
+    assert.equal(ui.received.length,2)
+    ui.unmount()
+  }
+})
+
+test("incomplete drop metadata never silently uploads a subset or posts a stale warning",async()=>{
+  const ui=await dropPanel(false)
+  const file=new File(["x"],"regular"),folder=new File([],"directory")
+  const entry={kind:"file",webkitGetAsEntry:()=>({name:"entry"})}
+  for(const dataTransfer of [
+    {files:[file,folder],items:[entry,{kind:"file"}]},
+    {files:[file],items:[entry,entry]},
+    {files:[folder],items:[]},
+    {files:[file],items:[{kind:"file",webkitGetAsEntry(){throw Error("private")}}]},
+  ]){
+    ui.notice.value=""
+    await ui.drop({dataTransfer})
+    assert.equal(ui.notice.value,"rdp.useFolder")
+    assert.deepEqual(ui.received,[])
+  }
+  const stale=ui.drop({dataTransfer:{files:[],items:[]}})
+  ui.notice.value="current"
+  await Promise.all([stale,ui.drop({dataTransfer:{files:[file],items:[entry]}})])
+  assert.equal(ui.notice.value,"current")
+  assert.deepEqual(ui.received,[["entry"]])
+  ui.unmount()
+})
+
+const revokedFiles={drive:false,fileClipboard:false,textClipboard:false,requiresReconnect:true,disconnected:true}
+const revokedDirections={...revokedFiles,textToRemote:false,textFromRemote:false,reason:"RDP_RECONNECT_REQUIRED"}
+async function filePanel(directions=true,direct=true) {
+  const ui=setup(false,direct,directions,false,{})
+  await ui.start()
+  ui.toggle("files")
+  ui.ws.event("capabilities",{fileTransfer:true,fileTransferState:"allowed"})
+  ui.transfers=[]
+  ui.files.value={outstanding:true,revoke:()=>ui.transfers.push("abort"),
+    relinquish:()=>ui.transfers.push("retire"),cancelAll:()=>ui.transfers.push("cancel")}
+  ui.puts=[]
+  ui.reply=Promise.withResolvers()
+  ui.rdp.share=(owner,request)=>{ui.puts.push([owner,request]);return ui.reply.promise}
+  return ui
+}
+
+test("file revocation warns about pending retrieval and transfers in both languages, cancel changes nothing",async()=>{
+  for(const [locale,warning,home] of [[zh,/断开.*取消传输.*清空交换区.*取消.*保存/,/原标签/],
+    [en,/disconnect.*cancel transfers.*clear the exchange.*cancel.*save/,/original tab/]]){
+    const ui=await filePanel()
+    const owner=ui.control.value,copy=ui.pathAccess.value
+    const prompts=[]
+    ui.confirm(key=>{prompts.push(locale[key.slice(4)]);return false})
+    await ui.fileRevoker.value()
+    assert.match(prompts[0],warning)
+    assert.match(locale.revokeAtHome,home)
+    assert.ok(locale.revokeDisconnect && locale.revokeCleanup && locale.revokeUnknown && locale.revokeFiles)
+    assert.equal(copy(owner),true)
+    ui.disconnect()
+    assert.equal(prompts[1],locale.transferLoss)
+    ui.files.value.outstanding=false
+    await ui.fileRevoker.value()
+    assert.match(prompts[2],warning)
+    ui.disconnect()
+    assert.equal(prompts[3],locale.loss)
+    assert.equal(ui.control.value,owner)
+    assert.equal(ui.phase.value,"online")
+    assert.deepEqual(ui.transfers,[])
+    assert.deepEqual(ui.puts,[])
+    ui.unmount()
+  }
+})
+
+test("only active home may revoke, even after remote denial, once with the existing text grant",async()=>{
+  for(const direct of [false,true]) for(const directions of [false,true]){
+    const ui=await filePanel(directions,direct)
+    const click=ui.fileRevoker.value,owner=ui.control.value,copy=ui.pathAccess.value
+    let prompts=0
+    ui.confirm(()=>{prompts++;return true})
+    for(const key of ["active","visible","obstructed"]){
+      ui.props[key]=key==="obstructed"
+      await click()
+      assert.equal(ui.fileRevoker.value,undefined)
+      ui.props[key]=key!=="obstructed"
+    }
+    ui.doc.hasFocus=()=>false
+    ui.events.dispatchEvent(new Event("blur"))
+    assert.equal(ui.fileRevoker.value,undefined)
+    await click()
+    ui.doc.hasFocus=()=>true
+    ui.events.dispatchEvent(new Event("focus"))
+    ui.pairing.value=true
+    await click()
+    ui.pairing.value=false
+    ui.toggle("clipboard")
+    await click()
+    ui.toggle("files")
+    assert.equal(prompts,0)
+    ui.ws.event("capabilities",{fileTransfer:false})
+    assert.equal(ui.driveBlocked.value,true)
+    const pending=ui.fileRevoker.value()
+    await click()
+    ui.move()
+    await ui.reconnect()
+    ui.disconnect()
+    ui.ws.event("capabilities",{fileTransfer:true,fileTransferState:"allowed"})
+    ui.ws.event("ready",size)
+    assert.equal(ui.phase.value,"revokingFiles")
+    assert.equal(ui.open,undefined)
+    assert.equal(ui.fileRevoker.value,undefined)
+    assert.equal(copy(owner),false)
+    assert.equal(prompts,1)
+    assert.deepEqual(ui.transfers,["abort"])
+    assert.deepEqual(ui.puts,[[owner,protocol.sharingRequest(directions,false,true,false)]])
+    if(direct) ui.ws.event("closed",{})
+    ui.ws.onclose()
+    assert.equal(ui.phase.value,"revokingFiles")
+    ui.reply.resolve(directions?revokedDirections:revokedFiles)
+    await pending
+    assert.equal(ui.phase.value,"closed")
+    assert.equal(ui.detail.value,"")
+    assert.equal(ui.control.value,undefined)
+    ui.unmount()
+    assert.equal(ui.calls.filter(c=>c==="login").length,1)
+    assert.ok(!ui.calls.some(c=>c[0]==="delete"))
+  }
+})
+
+test("socket rotation and losing authority during confirmation invalidate the rendered action",async()=>{
+  const ui=await filePanel(),old=ui.fileRevoker.value
+  ui.ws.onclose()
+  await ui.resume()
+  ui.ws.onopen()
+  ui.ws.event("ready",size)
+  ui.onSynced(true)
+  ui.toggle("files")
+  await old()
+  ui.confirm(()=>{ui.ws.event("ownership",{active:false},2);return true})
+  await ui.fileRevoker.value()
+  assert.deepEqual(ui.puts,[])
+  assert.equal(ui.control.value,undefined)
+  assert.ok(!ui.transfers.includes("abort"))
+  ui.unmount()
+})
+
+test("closing the tab during PUT only needs a fallback DELETE if termination remains unconfirmed",async()=>{
+  for(const result of [revokedDirections,Error("offline"),Error("RDP_CLEANUP_PENDING")]){
+    const ui=await filePanel(),owner=ui.control.value,pending=ui.fileRevoker.value()
+    ui.unmount()
+    assert.ok(!ui.calls.some(c=>c[0]==="delete"))
+    if(result instanceof Error) ui.reply.reject(result)
+    else ui.reply.resolve(result)
+    await pending
+    assert.deepEqual(ui.calls.filter(c=>c[0]==="delete"),result.message==="offline"?[["delete",owner]]:[])
+  }
+})
+
+test("missing or contradictory revocation evidence keeps authority for explicit disconnect even after transport loss",async()=>{
+  for(const result of [null,revokedFiles,{...revokedDirections,drive:true},{...revokedDirections,fileClipboard:true},
+    {...revokedDirections,disconnected:false},{...revokedDirections,textFromRemote:true},
+    {...revokedDirections,requiresReconnect:false},Error("timeout private")]){
+    const ui=await filePanel(),owner=ui.control.value
+    const pending=ui.fileRevoker.value()
+    ui.ws.onclose()
+    if(result instanceof Error) ui.reply.reject(result)
+    else ui.reply.resolve(result)
+    await pending
+    await ui.resume()
+    assert.equal(ui.phase.value,"revokeUnknown")
+    assert.equal(ui.detail.value,"rdp.revokeDisconnect")
+    assert.equal(ui.control.value,owner)
+    assert.equal(ui.fileRevoker.value,undefined)
+    const deletes=[]
+    ui.rdp.close=async c=>{deletes.push(c);if(deletes.length===1)throw Error("offline");return {closed:true}}
+    await ui.disconnect()
+    assert.equal(ui.control.value,owner)
+    assert.equal(ui.phase.value,"revokeUnknown")
+    await Promise.all([ui.disconnect(),ui.disconnect()])
+    assert.deepEqual(deletes,[owner,owner])
+    assert.equal(ui.phase.value,"closed")
+    assert.equal(ui.puts.length,1)
+    ui.unmount()
+  }
+})
+
+test("closed before or after a lost response and server cleanup pending never imply confirmed cleanup",async()=>{
+  for(const order of ["first","last","cleanup"]){
+    const ui=await filePanel(),pending=ui.fileRevoker.value()
+    if(order==="first") ui.ws.event("closed",{})
+    ui.reply.reject(Error(order==="cleanup"?"conflict: RDP_CLEANUP_PENDING":"timeout"))
+    await pending
+    if(order==="last") ui.ws.event("closed",{})
+    assert.equal(ui.phase.value,"closed")
+    assert.equal(ui.detail.value,"rdp.revokeCleanup")
+    assert.equal(ui.control.value,undefined)
+    ui.unmount()
+    assert.ok(!ui.calls.some(c=>c[0]==="delete"))
+  }
+})
+
+test("guest preview and controller cannot revoke, late home PUT cannot close a returned or new session",async()=>{
+  const guest=await previewGuest({fileTransfer:true,fileTransferState:"allowed"},false)
+  guest.toggle("files")
+  assert.equal(guest.fileRevoker.value,undefined)
+  guest.ack()
+  guest.ws.event("ownership",grant,2)
+  assert.equal(guest.fileRevoker.value,undefined)
+  guest.unmount()
+  const ui=await filePanel(),old=ui.fileRevoker.value
+  const pending=old()
+  ui.ws.event("ownership",{active:false},2)
+  ui.ws.event("ready",ready,2)
+  ui.ack(2)
+  ui.ws.event("ownership",{...grant,controlToken:"returned"},3)
+  assert.equal(ui.phase.value,"revokeUnknown")
+  assert.equal(ui.control.value.controlToken,"returned")
+  await ui.disconnect()
+  await ui.reconnect()
+  ui.drive.value=true
+  await ui.login()
+  ui.ws.onopen()
+  ui.ws.event("ready",size)
+  ui.onSynced(true)
+  ui.toggle("files")
+  await old()
+  ui.reply.resolve(revokedDirections)
+  await pending
+  assert.equal(ui.phase.value,"online")
+  assert.equal(ui.puts.length,1)
+  assert.equal(typeof ui.fileRevoker.value,"function")
+  ui.unmount()
+})
+
+test("an explicit sharing revocation cannot be undone by an RDPDR capability alone",async()=>{
+  const ui=setup()
+  await ui.start()
+  ui.toggle("files")
+  ui.ws.event("capabilities",{fileTransfer:true,fileTransferState:"allowed"})
+  const copy=ui.pathAccess.value
+  assert.ok(copy(ui.control.value))
+  ui.rdp.share=async(_,request)=>({...request,drive:false,disconnected:false,requiresReconnect:true})
+  await ui.revokeText("both")
+  ui.ws.event("capabilities",{fileTransfer:true,fileTransferState:"allowed"})
+  assert.equal(ui.fileRevoker.value,undefined)
+  assert.equal(copy(ui.control.value),false)
+  assert.equal(ui.pathAccess.value,undefined)
+  assert.equal(ui.drive.value,true)
+  ui.unmount()
+})
+
+test("preview, retired owners and resumed sockets cannot lend a path grant to the next controller",async()=>{
+  const home=setup(),guest=await previewGuest({fileTransfer:true,fileTransferState:"allowed"},false)
+  await home.start()
+  home.toggle("files")
+  home.ws.event("capabilities",{fileTransfer:true,fileTransferState:"allowed"})
+  const owner=home.control.value,access=home.pathAccess.value
+  assert.ok(access(owner))
+  home.pairing.value=true
+  assert.equal(access(owner),false)
+  guest.ws.event("capabilities",{fileTransfer:true,fileTransferState:"allowed"})
+  guest.ack()
+  assert.equal(guest.pathAccess.value,undefined)
+  home.ws.event("ownership",{active:false},2)
+  guest.ws.event("ownership",grant,2)
+  guest.toggle("files")
+  assert.equal(guest.driveStatus.value,"unknown")
+  assert.equal(guest.pathAccess.value,undefined)
+  guest.ws.event("capabilities",{textClipboard:true},2)
+  guest.ws.event("capabilities",{fileTransfer:true,fileTransferState:"allowed"},1)
+  assert.equal(guest.pathAccess.value,undefined)
+  guest.ws.event("capabilities",{fileTransfer:true,fileTransferState:"allowed"},2)
+  const guestAccess=guest.pathAccess.value,guestOwner=guest.control.value
+  assert.ok(guestAccess(guestOwner))
+  assert.equal(access(owner),false)
+  home.ws.event("ready",ready,2)
+  home.ws.event("capabilities",{fileTransfer:true,fileTransferState:"allowed"},2)
+  home.ack(2)
+  guest.ws.event("ownership",{active:false},3)
+  home.ws.event("ownership",{...grant,controlToken:"returned"},3)
+  home.toggle("files")
+  assert.equal(guestAccess(guestOwner),false)
+  assert.equal(home.pathAccess.value,undefined)
+  home.ws.event("capabilities",{fileTransferState:"allowed"},3)
+  const current=home.control.value,prior=home.pathAccess.value,oldSocket=home.ws
+  assert.ok(prior(current))
+  assert.equal(access(owner),false)
+  oldSocket.onclose()
+  await home.resume()
+  home.ws.onopen()
+  home.ws.event("ready",size,3)
+  home.onSynced(true)
+  home.toggle("files")
+  oldSocket.event("capabilities",{fileTransfer:true,fileTransferState:"allowed"},3)
+  assert.equal(home.pathAccess.value,undefined)
+  home.ws.event("capabilities",{fileTransfer:true,fileTransferState:"allowed"},3)
+  assert.ok(home.pathAccess.value(current))
+  assert.equal(prior(current),false)
+  home.unmount()
+  guest.unmount()
+})
+
+test("only a paired Tauri guest with explicit capabilities promotes after preview ACK and ownership",async()=>{
+  for(const [patch,desktop,enabled] of [[{},true,true],[{},false,false],[{nativeWindow:false},true,false],
+    [{nativeWindow:undefined},true,false],[{nativeWindow:"true"},true,false],[{renderers:["canvas2d"]},true,false]]){
+    const guest=await previewGuest(patch,desktop)
+    assert.equal(guest.port.desktopDirect,desktop)
+    assert.equal(guest.target===rendezvousId,desktop)
+    assert.deepEqual(guest.calls.at(-1),["reset",1280,720,true,undefined,true])
+    guest.ws.event("ownership",grant,2)
+    guest.ack()
+    guest.ack()
+    guest.ws.event("ownership",{...grant,controlToken:" "},2)
+    guest.ws.event("ownership",grant,3)
+    assert.deepEqual(guest.activations,[])
+    guest.ws.event("ownership",grant,2)
+    guest.ws.event("ownership",grant,2)
+    assert.deepEqual(guest.activations,[enabled?{sid:"sid",viewId:rendezvousId,controlToken:"new"}:undefined])
+    assert.deepEqual(guest.ws.sent.map(m=>m.type),["attach","ack"])
+    guest.pagehide()
+    guest.unmount()
+    assert.deepEqual(guest.ws.sent.map(m=>m.type),["attach","ack","return"])
+    assert.equal(guest.control.value,undefined)
+    assert.ok(!guest.calls.some(c=>c[0]==="delete"))
+  }
+})
+
+test("independent GPU probes cannot change the Tauri direct handover target",async()=>{
+  const canvas={...nativeCaps,renderers:["canvas2d"]}
+  const legacy={...nativeCaps,nativeWindow:undefined}
+  for(const [homeCaps,guestCaps,promote] of [[nativeCaps,canvas,false],[nativeCaps,legacy,false],
+    [canvas,nativeCaps,true],[legacy,nativeCaps,true],[legacy,legacy,false]]){
+    const home=setup(false,true,undefined,true),guest=setup(true,true,undefined,true)
+    home.rdp.capabilities=async()=>homeCaps
+    guest.rdp.capabilities=async()=>guestCaps
+    const bindings=[]
+    guest.screen.value.activate=binding=>bindings.push(binding)
+    await home.start()
+    home.move()
+    await guest.mounted()
+    assert.equal(home.open.desktopDirect,true)
+    assert.equal(guest.port.desktopDirect,true)
+    assert.equal(guest.target,rendezvousId)
+    await home.open.approve(home.port,guest.target)
+    assert.deepEqual(home.calls.at(-1),["ticket","old",rendezvousId,1,"handover"])
+    guest.port.onmessage({data:home.messages[0]})
+    guest.ws.onopen()
+    assert.equal(guest.ws.sent[0].viewId,rendezvousId)
+    guest.ws.event("ready",ready)
+    guest.ack()
+    assert.deepEqual(bindings,[])
+    guest.ws.event("ownership",grant,2)
+    home.ws.event("ownership",{active:false},2)
+    assert.ok(home.moved.value && guest.interactive.value)
+    assert.deepEqual(bindings,[promote?{sid:"sid",controlToken:"new",viewId:rendezvousId}:undefined])
+  }
+})
+
+test("main native rendering remains independent of guest capability and legacy relay stays canvas",async()=>{
+  for(const handover of [false,true]){
+    const home=setup(false,handover,undefined,true)
+    home.rdp.capabilities=async()=>({...nativeCaps,handover,nativeWindow:!handover})
+    await home.start()
+    assert.equal(home.calls.at(-1)[4].controlToken,"old")
+    home.move()
+    assert.equal(home.open.desktopDirect,handover)
+    const guest=setup(true,handover,undefined,true)
+    guest.rdp.capabilities=home.rdp.capabilities
+    await guest.mounted()
+    assert.equal(guest.port.desktopDirect,handover)
+    if(!handover){
+      guest.port.onmessage({data:{type:"size",...size}})
+      assert.deepEqual(guest.calls.at(-1),["reset",1280,720])
+      assert.equal(guest.sockets.length,0)
+    }
+  }
+})
+
+test("native guest refuses a ticket addressed to another window",async()=>{
+  const guest=setup(true,true,undefined,true)
+  guest.rdp.capabilities=async()=>nativeCaps
+  await guest.mounted()
+  guest.port.onmessage({data:{sid:"sid",viewId:crypto.randomUUID(),generation:1,ticket:"once"}})
+  assert.equal(guest.phase.value,"error")
+  assert.equal(guest.sockets.length,0)
+  assert.equal(guest.control.value,undefined)
+  assert.deepEqual(guest.messages,[])
+})
+
+test("guest return waits for detach, reclaim or close fences late completion without DELETE",async()=>{
+  for(const outcome of ["return","reclaim","simultaneous","close"]){
+    const guest=await previewGuest()
+    guest.ack()
+    guest.ws.event("ownership",grant,2)
+    const pending=Promise.withResolvers()
+    guest.screen.value.bindNative=()=>pending.promise
+    guest.screen.value.retireNative=()=>guest.calls.push("retired")
+    const returning=guest.requestReturn()
+    assert.equal(guest.ws.sent.at(-1).type,"ack")
+    if(outcome==="reclaim") guest.ws.event("ownership",{active:false},3)
+    if(outcome==="simultaneous") guest.ws.event("nativeFallback",{reason:"handover"},2)
+    if(outcome==="close") guest.pagehide()
+    pending.resolve()
+    await returning
+    assert.equal(guest.ws.sent.filter(m=>m.type==="return").length,outcome==="return"?1:0)
+    assert.ok(!guest.calls.some(c=>c[0]==="delete"))
+  }
+})
+
+test("server handover fallback retires native once, failed handover can restore the current owner",async()=>{
+  const guest=await previewGuest()
+  guest.ack()
+  guest.ws.event("ownership",grant,2)
+  const log=[]
+  guest.screen.value.retireNative=()=>log.push("retire")
+  guest.screen.value.bindNative=async binding=>log.push(binding.controlToken)
+  guest.ws.event("nativeFallback",{reason:"handover"},2)
+  guest.ws.event("handoverFailed",{},2)
+  assert.deepEqual(log,["retire","new"])
+  assert.ok(guest.interactive.value)
+})
+
+for (const [isTauri,native] of [[true,true],[true,false],[false,false]]) test((native ? "Native" : isTauri ? "Tauri" : "Web")+" private rendezvous, one-shot view ID, no URL authorization", { timeout:3000 }, async () => {
+  const parent = { setTimeout }
+  const guest = { setTimeout, opener:parent }
+  const site = new URL("https://app.example/index.html?unrelated=secret")
+  let childUrl, nativeListener, messageListener, childPort
+  const started = Promise.withResolvers()
+  const paired = Promise.withResolvers()
+  const listeners = new Set()
+  class WebviewWindow {
+    constructor(label, options) {
+      this.label = label
+      assert.equal(options.dragDropEnabled,true)
+      childUrl = new URL(options.url)
+      WebviewWindow.current=this
+      started.resolve()
+    }
+    async once(){}
+    async listen(name,callback){
+      assert.equal(name,"rdp-pair")
+      nativeListener = callback
+      listeners.add(callback)
+      return () => listeners.delete(callback)
+    }
+    async emitTo(label,name,payload){
+      assert.equal(label,this.label)
+      assert.equal(name,"rdp-pair")
+      nativeListener({payload})
+    }
+  }
+  parent.open = url => {
+    childUrl = new URL(url)
+    started.resolve()
+    return {
+      postMessage(data,origin){
+        assert.equal(origin,site.origin)
+        messageListener({data,origin,source:parent})
+      },
+    }
+  }
+  guest.addEventListener = (_,callback) => {
+    messageListener = callback
+    listeners.add(callback)
+    const data = {rendezvous:childUrl.searchParams.get("rendezvous"), name:crypto.randomUUID()}
+    callback({data,origin:"https://other.example",source:parent})
+    callback({data,origin:site.origin,source:{}})
+  }
+  guest.removeEventListener = (_,callback)=>listeners.delete(callback)
+  const create = new Function("window","location","isTauri","platform",pairingCode)
+  const platform = { WebviewWindow,getCurrentWebviewWindow:()=>WebviewWindow.current }
+  const home = create(parent,site,isTauri,platform)
+  const cancel = home.openRdpWindow("Desktop",(port,id)=>paired.resolve({port,id}),()=>paired.reject(Error("timeout")),native)
+  let homePort
+  try {
+    await started.promise
+    assert.deepEqual([...childUrl.searchParams.keys()],["newwin","kind","rendezvous"])
+    assert.equal(childUrl.hash,"")
+    const id = native ? childUrl.searchParams.get("rendezvous") : crypto.randomUUID()
+    const child = create(guest,childUrl,isTauri,platform)
+    childPort = await child.pairRdpWindow(id,native)
+    const result = await paired.promise
+    homePort = result.port
+    assert.equal(result.id,id)
+    assert.equal(homePort.name,childPort.name)
+    assert.notEqual(homePort.name,childUrl.searchParams.get("rendezvous"))
+    assert.equal(listeners.size,0)
+    if (!isTauri) assert.equal(guest.opener,null)
+  } finally { cancel(); homePort?.close(); childPort?.close() }
+})
+
+test("ticket request uses current generation, the owner header and no credential in the URL", async () => {
+  const source = readFileSync(new URL("../../api/rdp.ts", import.meta.url), "utf8")
+    .replace(/^import .*$/gm,"").replace(/^export /gm,"")
+  const api = new Function("request",stripTypeScriptTypes(source)+";return rdp")((url,options)=>({url,options}))
+  const owner = {sid:"sid",controlToken:"private"}
+  const {url,options} = api.ticket(owner,"guest",7,"handover")
+  assert.equal(url,"/api/rdp/sessions/sid/tickets")
+  assert.equal(options.method,"POST")
+  assert.equal(options.headers["X-RDP-Control"],"private")
+  assert.deepEqual(options.json,{viewId:"guest",generation:7,purpose:"handover"})
+  assert.deepEqual(api.ticket(owner,"home").options.json,{viewId:"home",generation:1,purpose:"resume"})
+})
+
+test("hidden preview and first visible desktop acknowledge only after a full canvas publish",async()=>{
+  const [frames,native,web]=await Promise.all([import("../rdpFrame.ts"),import("../rdpNative.ts"),import("../rdpWeb.ts")])
+  const setup=readFileSync(new URL("../../components/RdpScreen.vue",import.meta.url),"utf8")
+    .split("</script>")[0].split('<script setup lang="ts">')[1].replace(/^import .*$/gm,"")
+  const log=[]
+  const ref=value=>({value})
+  const doc={hidden:true,hasFocus:()=>true,createElement:()=>({
+    addEventListener(){},getContext:()=>({putImageData(){log.push("stage")},drawImage(){log.push("publish")}}),
+  })}
+  const props={visible:false,active:true}
+  const watchers=[]
+  const bindings={...diagnosticsHelpers,shallowReactive:value=>value,...protocol,...frames,...native,...web,createRdpIme,defineProps:()=>props,
+    defineEmits:()=>((name,type)=>{if(name==="send") log.push(type)}),
+    useI18n:()=>({t:k=>k}),ref,computed:f=>({ get value(){return f()} }),
+    nextTick:fn=>Promise.resolve().then(fn),watch(get,notify){if(typeof get==="function") watchers.push({get,notify})},onMounted(){},onBeforeUnmount(){},defineExpose(){},
+    document:doc,cancelAnimationFrame(){},isTauri:false,openGpu:async()=>{throw Error("wasm")},
+  }
+  globalThis.document=doc
+  globalThis.ImageData=class{}
+  try {
+    const screen=new Function(...Object.keys(bindings),stripTypeScriptTypes(setup)+
+      ";return {canvas,reset,accept,enabled,vw,vh,pageVisible}")(...Object.values(bindings))
+    screen.canvas.value={replaceChildren(){}}
+    screen.reset(2,1,true,undefined,true)
+    await screen.accept(new Uint32Array([1,1,1,0,1,1,0,0,2,1,0,8,0,0]).buffer)
+    assert.deepEqual(log,["stage","publish","ack"])
+    assert.equal(screen.enabled(),false)
+    await screen.accept(new Uint32Array([1,1,2,1,0,1,0,0,2,1,0,8,0,0]).buffer)
+    assert.deepEqual(log,["stage","publish","ack"])
+
+    log.length=0
+    props.visible=screen.pageVisible.value=true
+    screen.reset(2,1,true,undefined,false,true)
+    await screen.accept(new Uint32Array([1,1,1,0,1,1,0,0,2,1,0,8,0,0]).buffer)
+    assert.deepEqual(log,[])
+    const before=watchers.map(w=>w.get())
+    screen.vw.value=2
+    screen.vh.value=1
+    watchers.forEach(({get,notify},i)=>{if(before[i]===false && get()===true) notify(true)})
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.deepEqual(log,["stage","publish","ack"])
+  } finally {delete globalThis.document;delete globalThis.ImageData}
+})
+
+test("screen IPC simulation fences late layout and expired detach, keeps live detach failure fatal",async()=>{
+  const [frames,native,web]=await Promise.all([import("../rdpFrame.ts"),import("../rdpNative.ts"),import("../rdpWeb.ts")])
+  const source=readFileSync(new URL("../../components/RdpScreen.vue",import.meta.url),"utf8")
+    .split("</script>")[0].split('<script setup lang="ts">')[1].replace(/^import .*$/gm,"")
+    .replaceAll('import("@tauri-apps/api/core")',"Promise.resolve(core)")
+  const ref=value=>({value})
+  const log=[]
+  const tick=()=>new Promise(resolve=>setImmediate(resolve))
+  const first=Promise.withResolvers()
+  const bindings={...diagnosticsHelpers,shallowReactive:value=>value,...protocol,...frames,...native,...web,createRdpIme,defineProps:()=>({visible:true,active:true}),
+    defineEmits:()=>((name,type)=>{if(name!=="synced")log.push([name,type])}),
+    useI18n:()=>({t:k=>k}),ref,computed:f=>({get value(){return f()}}),
+    nextTick:fn=>Promise.resolve().then(fn),watch(){},onMounted(){},onBeforeUnmount(){},defineExpose(){},
+    document:{hidden:false},window:{devicePixelRatio:1,setTimeout:()=>0},cancelAnimationFrame(){},isTauri:true,
+    nativeRect:()=>({x:0,y:0,width:320,height:240}),
+    core:{async invoke(command,args){
+      const token=(args.layout??args).controlToken
+      log.push([command,token])
+      return command==="rdp_native_layout" && (token!=="first" || first.promise)
+    }},
+  }
+  const screen=new Function(...Object.keys(bindings),stripTypeScriptTypes(source)+
+    ";return {canvas,viewport,reset,accept,activate,bindNative,native,vw,vh}")(...Object.values(bindings))
+  screen.canvas.value={replaceChildren(){}}
+  screen.viewport.value={}
+  screen.vw.value=320
+  screen.vh.value=240
+  const owner={sid:"sid",viewId:rendezvousId,controlToken:"first"}
+  screen.reset(2,1,true,undefined,true)
+  await tick()
+  assert.deepEqual(log,[])
+  screen.activate(owner)
+  await tick()
+  assert.deepEqual(log,[["rdp_native_layout","first"]])
+  await screen.accept(new Uint32Array([1,1,1,0,1,1,0,0,2,1,0,8,0,0]).buffer)
+  screen.reset()
+  first.resolve(true)
+  await tick()
+  assert.deepEqual(log,[["rdp_native_layout","first"],["rdp_native_detach","first"]])
+  assert.equal(screen.native.reserved,false)
+  screen.reset(2,1,true,{...owner,controlToken:"second"})
+  await tick()
+  assert.ok(screen.native.active)
+  await screen.bindNative()
+  assert.deepEqual(log.slice(2),[["rdp_native_layout","second"],["rdp_native_detach","second"],["failed","detach"]])
+})
+
+test("directional sharing always matches the aggregate and omits new fields on legacy servers",async()=>{
+  for (const to of [true,false]) for (const from of [true,false]) {
+    const legacy={drive:true,fileClipboard:false,textClipboard:to||from}
+    assert.deepEqual(protocol.sharingRequest(false,true,to,from),legacy)
+    assert.deepEqual(protocol.sharingRequest(true,true,to,from),{...legacy,textToRemote:to,textFromRemote:from})
+  }
+  for(const enabled of [undefined,false,true]){
+    const home=setup(false,true,enabled)
+    await home.start()
+    assert.deepEqual(home.calls.find(c=>c?.drive),protocol.sharingRequest(!!enabled,true,true,false))
+    let body
+    home.rdp.share=async(owner,sharing)=>{
+      assert.equal(owner.controlToken,"old")
+      body=sharing
+      return {...sharing,requiresReconnect:false,disconnected:false}
+    }
+    home.outbound.value="clear me"
+    await home.revokeText(enabled?"to":"both")
+    assert.deepEqual(body,protocol.sharingRequest(!!enabled,true,false,false))
+    assert.equal(home.toRemote.value,false)
+    assert.equal(home.outbound.value,"")
+    home.unmount()
+  }
+})
+
+test("guest respects individual WS directions, missing or inconsistent grants fail closed",async()=>{
+  for(const [fields,to,from] of [
+    [{textToRemote:true,textFromRemote:false},true,false],
+    [{textToRemote:false,textFromRemote:true},false,true],
+    [{textToRemote:true},false,false],
+    [{},false,false],
+    [{textClipboard:false,textToRemote:true,textFromRemote:true},false,false],
+  ]){
+    const guest=setup(true,true,true)
+    await guest.mounted()
+    guest.port.onmessage({data:{sid:"sid",viewId:guest.target,generation:1,ticket:"once"}})
+    guest.ws.onopen()
+    guest.ws.event("ready",ready)
+    guest.ack()
+    guest.ws.event("ownership",{...grant,...fields},2)
+    assert.deepEqual([guest.toRemote.value,guest.fromRemote.value],[to,from])
+    guest.send("clipboard",{text:"out"})
+    assert.equal(guest.ws.sent.at(-1).type==="clipboard",to)
+    guest.ws.event("clipboard",{text:"in"},2)
+    assert.equal(guest.inbound.value,from?"in":"")
+    guest.ws.event("capabilities",{textClipboard:false},2)
+    assert.equal(guest.inbound.value,"")
+    guest.unmount()
+  }
+})
+
+test("home intersects grants, remounts file panel on rotation and retries resume without DELETE",async()=>{
+  const home=setup(false,true,true)
+  await home.start()
+  const revision=home.filesRevision.value
+  home.ws.event("ownership",{active:false},2)
+  home.ws.event("ready",ready,2)
+  home.ack(2)
+  home.ws.event("ownership",{...grant,textToRemote:true,textFromRemote:true},3)
+  assert.equal(home.toRemote.value,true)
+  assert.equal(home.fromRemote.value,false)
+  assert.ok(home.filesRevision.value>revision)
+  const rotated=home.filesRevision.value
+  home.ws.onclose()
+  const ticket=home.rdp.ticket
+  home.rdp.ticket=async()=>{throw Error("RDP_VIEW_ACTIVE_OR_EXPIRED")}
+  await home.resume()
+  assert.equal(home.phase.value,"detached")
+  assert.equal(home.calls.some(c=>c[0]==="delete"),false)
+  home.rdp.ticket=ticket
+  await home.resume()
+  home.ws.onopen()
+  home.ws.event("ready",size,3)
+  assert.ok(home.filesRevision.value>rotated)
+  assert.equal(home.control.value.controlToken,"new")
+  home.unmount()
+})
+
+test("the current host protocol controls duplicate dispatch and an existing recovering tab takes priority",()=>{
+  const source=readFileSync(new URL("../../composables/useTabs.ts",import.meta.url),"utf8")
+  const body=["findHostNode","openHost","duplicateTab"].map(name=>{
+    const start=source.indexOf("function "+name+"(")
+    const indent=name==="findHostNode"?"":"  "
+    return source.slice(start,source.indexOf("\n"+indent+"}",start)+indent.length+2)
+  }).join("\n")
+  const current={type:"host",id:12,key:"host-12",protocol:"rdp",label:"edited",port:"3389"}
+  const old={hostId:12,hostKey:current.key,key:"old",kind:"ssh"}
+  const tabs={value:[old]}, activated=[], refs=new Map()
+  const bindings={tabs,uncheckedTabs:{value:new Set()},rdpRefs:refs,hostProtocol:protocol.hostProtocol,
+    hostStore:{tree:[current],findHost:()=>current},activateTab:key=>activated.push(key),
+    recordRecentHost(){},hostsPinned:{value:true}}
+  const api=new Function(...Object.keys(bindings),"let tabSeq=0;"+stripTypeScriptTypes(body)+
+    ";return {openHost,duplicateTab}")(...Object.values(bindings))
+  api.duplicateTab(old.key)
+  assert.equal(tabs.value[1].kind,"rdp")
+  tabs.value.push({...tabs.value[1],key:"recovering",status:"closed"})
+  refs.set("recovering",{canResume:()=>true,reopen:()=>activated.push("resume")})
+  api.openHost(current)
+  assert.deepEqual(activated.slice(-2),["recovering","resume"])
+  assert.equal(tabs.value.length,3)
+  current.protocol="telnet"
+  current.port="23"
+  api.duplicateTab("recovering")
+  assert.equal(tabs.value.at(-1).kind,"telnet")
+  assert.equal(tabs.value.at(-1).hostInfo.port,"23")
+})
+
+test("editing only infers the password prompt from explicit absence and preserves untouched credentials",()=>{
+  const source=readFileSync(new URL("../../components/HostForm.vue",import.meta.url),"utf8")
+  const initial=source.slice(source.indexOf("function initialAskPassword"),source.indexOf("const askPassword ="))
+  const save=source.slice(source.indexOf("if (switched.value || form.password.length"),source.indexOf("if (switched.value) {"))
+  const edit=new Function("props","ask","password",stripTypeScriptTypes(initial)+
+    "const askPassword={value:ask??initialAskPassword()},form={password},payload={},switched={value:false};"+
+    save+";return [askPassword.value,payload]")
+  for(const flag of [undefined,null,0,"false",true,false]){
+    const props={mode:"edit",initial:{protocol:"rdp",has_password:flag}}
+    assert.deepEqual(edit(props,undefined,""),[flag===false,{}])
+    assert.deepEqual(edit(props,false,"new"),[false,{password:"new"}])
+    if(flag!==false)assert.deepEqual(edit(props,true,""),[true,{password:""}])
+    props.initial.protocol="ssh"
+    assert.deepEqual(edit(props,undefined,""),[false,{}])
+  }
+})
+
+test("inactive visible canvas receives the latest same-generation shape without enabling input",async()=>{
+  const ui=setup(),received=[]
+  await ui.start()
+  ui.screen.value.remoteCursor=p=>received.push(p.shape.kind)
+  const cursor=(kind,generation=1)=>ui.ws.event("cursor",{epoch:7,position:null,shape:{kind}},generation)
+  cursor("hidden")
+  ui.props.active=false
+  assert.equal(ui.interactive.value,false)
+  cursor("default")
+  cursor("hidden",2)
+  ui.props.visible=false
+  cursor("hidden")
+  ui.props.visible=ui.props.active=true
+  assert.deepEqual(received,["hidden","default"])
+  ui.unmount()
+})
+
+test("reopening a detached tab resumes once and never deletes a recoverable session",async()=>{
+  const ui=setup(),ticket=Promise.withResolvers()
+  await ui.start()
+  ui.ws.onclose()
+  let requests=0
+  ui.rdp.ticket=()=>{requests++;return ticket.promise}
+  const first=ui.reopen()
+  await ui.reopen()
+  await ui.reconnect()
+  assert.equal(requests,1)
+  ticket.resolve({generation:1,ticket:"again"})
+  await first
+  assert.equal(ui.sockets.length,2)
+  assert.equal(ui.calls.filter(c=>c==="login").length,1)
+  assert.ok(!ui.calls.some(c=>c[0]==="delete"))
+  ui.unmount()
+})
+
+test("text revocation cannot trust partial or contradictory disconnect receipts",async()=>{
+  for(const directional of [true,false])for(const result of [
+    {disconnected:true},{...revokedDirections,drive:undefined},{...revokedDirections,fileClipboard:undefined},
+    {...revokedDirections,textFromRemote:undefined},{...revokedDirections,fileClipboardToRemote:false},
+    {...revokedDirections,textToRemote:true},{...revokedDirections,requiresReconnect:false},
+    {...revokedDirections,reason:"private"},{...revokedDirections,fileClipboard:true},
+  ]){
+    const ui=setup(false,true,directional)
+    await ui.start()
+    const owner=ui.control.value
+    ui.rdp.share=async()=>result
+    await ui.revokeText(directional?"to":"both")
+    assert.equal(ui.control.value,owner)
+    assert.equal(ui.toRemote.value,false)
+    assert.equal(ui.notice.value,"rdp.sharingUnknown")
+    await ui.disconnect()
+    assert.equal(ui.phase.value,"closed")
+    assert.deepEqual(ui.calls.filter(c=>c[0]==="delete"),[["delete",owner]])
+    ui.unmount()
+  }
+})
+
+test("explicit close needs the exact acknowledgement and keeps retry available",async()=>{
+  for(const mapped of [true,false])for(const reply of [null,{},true,{closed:1},{closed:false},{closed:true,error:"private"}]){
+    const ui=mapped?await mappedHome():setup()
+    if(!mapped)await ui.start()
+    const owner=ui.control.value,close=ui.rdp.close
+    ui.rdp.close=async()=>reply
+    await ui.disconnect()
+    assert.equal(ui.phase.value,"revokeUnknown")
+    assert.equal(ui.control.value,owner)
+    assert.equal(ui.detail.value,mapped?"rdp.mappingUnknown":"rdp.closeFailed")
+    ui.rdp.close=close
+    await ui.disconnect()
+    assert.equal(ui.phase.value,"closed")
+    assert.equal(ui.control.value,undefined)
+    ui.unmount()
+  }
+})
+
+test("exchange warnings use fixed bilingual messages without terminating the session",async()=>{
+  const ui=setup()
+  await ui.start()
+  for(const [code,key] of Object.entries({RDP_DRIVE_LIMIT:"quota",RDP_FILE_IO:"fileError",
+    RDP_FILE_UNSAFE:"exchangeUnsafe",RDP_FILE_NOT_READY:"notReady"})){
+    ui.ws.event("fileWarning",{code})
+    assert.equal(ui.notice.value,"rdp."+key)
+    assert.ok(zh[key] && en[key])
+    for(const payload of [{code:"private"},{code:"RDP_FILE_IO",extra:"private"}]){
+      ui.ws.event("fileWarning",payload)
+      assert.equal(ui.notice.value,"rdp."+key)
+    }
+    assert.equal(ui.phase.value,"online")
+    assert.equal(ui.ws.readyState,1)
+  }
+  ui.unmount()
+})
+
+test("revocation is fenced by socket and server disconnect never triggers another DELETE",async()=>{
+  for(const stale of [false,true]){
+    const home=setup(false,true,true)
+    await home.start()
+    const result=Promise.withResolvers()
+    home.rdp.share=()=>result.promise
+    const pending=home.revokeText("to")
+    if(stale) home.ws.onclose()
+    result.resolve(revokedDirections)
+    await pending
+    assert.equal(home.phase.value,stale?"detached":"closed")
+    assert.equal(home.calls.some(c=>c[0]==="delete"),false)
+    home.unmount()
+  }
+})
+
+test("snapshot and directional update use the current control header and flat JSON",()=>{
+  const source=readFileSync(new URL("../../api/rdp.ts",import.meta.url),"utf8")
+    .replace(/^import .*$/gm,"").replace(/^export /gm,"")
+  const api=new Function("request",stripTypeScriptTypes(source)+";return rdp")((url,options)=>({url,options}))
+  const owner={sid:"sid",controlToken:"rotated"}
+  const snapshot={direction:"download",fileId:"id",confirmSnapshot:true}
+  const sharing=protocol.sharingRequest(true,true,false,true)
+  for(const [request,method,path,body] of [
+    [api.start(owner,snapshot),"POST","transfers",snapshot],
+    [api.share(owner,sharing),"PUT","sharing",sharing],
+  ]){
+    assert.equal(request.url,"/api/rdp/sessions/sid/"+path)
+    assert.equal(request.options.method,method)
+    assert.equal(request.options.headers["X-RDP-Control"],"rotated")
+    assert.deepEqual(request.options.json,body)
+  }
+})
+
+test("control diagnostics follow only the current socket, independently of first frame, recovery or visibility",async()=>{
+  const ui=setup()
+  await ui.mounted()
+  await ui.login()
+  const old=ui.ws
+  assert.equal(ui.link.value,"socketConnecting")
+  old.onopen()
+  assert.equal(ui.link.value,"socketOpen")
+  old.event("ready",size)
+  assert.equal(ui.phase.value,"waiting")
+  ui.onSynced(true)
+  ui.props.obstructed=true
+  ui.onSynced(false)
+  assert.equal(ui.link.value,"socketOpen")
+  old.onclose()
+  assert.equal(ui.link.value,"socketClosed")
+  await ui.resume()
+  assert.equal(ui.link.value,"socketConnecting")
+  old.onopen()
+  assert.equal(ui.link.value,"socketConnecting")
+  ui.ws.onopen()
+  old.onclose()
+  assert.equal(ui.link.value,"socketOpen")
+  assert.equal(ui.ws.sent.length,1)
+  ui.unmount()
+  assert.equal(ui.link.value,"socketClosed")
+})
+
+test("legacy guest observes only relay traffic and sizes, late messages cannot reopen it",async()=>{
+  const ui=setup(true,false)
+  await ui.mounted()
+  assert.equal(ui.link.value,"relayWaiting")
+  ui.port.onmessage({data:{type:"size",...size}})
+  assert.equal(ui.link.value,"relayReceived")
+  assert.deepEqual(ui.size.value,size)
+  assert.equal(ui.sockets.length,0)
+  const late=ui.port.onmessage
+  late({data:{type:"return"}})
+  late({data:{type:"size",width:800,height:600}})
+  assert.equal(ui.link.value,"relayClosed")
+  assert.deepEqual(ui.size.value,size)
+})
+
+test("unavailable capabilities never echo arbitrary reasons, identifiers or object details",async()=>{
+  for(const reason of ["RDP_SECRET_ABC","token-123","/private/host","RDP_RUNTIME_UNAVAILABLE /secret",{detail:"token"}]){
+    const ui=setup()
+    ui.rdp.capabilities=async()=>({available:false,reason})
+    await ui.mounted()
+    assert.equal(ui.detail.value,"rdp.unavailable")
+    assert.equal(ui.sockets.length,0)
+  }
+})
