@@ -1,4 +1,5 @@
 """Regression checks on a real Windows ARM64 stage, with no target execution on x64."""
+import errno
 import json
 from pathlib import Path
 import runpy
@@ -31,17 +32,23 @@ if native:
             == meta["files"]["ashell-rdp.exe"], "staged sidecar")
 
 
-def reject(folder, reason):
+def reject(folder, reason, *, exact_line=False):
     result = subprocess.run([*cmd, folder], capture_output=True, text=True)
-    require(result.returncode and reason in result.stderr, result.stderr or "unexpected success")
+    matches = reason in result.stderr.splitlines() if exact_line else reason in result.stderr
+    require(result.returncode and matches, result.stderr or "unexpected success")
     print("Rejected:", reason)
+
+
+def reject_missing(folder, name):
+    reject(folder, f"RDP staging failed: {name}: cannot inspect entry (errno {errno.ENOENT})",
+           exact_line=True)
 
 
 with tempfile.TemporaryDirectory() as tmp:
     folder = Path(tmp) / "negative"
     provider = api["PROVIDER"]
     shutil.copytree(stage, folder, ignore=shutil.ignore_patterns("legacy.dll"))
-    reject(folder, "missing or empty")
+    reject_missing(folder, provider)
     module = folder / provider
     shutil.copyfile(stage / provider, module)
     with module.open("ab") as stream:
@@ -53,7 +60,7 @@ with tempfile.TemporaryDirectory() as tmp:
     folder = Path(tmp) / "negative-machine"
     dll = "libz-1.dll"
     shutil.copytree(stage, folder, ignore=shutil.ignore_patterns(dll))
-    reject(folder, "missing or empty")
+    reject_missing(folder, dll)
     # Use a real x64 PE and update the digest to exercise the machine check.
     shutil.copyfile(tauri / "resources/conpty/x86_64/conpty.dll", folder / dll)
     meta["files"][dll] = api["sha"](folder / dll)
