@@ -1,5 +1,6 @@
 """Assemble the x64 portable ZIP from one clean Actions build, then verify its contents."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import mmap
@@ -8,6 +9,7 @@ from pathlib import Path
 import runpy
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import tarfile
@@ -103,8 +105,35 @@ def check_events(output):
                      "RDP_TLS_FAILED"}, f"unexpected loopback result {code}")
 
 
-def loopback(folder):
-    with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_INET) as listener:
+def checked_directory(path, parent, label):
+    info = stage["unlinked_stat"](path, label)
+    require(stat.S_ISDIR(info.st_mode), f"{label}: not a directory")
+    resolved = path.resolve(strict=True)
+    require(resolved.parent == parent, f"{label}: resolves outside its parent")
+    return resolved
+
+
+@contextmanager
+def private_temp(parent, label):
+    with tempfile.TemporaryDirectory(prefix="ashell-", dir=parent) as tmp:
+        yield checked_directory(Path(tmp), parent, label)
+
+
+def runner_temp():
+    parent = Path(os.environ.get("RUNNER_TEMP", ""))
+    require(parent.is_absolute(), "RUNNER_TEMP must be absolute")
+    try:
+        resolved = parent.resolve(strict=True)
+    except OSError as exc:
+        raise SystemExit(f"RDP staging failed: cannot resolve RUNNER_TEMP (errno {exc.errno})") from None
+    require(resolved.is_dir() and (os.name != "nt" or
+            len(resolved.drive) == 2 and resolved.drive[1] == ":"), "RUNNER_TEMP must be a local directory")
+    print(f"RUNNER_TEMP path normalized: {str(parent) != str(resolved)}")
+    return resolved
+
+
+def loopback(folder, base):
+    with private_temp(base, "loopback scratch") as scratch, socket.socket(socket.AF_INET) as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
         listener.settimeout(15)
@@ -114,7 +143,9 @@ def loopback(folder):
                        textClipboard=False, fileClipboard=False)
         msg = json.dumps(dict(type="connect", payload=payload)).encode()
         env = stage["clean_env"](folder)
-        env.update(TEMP=tmp, TMP=tmp, ASHELL_RDP_SCRATCH=tmp, ASHELL_RDP_CURSOR="1")
+        scratch_path = str(scratch)
+        env.update(TEMP=scratch_path, TMP=scratch_path, ASHELL_RDP_SCRATCH=scratch_path,
+                   ASHELL_RDP_CURSOR="1")
         require(env[MODULES] == str(folder / "ossl-modules"), "provider path")
         with subprocess.Popen([folder / stage["HELPER"]], cwd=folder, env=env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -131,13 +162,16 @@ def loopback(folder):
                     raise SystemExit("Helper did not reach isolated TCP listener")
                 peer.close()  # No response, negotiation, credentials or certificate exchange.
                 listener.close()
-                require(addr[0] == host and child.wait(timeout=20) == 1, "unexpected Helper exit")
+                require(addr[0] == host, "unexpected loopback peer")
+                exit_code = child.wait(timeout=20)
                 check_events(child.stdout.read())
+                require(exit_code == 1, f"unexpected loopback Helper exit ({exit_code})")
             finally:
                 if child.poll() is None:
                     child.kill()
                     child.wait()
-        require(not list(Path(tmp).glob("ashell-freerdp-*")), "scratch left behind")
+        require(not list(scratch.glob("ashell-freerdp-*")), "scratch left behind")
+        print("Extracted Helper reached the isolated loopback listener and cleaned its scratch")
 
 
 def assemble(folder, key, version):
@@ -172,7 +206,18 @@ def assemble(folder, key, version):
 
 
 def inventory(root):
-    return {f.relative_to(root).as_posix(): sha(f) for f in root.rglob("*") if f.is_file()}
+    files = {}
+    for directory, dirs, names in os.walk(root, followlinks=False):
+        for name in dirs + names:
+            path = Path(directory) / name
+            label = path.relative_to(root).as_posix()
+            mode = stage["unlinked_stat"](path, label).st_mode
+            if name in dirs:
+                require(stat.S_ISDIR(mode), f"{label}: not a directory")
+            else:
+                require(stat.S_ISREG(mode), f"{label}: not a regular file")
+                files[label] = sha(path)
+    return files
 
 
 def package(commit, key):
@@ -181,23 +226,30 @@ def package(commit, key):
             "release manifest differs from staged Helper manifest")
     version = json.loads((TAURI / "tauri.conf.json").read_text(encoding="utf-8"))["version"]
     name = f"AShell_{version}_windows_x64_portable.zip"
-    with tempfile.TemporaryDirectory() as tmp:
-        base = Path(tmp)
+    with private_temp(runner_temp(), "package temp directory") as base:
         folder = base / "AShell"
         assemble(folder, key, version)
         expected = inventory(folder)
         with zipfile.ZipFile(base / name, "x", zipfile.ZIP_DEFLATED) as z:
             for path in sorted(expected):
                 z.write(folder / path, "AShell/" + path)
+        check = base / "check"
+        check.mkdir()
+        check = checked_directory(check, base, "ZIP extraction directory")
         with zipfile.ZipFile(base / name) as z:
             require(z.namelist() == ["AShell/" + p for p in sorted(expected)], "ZIP layout")
-            z.extractall(base / "check")
-        extracted = base / "check/AShell"
-        require(inventory(extracted) == expected, "ZIP content mismatch")
+            z.extractall(check)
+        extracted = checked_directory(check / "AShell", check, "extracted AShell directory")
+        actual = inventory(extracted)
+        helper = stage["HELPER"]
+        helper_sha = sha(RELEASE / helper)
+        require(actual.get(helper) == helper_sha, "extracted Helper SHA-256 differs from release Helper")
+        require(actual == expected, "ZIP content mismatch")
+        print(f"Extracted Helper matches release Helper (SHA-256 {helper_sha})")
         windows_images(extracted)
         stage["embedded"](extracted / "ashell.exe")
         stage["validate"](extracted)
-        loopback(extracted)
+        loopback(extracted, base)
         with (ROOT / name).open("xb") as out, (base / name).open("rb") as src:
             shutil.copyfileobj(src, out)
         digest = sha(ROOT / name)

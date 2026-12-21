@@ -5,9 +5,11 @@ import io
 import json
 import os
 from pathlib import Path
+import stat
 import struct
 import tarfile
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -30,6 +32,63 @@ class WindowsPortable(unittest.TestCase):
                        event("error", code="RDP_AUTHENTICATION_FAILED") + closed):
             with self.assertRaises(SystemExit):
                 portable.check_events(result)
+
+    def test_package_and_scratch_are_under_canonical_runner_temp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "hop").mkdir()
+            with patch.dict(os.environ, RUNNER_TEMP=str(root / "hop" / "..")):
+                parent = portable.runner_temp()
+                self.assertEqual(parent, root)
+                with portable.private_temp(parent, "package") as base:
+                    self.assertEqual(base.parent, root)
+                    with portable.private_temp(base, "scratch") as scratch:
+                        self.assertEqual(scratch.parent, base)
+                        self.assertEqual(scratch, scratch.resolve(strict=True))
+                self.assertFalse(base.exists())
+            with self.assertRaisesRegex(SystemExit, "outside its parent"):
+                portable.checked_directory(root / "hop", root.parent, "package")
+
+    def test_stage_uses_canonical_root_and_reports_digest_failure(self):
+        validate = portable.stage["validate"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            folder = root / "stage"
+            folder.mkdir()
+            (root / "hop").mkdir()
+            helper = portable.stage["HELPER"]
+            files = {}
+            provider = "fixture-provider.dll"
+            for name in [helper, provider, "rdp-licenses/FreeRDP-WinPR.txt"]:
+                path = folder / name
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(b"fixture")
+                files[name] = portable.sha(path)
+            (folder / "rdp-manifest.json").write_text(json.dumps(dict(
+                host=portable.stage["TARGET"], freerdp="3.35.0", go="1.25.1",
+                openssl="4.1.1-3", files=files)), encoding="utf-8")
+            probed = []
+            with patch.dict(validate.__globals__, WIN=True, MAC=False, DLLS=set(),
+                            PROVIDER=provider, windows_runtime=lambda _: None,
+                            machine=lambda _: None, smoke=probed.append):
+                alias = root / "hop" / ".." / "stage"
+                self.assertEqual(validate(alias), files)
+                self.assertEqual(probed, [folder / helper])
+                (folder / helper).write_bytes(b"changed")
+                with self.assertRaisesRegex(SystemExit, "manifest SHA-256 mismatch"):
+                    validate(alias)
+                self.assertEqual(len(probed), 1)
+
+    def test_manifest_rejects_escape_and_reparse_point_before_hashing(self):
+        manifest_file = portable.stage["manifest_file"]
+        root = Path("stage")
+        with self.assertRaisesRegex(SystemExit, "out-of-stage path"):
+            manifest_file(root, "../ashell-rdp.exe")
+        reparse_directory = SimpleNamespace(st_mode=stat.S_IFDIR,
+                                            st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        with patch.object(Path, "lstat", return_value=reparse_directory):
+            with self.assertRaisesRegex(SystemExit, "symlink or reparse point"):
+                manifest_file(root, "ossl-modules/legacy.dll")
 
     def test_build_key_prevents_mixing(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(

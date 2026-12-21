@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -229,8 +230,34 @@ def embedded(main):
             require(data.find(key) >= 0, f"{main} missing {key!r}")
 
 
+def unlinked_stat(path, label):
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise SystemExit(f"RDP staging failed: {label}: cannot inspect entry (errno {exc.errno})") from None
+    require(not stat.S_ISLNK(info.st_mode) and
+            not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT,
+            f"{label}: symlink or reparse point")
+    return info
+
+
+def manifest_file(root, name):
+    relative = Path(name)
+    require(relative.parts and not relative.anchor and ".." not in relative.parts,
+            "manifest contains an out-of-stage path")
+    path = root
+    for part in relative.parts:
+        path /= part
+        info = unlinked_stat(path, name)
+    require(path.resolve(strict=True).is_relative_to(root), f"{name}: resolves outside stage")
+    require(stat.S_ISREG(info.st_mode) and info.st_size > 0, f"{name}: not a nonempty regular file")
+    return path
+
+
 def validate(stage, inspect_only=False):
-    meta = json.loads((stage / "rdp-manifest.json").read_text())
+    require(stat.S_ISDIR(unlinked_stat(stage, "stage root").st_mode), "stage root is not a directory")
+    stage = stage.resolve(strict=True)
+    meta = json.loads(manifest_file(stage, "rdp-manifest.json").read_text())
     require(meta["host"] == TARGET and meta["freerdp"] == "3.35.0", "wrong target or FreeRDP")
     files = meta["files"]
     require(HELPER in files and "rdp-licenses/FreeRDP-WinPR.txt" in files, "incomplete manifest")
@@ -244,8 +271,9 @@ def validate(stage, inspect_only=False):
         for lib in ("freerdp-client", "freerdp3", "winpr", "ssl", "crypto", "z"):
             require(any(f.startswith("rdp-lib/lib" + lib) for f in files), "missing " + lib)
     for name, expected in files.items():
-        f = stage / name
-        require(f.resolve().is_relative_to(stage) and not f.is_symlink() and sha(f) == expected, name)
+        f = manifest_file(stage, name)
+        actual = sha(f)
+        require(actual == expected, f"{name}: manifest SHA-256 mismatch (actual {actual})")
         if name.startswith("rdp-lib/") or name.endswith(".dll"):
             machine(f)
     if WIN:

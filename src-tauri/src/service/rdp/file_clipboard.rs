@@ -1,7 +1,7 @@
 //! A file clipboard lease belongs to one direct controller, independently
 //! of the renderer epoch, text clipboard, and redirected drives.
 use super::{capabilities::Status, files, Session, Sharing, State};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 #[cfg(feature = "desktop")]
 use std::time::Instant;
@@ -136,7 +136,8 @@ pub(super) fn available(desktop: bool) -> bool {
     d.to || d.from
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Debug)]
+#[cfg(any(feature = "desktop", test))]
+#[derive(Clone, Copy, Deserialize, serde::Serialize, PartialEq, Eq, Debug)]
 #[serde(rename_all = "camelCase")]
 enum Direction {
     ToRemote,
@@ -195,6 +196,7 @@ impl Evidence {
         })
     }
 
+    #[cfg(any(feature = "desktop", test))]
     fn permits(self, direction: Direction) -> bool {
         self.revision > 0
             && match direction {

@@ -567,21 +567,22 @@ pub(super) async fn supervise(
     // Closing the pipes also signals EOF to a cooperative helper.
     #[cfg(feature = "desktop")]
     let revoke = session.lock().mapping.revoke();
-    #[cfg(not(feature = "desktop"))]
-    let revoke = None;
-    if session.lock().revoked || (!connected && revoke.is_some()) {
+    let must_kill = session.lock().revoked;
+    #[cfg(feature = "desktop")]
+    let must_kill = must_kill || (!connected && revoke.is_some());
+    if must_kill {
         // Never append to a partial record. A Windows blocking pipe write
         // may outlive its canceled future, so terminate the reader now.
         let _ = child.start_kill();
     } else if connected {
-        let _ = timeout(
-            Duration::from_millis(200),
-            write(
-                &mut stdin,
-                revoke.unwrap_or_else(|| json!({"type":"disconnect","payload":{}})),
-            ),
-        )
-        .await;
+        fn disconnect() -> Value {
+            json!({"type":"disconnect","payload":{}})
+        }
+        #[cfg(feature = "desktop")]
+        let message = revoke.unwrap_or_else(disconnect);
+        #[cfg(not(feature = "desktop"))]
+        let message = disconnect();
+        let _ = timeout(Duration::from_millis(200), write(&mut stdin, message)).await;
     }
     drop(stdin);
     drop(stdout);
