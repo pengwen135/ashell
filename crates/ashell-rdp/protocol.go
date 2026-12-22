@@ -43,6 +43,7 @@ type command struct {
 	Accept, Remember, Down, Extended     bool
 	ScanCode, X, Y, Flags, Width, Height int
 	Seq                                  uint32
+	Volume                               int
 	Text                                 string
 	File                                 *fileCommand
 	Mapping                              *mappingResult
@@ -229,6 +230,8 @@ func parseCommand(data []byte) (command, error) {
 		keys = map[string]any{"scanCode": &c.ScanCode, "extended": &c.Extended, "down": &c.Down}
 	case "textPaste":
 		keys = map[string]any{"id": &c.ID, "text": &c.Text}
+	case "audioVolume":
+		keys = map[string]any{"volume": &c.Volume}
 	case "textPasteCommit", "textReset":
 		keys = map[string]any{"id": &c.ID}
 	case "text", "clipboard":
@@ -242,6 +245,10 @@ func parseCommand(data []byte) (command, error) {
 		return c, invalid
 	}
 	switch typ {
+	case "audioVolume":
+		if c.Volume < 0 || c.Volume > 100 {
+			return c, invalid
+		}
 	case "sharedBind":
 		if c.ID == 0 || c.Epoch == 0 || !dimensions(c.Width, c.Height) ||
 			(!unixFrames && (!sharedSupported || c.Handle == 0 || c.Handle > 0xffffffff || c.Handle&3 != 0)) {

@@ -78,14 +78,15 @@ function setup(standalone = false, handover = true, clipboardDirections, desktop
   })
   const view = new Function(...Object.keys(bindings),code+
     ";const directory={mappingCaps,mappingMode,mappingStage,chooseMapping,resetMapping,boundMode,mappingPeer,mappingRevoker,mappingController,mappingBound,mappingHint};"+
-    ";return {toolbar,toolbarKey,full,revealed,panel,copyOffer,manualPaste,confirmCopy,beginCopy,pasteGesture,changeOptions,needPassword,password,canResume,reopen,canClose,reconnectSharing,link,size,directory,nativeCopyConfirmation,fileStageLabel,fileAction,fileState,fileGrants,filePeer,fileAllowed,fileCanOperate,fileSupportV1,hasFileClip,fileClipHint,sharingState,drop,nativeDrop,fileRevoker,reconnect,clip,toggle,notice,sendText,caps,profile,remote,resizeEnabled,rdp,detail,canRemember,filesRevision,pathAccess,driveStatus,driveBlocked,revokeText,inbound,outbound,login,decision,move,screen,files,control,preview,send,onSynced,phase,moved,interactive,requestReturn,drive,toRemote,fromRemote,pairing,resume,disconnect,pagehide}")(...Object.values(bindings))
+    "const audioControls={audioSupported,audioAvailable,audioEnabled,volume,setVolume,toggleMute};"+
+    ";return {audioControls,toolbar,toolbarKey,full,revealed,panel,copyOffer,manualPaste,confirmCopy,beginCopy,pasteGesture,changeOptions,needPassword,password,canResume,reopen,canClose,reconnectSharing,link,size,directory,nativeCopyConfirmation,fileStageLabel,fileAction,fileState,fileGrants,filePeer,fileAllowed,fileCanOperate,fileSupportV1,hasFileClip,fileClipHint,sharingState,drop,nativeDrop,fileRevoker,reconnect,clip,toggle,notice,sendText,caps,profile,remote,resizeEnabled,rdp,detail,canRemember,filesRevision,pathAccess,driveStatus,driveBlocked,revokeText,inbound,outbound,login,decision,move,screen,files,control,preview,send,onSynced,phase,moved,interactive,requestReturn,drive,toRemote,fromRemote,pairing,resume,disconnect,pagehide}")(...Object.values(bindings))
   view.screen.value = {
     pasteFocused:()=>true,focusInput(){},release(){},snapshot(){},reset(...args){calls.push(["reset",...args])},
     bindNative:async()=>calls.push("detach"),activate:()=>calls.push("activate"),detachNative:async()=>{},
     accept:()=>calls.push("draw"),
   }
   return {
-    ...view, ...view.directory, calls, sockets, port, messages, props, mounted, unmount, events, doc,
+    ...view, ...view.directory, ...view.audioControls, calls, sockets, port, messages, props, mounted, unmount, events, doc,
     confirm(fn){bindings.window.confirm=fn},
     get ws(){return sockets.at(-1)},get target(){return target},get open(){return open},
     async start(receive=false){
@@ -484,6 +485,90 @@ async function previewGuest(patch={},desktop=true,clipboard) {
   guest.ws.event("ready",ready)
   return guest
 }
+
+test("audio controls require a desktop capability, current authority and valid device state",async()=>{
+  for(const [desktop,capability] of [[false,true],[true,undefined],[true,1],[true,true]]){
+    const ui=setup(false,true,true,desktop)
+    ui.rdp.capabilities=async()=>({...nativeCaps,audioPlaybackV1:capability})
+    await ui.start()
+    const supported=desktop && capability===true
+    assert.equal(ui.audioSupported.value,supported)
+    assert.equal(ui.volume.value,100)
+    ui.toggleMute()
+    for(const volume of [-1,101,0.5,null,"42",false]){
+      ui.ws.event("audioState",{available:true,volume})
+      ui.setVolume(volume)
+    }
+    ui.ws.event("audioState",{volume:7,available:1})
+    ui.ws.event("audioState",{volume:7,available:true,extra:true})
+    assert.equal(ui.audioEnabled.value,false)
+    ui.ws.event("audioState",{volume:37,available:true})
+    assert.equal(ui.audioEnabled.value,supported)
+    ui.send("audioVolume",{volume:-1})
+    ui.send("audioVolume",{volume:3,extra:true})
+    for(const invalid of [-1,101,12.5,NaN,Infinity,"42"])ui.setVolume(invalid)
+    ui.toggleMute()
+    ui.ws.event("audioState",{volume:0,available:true})
+    ui.toggleMute()
+    ui.setVolume(100)
+    ui.ws.event("audioState",{volume:100,available:false})
+    ui.setVolume(1)
+    assert.deepEqual(ui.ws.sent.slice(1).map(m=>[m.type,m.payload]),
+      supported?[0,37,100].map(volume=>["audioVolume",{volume}]):[])
+    if(supported){
+      ui.ws.event("audioState",{volume:100,available:true})
+      ui.ws.event("error",{code:"RDP_AUDIO_UNAVAILABLE"})
+      assert.equal(ui.audioEnabled.value,false)
+    }
+    assert.equal(ui.phase.value,"online")
+    ui.unmount()
+  }
+  for(const key of ["sessionVolume","mute","unmute","audioWaiting","audioUnavailable"])
+    assert.ok(en[key] && zh[key] && en[key]!==zh[key])
+})
+
+test("a muted session carries the prior audible level to its new desktop controller",async()=>{
+  const home=setup(false,true,true,true),guest=setup(true,true,true,true)
+  home.rdp.capabilities=guest.rdp.capabilities=async()=>({...nativeCaps,audioPlaybackV1:true})
+  await home.start()
+  home.ws.event("audioState",{volume:28,available:true})
+  home.toggleMute()
+  home.move()
+  await guest.mounted()
+  await home.open.approve(home.port,guest.target)
+  guest.port.onmessage({data:home.messages[0]})
+  guest.ws.onopen()
+  guest.ws.event("ready",ready)
+  guest.ack()
+  guest.ws.event("ownership",grant,2)
+  guest.ws.event("audioState",{volume:0,available:true},2)
+  assert.equal(guest.volume.value,0)
+  guest.toggleMute()
+  assert.deepEqual(guest.ws.sent.slice(2).map(m=>[m.type,m.payload]),[["audioVolume",{volume:28}]])
+})
+
+test("audio handover ignores preview and stale generation, with no automatic volume command",async()=>{
+  const guest=await previewGuest({audioPlaybackV1:true})
+  const state=(volume,generation)=>guest.ws.event("audioState",{volume,available:true},generation)
+  state(15,1)
+  guest.ack()
+  guest.ws.event("ownership",grant,2)
+  state(25,1)
+  guest.toggleMute()
+  assert.equal(guest.audioEnabled.value,false)
+  state(42,2)
+  assert.equal(guest.volume.value,42)
+  assert.deepEqual(guest.ws.sent.map(m=>m.type),["attach","ack"])
+  guest.toggleMute()
+  guest.toggleMute()
+  guest.pairing.value=true
+  guest.setVolume(50)
+  guest.ws.event("ownership",{active:false},3)
+  state(77,3)
+  guest.setVolume(70)
+  assert.deepEqual(guest.ws.sent.slice(2).map(m=>[m.generation,m.payload.volume]),[[2,0],[2,42]])
+  assert.equal(guest.audioEnabled.value,false)
+})
 
 const mappingV1={directoryMappingVersion:1,directoryMappingReadOnly:true,directoryMappingWrite:true,
   directoryMappingWriteScope:"createFiles",fileTransfer:true}

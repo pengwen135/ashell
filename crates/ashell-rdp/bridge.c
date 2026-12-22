@@ -18,7 +18,33 @@ static BOOL load_channels(freerdp* f)
 {
     if (!ash_map_provider_ok((ash_session*)f->context))
         return FALSE;
+#ifdef _WIN32
+    ash_audio_channels((ash_session*)f->context);
+#endif
     return freerdp_client_load_addins(f->context->channels, f->context->settings);
+}
+
+void ash_audio_enable(ash_session* s)
+{
+#ifdef _WIN32
+    s->audio_enabled = TRUE;
+    InterlockedExchange(&s->audio_volume, 100);
+#else
+    (void)s;
+#endif
+}
+
+int ash_audio_update(ash_session* s, int volume)
+{
+#ifdef _WIN32
+    if (volume >= 0 && volume <= 100)
+        InterlockedExchange(&s->audio_volume, volume);
+    return InterlockedCompareExchange(&s->audio_devices, 0, 0) > 0;
+#else
+    (void)s;
+    (void)volume;
+    return 0;
+#endif
 }
 
 static BOOL pre_connect(freerdp* f)
@@ -247,6 +273,7 @@ int ash_configure(ash_session* s, const char* host, int port, const char* user,
     SET(bool, SupportDisplayControl, TRUE);
     SET(bool, DynamicResolutionUpdate, TRUE);
     SET(bool, AudioPlayback, FALSE);
+    SET(bool, RemoteConsoleAudio, FALSE);
     SET(bool, AudioCapture, FALSE);
     SET(bool, RedirectDrives, FALSE);
     SET(bool, RedirectHomeDrive, FALSE);

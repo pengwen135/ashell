@@ -98,6 +98,16 @@ def pe_imports(file):
 
 
 def windows_runtime(folder):
+    helper = folder / HELPER
+    binary = helper.read_bytes()
+    require("winmm.dll" in pe_imports(helper)
+            and all(name in binary for name in (b"ashell-rdpsnd-waveout-v1", b"waveOutOpen",
+                                                b"waveOutWrite", b"freerdp_rdpsnd_get_context"))
+            and b"waveOutSetVolume" not in binary,
+            "missing session-local RDPSND output or unexpected mixer control")
+    client = (folder / "libfreerdp-client3.dll").read_bytes()
+    require(all(name in client for name in (b"rdpsnd\0", b"VirtualChannelEntryEx\0", b"DVCPluginEntry\0",
+                                            b"freerdp_rdpsnd_get_context")), "missing RDPSND client")
     require(b"WITH_NATIVE_SSPI=ON" in (folder / "libwinpr3.dll").read_bytes(),
             "WinPR was not built with native Windows SSPI")
     module = folder / PROVIDER

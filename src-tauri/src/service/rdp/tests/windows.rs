@@ -130,6 +130,102 @@ fn json_event(rx: &mut mpsc::Receiver<Output>, kind: &str) -> Value {
 }
 
 #[tokio::test]
+async fn audio_volume_requires_desktop_negotiation_and_current_owner() {
+    for (requested, marker) in [
+        (false, ipc::AUDIO_V1),
+        (true, "legacy"),
+        (true, ipc::AUDIO_V1),
+    ] {
+        let mut login = Login::new().await;
+        let (home, mut owner) = login.home();
+        let s = &login.session;
+        s.lock().audio_requested = requested;
+        let packet = |kind: &str, payload| {
+            ipc::Packet::Event(ipc::Event {
+                kind: kind.to_owned(),
+                payload,
+            })
+        };
+        s.receive(packet(
+            "ready",
+            json!({"width":200,"height":200,"audioPlaybackV1":marker}),
+        ))
+        .await
+        .unwrap();
+        json_event(&mut owner, "ready");
+        let adjust = |p| login.send(&home, "home", 1, "audioVolume", p);
+        if !requested || marker != ipc::AUDIO_V1 {
+            assert!(adjust(json!({"volume":0})).is_err());
+            s.receive(packet("audioState", json!({"volume":1,"available":true})))
+                .await
+                .unwrap();
+            assert!(owner.try_recv().is_err() && login.commands.try_recv().is_err());
+            continue;
+        }
+        assert_eq!(
+            json_event(&mut owner, "audioState")["payload"],
+            json!({"volume":100,"available":false})
+        );
+        for p in [
+            json!({}),
+            json!({"volume":-1}),
+            json!({"volume":101}),
+            json!({"volume":"1"}),
+            json!({"volume":0.5}),
+            json!({"volume":true}),
+            json!({"volume":1,"other":0}),
+        ] {
+            assert!(adjust(p).is_err());
+        }
+        for volume in [0, 37, 100] {
+            adjust(json!({"volume":volume})).unwrap();
+        }
+        for volume in [0, 37, 100] {
+            assert_eq!(
+                login.commands.try_recv().unwrap(),
+                json!({"type":"audioVolume","payload":{"volume":volume}})
+            );
+        }
+        s.receive(packet("audioState", json!({"volume":101,"available":true})))
+            .await
+            .unwrap();
+        assert!(owner.try_recv().is_err());
+        let audio = json!({"volume":37,"available":true});
+        s.receive(packet("audioState", audio.clone()))
+            .await
+            .unwrap();
+        let stale = json_event(&mut owner, "audioState");
+        assert!(s.event_current(&home, &stale));
+        let (guest, mut target) = login.guest();
+        json_event(&mut target, "ready");
+        assert!(!s.event_current(&home, &stale));
+        assert!(login
+            .send(&guest, "guest", 1, "audioVolume", json!({"volume":0}))
+            .is_err());
+        assert!(login
+            .send(&home, "home", 1, "audioVolume", json!({"volume":0}))
+            .is_err());
+        login.full(2, 1).await;
+        assert!(matches!(target.try_recv(), Ok(Output::Frame(_))));
+        s.delivered(&guest, 1);
+        login
+            .send(&guest, "guest", 1, "ack", json!({"seq":1}))
+            .unwrap();
+        json_event(&mut target, "ownership");
+        let replay = json_event(&mut target, "audioState");
+        assert_eq!(replay["payload"], audio);
+        assert!(s.event_current(&guest, &replay));
+        assert!(!s.event_current(&guest, &stale));
+        assert!(login
+            .send(&home, "home", 2, "audioVolume", json!({"volume":0}))
+            .is_err());
+        login
+            .send(&guest, "guest", 2, "audioVolume", json!({"volume":0}))
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn stale_authority_and_queued_frames_cannot_cross_the_switch() {
     let mut login = Login::new().await;
     let (home, mut owner) = login.home();

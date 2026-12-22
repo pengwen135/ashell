@@ -371,6 +371,23 @@ impl Session {
             };
         }
         match kind {
+            "audioVolume" => {
+                let volume = number(&p, "volume")
+                    .filter(|v| fields == 1 && *v <= 100)
+                    .ok_or_else(invalid)?;
+                if state.audio.is_none()
+                    || state.revoked
+                    || state.moving()
+                    || state.detached.is_some()
+                    || state.certificate.is_some()
+                    || *self.stop.borrow()
+                {
+                    return Err(denied());
+                }
+                self.commands
+                    .try_send(json!({"type":kind,"payload":{"volume":volume}}))
+                    .map_err(|_| denied())
+            }
             "return" if fields == 0 => self.request_return(&mut state),
             "certificateDecision" if fields == 2 => {
                 let accept = p["accept"].as_bool().ok_or_else(invalid)?;
@@ -666,6 +683,9 @@ impl Session {
                 }
                 let mut state = self.lock();
                 if kind == "ready" {
+                    state.audio = (state.audio_requested
+                        && p["audioPlaybackV1"] == super::ipc::AUDIO_V1)
+                        .then(|| json!({"volume":100,"available":false}));
                     state.paste.supported = p["textPasteV1"] == super::ipc::PASTE_V1;
                     self.files_ready(&mut state, &p)?;
                 }
@@ -707,6 +727,9 @@ impl Session {
                 state.drop_native();
                 state.size = Some((width, height));
                 self.emit(&state, kind, json!({"width":width,"height":height}));
+                if kind == "ready" {
+                    self.publish_audio(&mut state);
+                }
                 #[cfg(feature = "desktop")]
                 if kind == "ready" && state.mapping.bound() {
                     self.emit(&state, "capabilities", self.owner_caps(&state));
@@ -727,6 +750,20 @@ impl Session {
                             caps.payload(self.sharing.for_view(!state.guest)),
                         );
                     }
+                }
+            }
+            "audioState" => {
+                let mut state = self.lock();
+                if state.audio.is_some()
+                    && !state.closed
+                    && !state.revoked
+                    && p.as_object().is_some_and(|o| o.len() == 2)
+                    && p["available"].is_boolean()
+                    && number(&p, "volume").is_some_and(|v| v <= 100)
+                    && state.audio.as_ref() != Some(&p)
+                {
+                    state.audio = Some(p);
+                    self.publish_audio(&mut state);
                 }
             }
             "textResetDone" => {

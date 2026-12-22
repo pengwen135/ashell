@@ -2,6 +2,7 @@ package main
 
 /*
 #cgo pkg-config: freerdp-client3 freerdp3 winpr3
+#cgo windows LDFLAGS: -lwinmm
 #include "bridge.h"
 #include <winpr/path.h>
 */
@@ -22,6 +23,10 @@ import (
 type device struct {
 	p          *C.ash_session
 	pumpBuffer []byte
+}
+
+func (d device) audioOutput(volume int) bool {
+	return C.ash_audio_update(d.p, C.int(volume)) != 0
 }
 
 func flag(v bool) C.int {
@@ -283,6 +288,10 @@ func runNative(s *session, c *connect) string {
 	if !dev.configure(c) {
 		return "RDP_CONFIGURATION_FAILED"
 	}
+	if runtime.GOOS == "windows" && os.Getenv("ASHELL_RDP_AUDIO") == "1" {
+		s.audio = &audioPlayback{volume: 100}
+		C.ash_audio_enable(dev.p)
+	}
 	if c.DrivePath != "" {
 		limit, err := strconv.ParseUint(os.Getenv("ASHELL_RDP_DRIVE_FILE_BYTES"), 10, 32)
 		if err != nil || limit > driveMax || limit == 0 {
@@ -321,6 +330,9 @@ func runNative(s *session, c *connect) string {
 	}
 	cursor := cursorStream{enabled: os.Getenv("ASHELL_RDP_CURSOR") == "1"}
 	ready := cursor.ready(&s.screen)
+	if s.audio != nil {
+		ready["audioPlaybackV1"] = "ashell-rdpsnd-waveout-v1"
+	}
 	if s.textToRemote || s.textFromRemote {
 		ready["textPasteV1"] = "ashell-cliprdr-paste-v1"
 	}
@@ -360,6 +372,9 @@ func runNative(s *session, c *connect) string {
 		}
 		if !s.drain(dev) || !s.pollPaste(dev, time.Now(), 0) {
 			return "RDP_INPUT_FAILED"
+		}
+		if s.audio != nil {
+			s.publishAudio(dev)
 		}
 		s.drainClipboard()
 		// The optional cursor only uses an empty FIFO. Sample it before a

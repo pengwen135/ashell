@@ -14,6 +14,10 @@ struct ash_session {
     rdpContext context; /* freerdp_context_new allocates the whole structure */
     uintptr_t token;
     BOOL connected, certificate_accepted;
+#ifdef _WIN32
+    BOOL audio_enabled;
+    volatile LONG audio_volume, audio_devices;
+#endif
     HANDLE input_event;
     int failure;
     CRITICAL_SECTION lock;
@@ -43,6 +47,9 @@ struct ash_session {
     ash_shape* shapes[ASH_CURSOR_SLOTS];
 };
 void ash_cursor_register(ash_session* s);
+#ifdef _WIN32
+void ash_audio_channels(ash_session* s);
+#endif
 void ash_cursor_free(ash_session* s);
 void ash_observe_drive(ash_session* s);
 BOOL ash_subscribe(ash_session* s);

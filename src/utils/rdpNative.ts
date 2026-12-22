@@ -31,7 +31,7 @@ export function fits(rect: PictureRect, clip: PictureRect) {
   // Allow one float32 rounding unit when reconstructing the far edge.
   const inside = (end: number, limit: number) =>
     end <= limit + Math.min(0.001, Math.abs(limit) * 2 ** -23)
-  return rect.width >= 1 && rect.height >= 1 && rect.x >= clip.x && rect.y >= clip.y &&
+  return rect.width >= 1 && rect.height >= 1 && inside(clip.x, rect.x) && inside(clip.y, rect.y) &&
     inside(rect.x + rect.width, clip.x + clip.width) && inside(rect.y + rect.height, clip.y + clip.height)
 }
 

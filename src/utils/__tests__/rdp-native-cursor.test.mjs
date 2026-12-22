@@ -331,17 +331,22 @@ test("only validated native completions contribute perf and a covered pane promo
   ui.setHit(null)
   await ui.place()
   await ui.place()
-  assert.equal(ui.diagnostics.value.picture,"nativePaused")
+  assert.equal(ui.diagnostics.value.picture,"pictureRecovering")
   assert.deepEqual(ui.sent,[])
   await ui.accept(canvasFrame(8,2))
   await ui.accept(canvasFrame(8,3,2))
-  assert.deepEqual(ui.acks,[2])
+  await ui.accept(canvasFrame(8,3,2))
+  assert.deepEqual(ui.acks,[2,3])
+  assert.equal(ui.diagnostics.value.picture,"pictureReady")
+  assert.equal(ui.diagnostics.value.path,"Canvas 2D")
+  assert.equal(ui.diagnostics.value.historical,false)
   ui.setHit(rect)
   await ui.place()
   await ui.place()
   ui.nativePresented({...full,epoch:9,seq:4},owner)
   assert.equal(ui.diagnostics.value.picture,"pictureReady")
-  assert.deepEqual(ui.sent,["ack"])
+  assert.equal(ui.diagnostics.value.path,"Native wgpu · DX12")
+  assert.deepEqual(ui.sent,["ack","ack"])
   assert.deepEqual(ui.snapshot().local.native,{})
 })
 
@@ -690,7 +695,7 @@ test("loss of focus, hit, binding, visibility or authority restores local cursor
   }
 })
 
-test("native FPS counts only accepted GPU completions and freezes the prior path under the drawer",async t=>{
+test("a blocking dialog releases input but switches diagnostics to live canvas after the full frame",async t=>{
   clock(t)
   const ui=await screen(owner)
   assert.equal(ui.diagnostics.value.picture,"firstFrame")
@@ -713,10 +718,13 @@ test("native FPS counts only accepted GPU completions and freezes the prior path
   await ui.accept(pixels.buffer)
   ui.advance(1500)
   assert.equal(ui.backend.value,"Canvas 2D")
-  assert.equal(ui.diagnostics.value.path,"Native wgpu · DX12")
-  assert.equal(ui.diagnostics.value.fps,1.6)
+  assert.equal(ui.diagnostics.value.path,"Canvas 2D")
+  assert.equal(ui.diagnostics.value.historical,false)
+  assert.equal(ui.diagnostics.value.picture,"pictureReady")
+  await ui.accept(canvasFrame(8,4,3))
+  ui.pointer({clientX:40,clientY:30,deltaX:0,deltaY:120})
   assert.deepEqual(ui.reasons.value,[])
-  assert.deepEqual(ui.sent,["ack"])
+  assert.deepEqual(ui.sent,["ack","ack"])
   ui.props.obstructed=false
   await ui.place()
   assert.equal(ui.diagnostics.value.picture,"pictureRecovering")
@@ -859,7 +867,7 @@ test("fit waits for Vue during fractional resize, but a real overlay detaches im
   assert.equal(ui.diagnostics.value.picture,"pictureReady")
   ui.setHit(null)
   const detached=ui.place()
-  assert.equal(ui.diagnostics.value.picture,"nativePaused")
+  assert.equal(ui.diagnostics.value.picture,"pictureRecovering")
   await ui.accept(canvasFrame(8,2))
   await detached
   await tick()
@@ -924,7 +932,7 @@ test("geometry preserves committed epoch, resize refusal is deduplicated and sta
   assert.equal(ui.diagnostics.value.picture,"pictureRecovering")
 })
 
-test("web and clipped Canvas suspend on real overlays and refresh once on removal",async t=>{
+test("web and clipped Canvas continue across overlays with no refresh on removal",async t=>{
   clock(t)
   for(const hit of [undefined,rect]){
     const ui=await screen(undefined)
@@ -932,12 +940,76 @@ test("web and clipped Canvas suspend on real overlays and refresh once on remova
     ui.setHit(null)
     await ui.place()
     await ui.accept(canvasFrame(1,2,1))
-    assert.deepEqual(ui.acks,[1])
+    assert.deepEqual(ui.acks,[1,2])
     ui.setHit(hit)
     await ui.place()
     await ui.place()
-    assert.deepEqual(ui.sent,["ack","refresh"])
-    await ui.accept(canvasFrame(2,3))
-    assert.deepEqual(ui.acks,[1,3])
+    assert.deepEqual(ui.sent,["ack","ack"])
+    await ui.accept(canvasFrame(1,3,2))
+    assert.deepEqual(ui.acks,[1,2,3])
   }
+})
+
+test("partial overlays block covered hits including pointer capture, without disabling exposed pixels",async t=>{
+  clock(t)
+  const ui=await screen(undefined)
+  await ui.accept(canvasFrame(1,1))
+  ui.setHit(null)
+  await ui.place()
+  ui.canvas.value.setPointerCapture=()=>{}
+  ui.input.value=ui.doc.activeElement={focus(){}}
+  ui.doc.elementFromPoint=x=>x<160?ui.canvas.value:{}
+  const wheel=x=>ui.pointer({clientX:x,clientY:30,deltaX:0,deltaY:120})
+  const mouse=(type,x)=>ui.pointer({type,clientX:x,clientY:30,pointerId:4,buttons:1,button:0,preventDefault(){}})
+  wheel(170)
+  mouse("pointerdown",180)
+  wheel(40)
+  mouse("pointerdown",40)
+  mouse("pointermove",175)
+  mouse("pointerup",175)
+  assert.deepEqual(ui.sent,["ack","mouse","mouse","releaseAll"])
+  for(const name of ["panelOpen","obstructed","nativePaused","relay"]){
+    ui.props[name]=true
+    wheel(40)
+    ui.props[name]=false
+  }
+  ui.doc.hasFocus=()=>false
+  wheel(40)
+  assert.equal(ui.sent.length,4)
+})
+
+test("a congested movement rechecks the hit before sending",async t=>{
+  const {expire}=clock(t)
+  const ui=await screen(undefined)
+  await ui.accept(canvasFrame(1,1))
+  ui.props.congested=()=>true
+  ui.pointer({type:"pointermove",clientX:40,clientY:30,buttons:0,pointerId:3})
+  ui.doc.elementFromPoint=()=>({})
+  ui.props.congested=()=>false
+  await expire()
+  assert.deepEqual(ui.sent,["ack"])
+})
+
+test("a modal blocks even uncovered hits, while Canvas keeps publishing behind it",async t=>{
+  clock(t)
+  const ui=await screen(undefined)
+  await ui.accept(canvasFrame(1,1))
+  ui.input.value=ui.doc.activeElement={focus(){}}
+  const key=()=>ui.key({type:"keydown",key:"Control",code:"ControlLeft",ctrlKey:true,preventDefault(){}})
+  key()
+  const prior=globalThis.getComputedStyle
+  globalThis.getComputedStyle=()=>({visibility:"visible"})
+  t.after(()=>{if(prior)globalThis.getComputedStyle=prior;else delete globalThis.getComputedStyle})
+  const mask={contains:()=>false,getClientRects:()=>[rect]}
+  ui.canvas.value.ownerDocument={querySelectorAll:()=>[mask]}
+  await ui.place()
+  key()
+  const wheel=()=>ui.pointer({clientX:40,clientY:30,deltaX:0,deltaY:120})
+  wheel()
+  await ui.accept(canvasFrame(1,2,1))
+  assert.deepEqual(ui.sent,["ack","key","releaseAll","ack"])
+  ui.canvas.value.ownerDocument.querySelectorAll=()=>[]
+  await ui.place()
+  wheel()
+  assert.deepEqual(ui.sent,["ack","key","releaseAll","ack","mouse"])
 })

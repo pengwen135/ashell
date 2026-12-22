@@ -160,6 +160,34 @@ interface FileRevocation { closed: boolean; explicit?: boolean; closeOnFailure?:
 let revocation: FileRevocation | undefined
 let revokeInterrupted = false
 
+const audioSupported = computed(() => !isWeb && caps.value?.audioPlaybackV1 === true)
+const audioAvailable = ref<boolean>()
+const volume = ref(100)
+let audibleVolume = 100
+const audioEnabled = computed(() => audioSupported.value && audioAvailable.value === true &&
+  !!control.value && interactive.value && !pairing.value && !moved.value && !preview.value &&
+  !props.obstructed && !updating.value && link.value === "socketOpen")
+function validVolume(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 100
+}
+function rememberVolume(value: number) {
+  volume.value = value
+  if (value > 0) audibleVolume = value
+}
+function receiveAudio(state: Record<string, unknown>) {
+  if (!audioSupported.value || !control.value || preview.value || moved.value ||
+      typeof state.available !== "boolean" || !validVolume(state.volume) || Object.keys(state).length !== 2) return
+  rememberVolume(state.volume)
+  audioAvailable.value = state.available
+}
+function setVolume(value: number) {
+  if (!validVolume(value) || value === volume.value) return
+  try {
+    if (send("audioVolume", { volume: value })) rememberVolume(value)
+  } catch { audioAvailable.value = false }
+}
+function toggleMute() { setVolume(volume.value === 0 ? audibleVolume : 0) }
+
 const mappingCaps = computed(() => mappingSupport(!isWeb, caps.value))
 const mappingMode = ref<MappingMode>("readOnly")
 const mappingStage = ref<MappingStage>("idle")
@@ -239,6 +267,7 @@ function describe(error: unknown) {
   return t("rdp.failed")
 }
 function clearBuffers() {
+  audioAvailable.value = undefined
   invalidateClip()
   manualPaste.value = false
   mappingPeer.value = "unknown"
@@ -288,6 +317,7 @@ function protectExchange(event: BeforeUnloadEvent) {
   event.returnValue = true
 }
 function teardown(remoteClosed = false) {
+  rememberVolume(100)
   preferencesRevision++
   attempt++
   resuming = false
@@ -480,6 +510,7 @@ function nativeBinding() {
 }
 
 function attach(ticket: string) {
+  audioAvailable.value = undefined
   invalidateClip()
   manualPaste.value = false
   mappingPeer.value = "unknown"
@@ -543,6 +574,9 @@ function attach(ticket: string) {
         return
       }
       switch (msg.type) {
+        case "audioState":
+          receiveAudio(p)
+          break
         case "cursor":
           if (synced.value && showing.value && phase.value === "online" && !panel.value && !props.obstructed &&
               !pairing.value && !preview.value && !moved.value && !legacyRelay.value && !channel)
@@ -632,6 +666,10 @@ function attach(ticket: string) {
           }
           break
         case "error":
+          if (audioSupported.value && typeof p.code === "string" && p.code.startsWith("RDP_AUDIO_")) {
+            audioAvailable.value = false
+            break
+          }
           if (!props.standalone && !live.value && ["RDP_AUTHENTICATION_FAILED", "RDP_LOGON_FAILED", "RDP_PASSWORD_REQUIRED"].includes(p.code))
             return promptPassword()
           if (live.value && /CLIPBOARD|UNICODE/.test(p.code)) {
@@ -703,6 +741,8 @@ function localSend(type: string, payload: object) {
 }
 function send(type: string, payload: object = {}) {
   if (revocation) return
+  if (type === "audioVolume" && (!audioEnabled.value || !mappingActive() || channel ||
+      !("volume" in payload) || !validVolume(payload.volume) || Object.keys(payload).length !== 1)) return
   if (type === "resize" && !resizeEnabled.value) return
   if (props.standalone && !direct.value) { channel?.postMessage({ type, payload }); return }
   if (socket?.readyState !== WebSocket.OPEN) return
@@ -722,6 +762,7 @@ function send(type: string, payload: object = {}) {
     driveConfirmed.value = false
   }
   socket.send(rdpEnvelope(sid, viewId, ++requestId, type, payload, generation))
+  return true
 }
 function decision(accept: boolean, remember = false) {
   if (phase.value !== "certificate" || !cert.value) return
@@ -1458,6 +1499,7 @@ async function approve(port: BroadcastChannel, target: string) {
     if (!valid()) return
     if (!grant.ticket || grant.generation !== current || grant.expiresIn !== 15) throw Error()
     port.postMessage({ sid: owner.sid, viewId: target, ticket: grant.ticket, generation: current,
+      ...(audioSupported.value && volume.value === 0 ? { audibleVolume } : {}),
       original: original.value, dynamic: profile.value.dynamic_resolution })
     port.close()
     rendezvous = undefined
@@ -1494,6 +1536,10 @@ async function joinWindow() {
             typeof data.ticket !== "string" || !data.ticket) throw Error()
         sid = data.sid
         generation = data.generation
+        // The owner replay carries zero when muted. Preserve the unmute level
+        // without sending a volume command or granting preview control.
+        if (audioSupported.value && validVolume(data.audibleVolume) && data.audibleVolume > 0)
+          audibleVolume = data.audibleVolume
         original.value = data.original === true
         profile.value.dynamic_resolution = data.dynamic === true
         pairTimeout()
@@ -1516,6 +1562,7 @@ function ownership(p: Record<string, unknown>, next: number) {
     if (!preview.value || !previewAck || control.value || typeof p.controlToken !== "string" ||
         !p.controlToken.trim() || typeof p.drive !== "boolean" || typeof p.textClipboard !== "boolean") return
     generation = next
+    audioAvailable.value = undefined
     driveConfirmed.value = false
     control.value = { sid, controlToken: p.controlToken }
     mappingPeer.value = "unknown"
@@ -1777,6 +1824,16 @@ defineExpose({ canResume, reopen, reconnect, disconnect, canClose, move })
         <button v-if="control && toRemote && directional && !textBlocked && manualPaste"
           :disabled="!interactive || !synced || pairing" @click="pasteLocal">{{ t("rdp.pasteLocal") }}</button>
         <button v-if="control" class="wide" @click="toggle('files')">{{ t("rdp.files") }}</button>
+        <span v-if="control && audioSupported" class="session-audio" role="group" :aria-label="t('rdp.sessionVolume')"
+          :title="t(audioAvailable === false ? 'rdp.audioUnavailable' : audioAvailable ? 'rdp.sessionVolume' : 'rdp.audioWaiting')">
+          <button :disabled="!audioEnabled" :aria-pressed="volume === 0" @click="toggleMute">
+            {{ t(audioAvailable === false ? "rdp.audioUnavailable" : volume === 0 ? "rdp.unmute" : "rdp.mute") }}
+          </button>
+          <input type="range" min="0" max="100" step="1" :value="volume" :disabled="!audioEnabled"
+            :aria-label="t('rdp.sessionVolume')" :aria-valuetext="volume + '%'" @mousedown.stop
+            @change="setVolume(($event.target as HTMLInputElement).valueAsNumber)" />
+          <span>{{ volume }}%</span>
+        </span>
       </template>
       <button v-if="!standalone" :class="{ secondary: !moved && !preview }" :disabled="pairing" @click="move">{{ t(moved ? "rdp.reclaim" : "rdp.move") }}</button>
       <button v-if="standalone && !preview" class="secondary" :disabled="pairing" @click="requestReturn">{{ t("rdp.reclaim") }}</button>
@@ -1791,7 +1848,7 @@ defineExpose({ canResume, reopen, reconnect, disconnect, canClose, move })
     <div v-if="notice" class="note" role="alert">{{ notice }} <button :aria-label="t('rdp.close')" @click="notice = ''">×</button></div>
     <RdpScreen
       v-show="live && (!moved || preview)" ref="screen" :active="interactive" :visible="showing"
-      :obstructed="!!obstructed || !!panel" :relay="legacyRelay" :link="link" :native-paused="pairing || moved"
+      :obstructed="!!obstructed" :panel-open="!!panel" :relay="legacyRelay" :link="link" :native-paused="pairing || moved"
       :congested="congested" :original="original" :dynamic="resizeEnabled"
       :paste-text="toRemote && !textBlocked" :remote-paste="remotePasteActive"
       @copying="beginCopy" @remote-menu="preferRemotePaste" @paste="pasteGesture" @cancel-clipboard="invalidateClip"
@@ -2016,6 +2073,9 @@ defineExpose({ canResume, reopen, reconnect, disconnect, canClose, move })
 .bar.concealed:not(:focus-within) { position: absolute; inset: 0 0 auto; transform: translateY(-100%); pointer-events: none; }
 .bar .status { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: right; font-size: 12px; font-variant-numeric: tabular-nums; padding-inline: 6px; }
 .rdp-view .bar button { flex: none; margin: 0; border-color: transparent; padding: 5px 7px; }
+.session-audio { display: inline-flex; align-items: center; flex: none; gap: 3px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.session-audio input[type=range] { width: clamp(56px, 10cqw, 96px); padding: 0; border: 0; margin: 0; accent-color: var(--ashell-primary,#478fee); }
+.session-audio span { width: 4ch; text-align: right; }
 .rdp-view :focus-visible { outline: 2px solid var(--ashell-primary,#478fee); outline-offset: -2px; }
 @container (max-width: 850px) { .bar .wide { display: none; } }
 .compact { display: none; }

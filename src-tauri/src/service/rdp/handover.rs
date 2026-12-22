@@ -161,6 +161,17 @@ impl Session {
             .is_ok()
     }
 
+    pub(super) fn publish_audio(&self, state: &mut State) {
+        state.audio_dirty = false;
+        if let (Some(view), Some(audio)) = (&state.view, &state.audio) {
+            if !state.moving() && !state.revoked && !state.closed && !view.tx.is_closed() {
+                // Preserve room for releases and ownership. Retry only the latest state.
+                state.audio_dirty = view.tx.capacity() <= 2
+                    || !self.notify(state, view, "audioState", audio.clone());
+            }
+        }
+    }
+
     pub(super) fn emit(&self, state: &State, kind: &str, payload: Value) {
         if let Some(view) = &state.view {
             // Keep room for role changes even if the original window is
@@ -265,6 +276,7 @@ impl Session {
             }
         }
         self.emit(state, "handoverFailed", json!({}));
+        self.publish_audio(state);
         self.reset_files(state);
         #[cfg(feature = "desktop")]
         self.replay_mapping(state);
@@ -373,6 +385,7 @@ impl Session {
             );
         }
         self.publish_cursor(state);
+        self.publish_audio(state);
         Ok(())
     }
 
@@ -384,6 +397,7 @@ impl Session {
             state.preview = None;
             self.reset_files(&mut state);
             self.emit(&state, "handoverFailed", json!({}));
+            self.publish_audio(&mut state);
             #[cfg(feature = "desktop")]
             self.replay_mapping(&state);
         } else if state.view.as_ref().is_some_and(|v| v.key == key) {
@@ -459,6 +473,11 @@ impl Session {
                 "nativeCursor" => false,
                 "clipboard" => !state.revoked && !state.moving() && !state.text_denied(),
                 "textPasteReady" => self.paste_ready_current(&state, &event["payload"]),
+                "audioState" => {
+                    !state.revoked
+                        && !state.moving()
+                        && state.audio.as_ref() == Some(&event["payload"])
+                }
                 "textPasteResult" => !state.revoked && !state.moving(),
                 // The socket, view and control generation were checked above.
                 // A terminal receipt outlives the capability it retires.

@@ -10,7 +10,7 @@ import { presentationStats, nativeReason, presentationRate, type ControlLink } f
 import { isTauri } from "@/utils/platform"
 import { canvasRenderer, parseFrame, type FrameCursor, type RdpRenderer } from "@/utils/rdpFrame"
 
-const props = defineProps<{ active: boolean; visible: boolean; dynamic: boolean; original: boolean; obstructed: boolean; relay: boolean; link: ControlLink; nativePaused?: boolean; pasteText?: boolean; remotePaste?: boolean | (() => boolean); congested?: () => boolean }>()
+const props = defineProps<{ active: boolean; visible: boolean; dynamic: boolean; original: boolean; obstructed: boolean; panelOpen?: boolean; relay: boolean; link: ControlLink; nativePaused?: boolean; pasteText?: boolean; remotePaste?: boolean | (() => boolean); congested?: () => boolean }>()
 const emit = defineEmits<{
   send: [type: string, payload: object]
   synced: [ready: boolean]
@@ -43,6 +43,7 @@ let enteredAt = 0
 let sampledUser = false
 let captured: number | undefined
 let latestMove: { x: number; y: number; flags: number } | undefined
+let moveClientX = 0, moveClientY = 0
 let renderer: RdpRenderer | undefined
 let revision = 0, failures = 0, drawing = false
 // A ready event already promises a full frame. ResizeObserver can report
@@ -56,7 +57,7 @@ let pointerLayer: CursorOverlay | undefined
 // local hit until activation, never forward a background input event.
 let pendingHit: { x: number; y: number; epoch: number } | undefined
 function remoteCursor(payload: unknown) {
-  if (!cursor.synced || !ready.value || !target || native.reserved || pane.covered || preview.value ||
+  if (!cursor.synced || !ready.value || !target || native.reserved || preview.value ||
       props.relay || disposed || !shown.value) return
   if (!enabled()) pointerLayer?.leave()
   pointerLayer?.update(payload, cursor.epoch, width.value, height.value)
@@ -71,7 +72,7 @@ function trackPointer(e: PointerEvent | WheelEvent, box?: DOMRect) {
   if ("pointerType" in e && e.pointerType === "touch") return leavePicture()
   if (!props.active && ready.value) {
     leavePicture()
-    if (cursor.synced && !props.nativePaused && !props.relay && !props.obstructed && !pane.covered &&
+    if (cursor.synced && !props.nativePaused && !props.relay && !props.obstructed && !pane.modal &&
         !preview.value && !disposed && shown.value && document.hasFocus() &&
         document.elementFromPoint(e.clientX, e.clientY) === canvas.value)
       pendingHit = { x: e.clientX, y: e.clientY, epoch: cursor.epoch }
@@ -93,6 +94,7 @@ function layoutPointer() {
 }
 let observer: ResizeObserver, resizeTimer: number, clock: number
 function flushMove(force = true) {
+  const delayed = !!moveTimer
   clearTimeout(moveTimer)
   if (!force && latestMove && enabled() && props.congested?.()) {
     moveTimer = window.setTimeout(() => flushMove(false), 8)
@@ -102,6 +104,7 @@ function flushMove(force = true) {
   const point = latestMove
   latestMove = undefined
   if (!point || !enabled()) return
+  if (delayed && !pictureHit(moveClientX, moveClientY)) return
   emit("send", "mouse", point)
   const sentAt = performance.now()
   stats.input(sentAt - sampledAt, sampledUser)
@@ -152,9 +155,8 @@ function invalidate() {
 const backend = ref("")
 const reasons = ref<string[]>([])
 // Keep the binding object itself unproxied. NativeSurface compares its identity.
-const pane = shallowReactive({ binding: undefined as NativeBinding | undefined, disabled: false, covered: false, clipped: false })
+const pane = shallowReactive({ binding: undefined as NativeBinding | undefined, disabled: false, covered: false, clipped: false, modal: false })
 let suspending = false
-let skippedWhileCovered = false
 let disposed = false
 let target: HTMLCanvasElement | undefined
 let webIndex = 0, rebuilds = 0, layoutFrame = 0, nativeTimer = 0
@@ -168,8 +170,10 @@ const fps = ref<number>()
 const lastPath = ref("")
 const lastRate = ref<number>()
 const receivedFrame = ref(false)
-const obscured = computed(() => !!pane.binding && !pane.disabled && (props.obstructed || pane.covered))
-const paused = computed(() => !shown.value || !pageVisible.value || props.relay || preview.value || props.obstructed || pane.covered)
+// A native child cannot sit behind DOM overlays. Canvas can keep presenting
+// under them, independently of whether the keyboard is available.
+const obscured = computed(() => !!pane.binding && !pane.disabled && !ready.value && (props.obstructed || pane.modal || !!props.panelOpen))
+const paused = computed(() => !shown.value || !pageVisible.value || props.relay || preview.value)
 const pictureState = computed(() => {
   if (preview.value) return "preview"
   if (obscured.value) return "nativePaused"
@@ -206,7 +210,7 @@ function sampleRate() {
   if (!ready.value || paused.value || disposed) return
   fps.value = lastRate.value = rate.sample()
 }
-watch(() => !pageVisible.value || !props.visible ? "hidden" : props.obstructed ? "panel" :
+watch(() => !pageVisible.value || !props.visible ? "hidden" : props.obstructed || props.panelOpen || pane.modal ? "panel" :
   pane.covered ? "overlay" : pane.clipped ? "clipped" : "clear",
   state => stats.cover(state), { flush: "sync" })
 function snapshot() { return stats.snapshot(diagnostics.value.fps) }
@@ -363,11 +367,26 @@ function nativeFallback(detail?: unknown) {
   if (key) reason(t("rdp." + key))
   void native.detach()
 }
+function modalOpen() {
+  const picture = canvas.value
+  if (!picture?.ownerDocument) return false
+  const doc = picture.ownerDocument
+  for (const node of doc.querySelectorAll('dialog:modal,[aria-modal="true"],.n-modal-mask,.n-drawer-mask,.qc-backdrop')) {
+    if (node.contains(picture) || (doc.fullscreenElement?.contains(picture) &&
+        !doc.fullscreenElement.contains(node) && !node.matches(":modal"))) continue
+    if (node.getClientRects().length && getComputedStyle(node).visibility !== "hidden") return true
+  }
+  return false
+}
 function place(force = false, settled = false): Promise<void> {
   if (disposed || preview.value || !width.value || !shown.value ||
-      props.obstructed || props.relay || !canvas.value || !viewport.value) {
+      props.obstructed || props.panelOpen || props.relay || !canvas.value || !viewport.value) {
     return native.detach()
   }
+  const modal = modalOpen()
+  if (modal && !pane.modal) blurPicture()
+  pane.modal = modal
+  if (modal) return native.detach()
   const rect = nativeRect(canvas.value, viewport.value)
   // Window resize can run before ResizeObserver and Vue's fit styles.
   // Never postpone a real overlay (null) or an original-size scroll.
@@ -382,14 +401,11 @@ function place(force = false, settled = false): Promise<void> {
       })
     }
   }
-  if (rect === null && !pane.covered) blurPicture()
-  if (pane.covered && rect !== null && resizeDeferred) scheduleResize()
+  if (rect === null && !pane.covered) emit("cancelClipboard")
+  if (pane.covered || rect === null) layoutPointer()
+  if (resizeDeferred) scheduleResize()
   pane.clipped = rect === undefined
   pane.covered = rect === null
-  if (!pane.covered && skippedWhileCovered) {
-    skippedWhileCovered = false
-    if (ready.value && (!rect || !pane.binding || pane.disabled) && !native.reserved) refresh()
-  }
   if (!rect || !pane.binding || pane.disabled) return native.detach()
   return native.place(pane.binding, rect, window.devicePixelRatio, force)
 }
@@ -439,7 +455,7 @@ function reset(w = 0, h = 0, fresh = false, binding?: NativeBinding, readOnly = 
   discardRenderer()
   canvas.value?.replaceChildren()
   pendingPresentation = undefined
-  pane.clipped = pane.covered = skippedWhileCovered = false
+  pane.clipped = pane.covered = pane.modal = false
   lastPath.value = ""
   lastRate.value = undefined
   if (fresh || !w) {
@@ -547,12 +563,6 @@ async function accept(data: ArrayBuffer, start = performance.now()) {
     awaitingInitial = false
   }
   if (disposed || !shown.value || !width.value || native.reserved || props.relay) return
-  // Keep the first complete canvas snapshot while a pane is covered.
-  // With one unacknowledged frame the helper coalesces further changes.
-  if (!preview.value && (props.obstructed || pane.covered) && ready.value) {
-    skippedWhileCovered = true
-    return
-  }
   const stamp = revision
   const current = () => revision === stamp && shown.value && !native.reserved && !disposed && !props.relay
   try {
@@ -607,7 +617,7 @@ function scheduleResize() {
   if (preview.value || !props.dynamic || !shown.value || !ready.value) return
   resizeTimer = window.setTimeout(() => {
     if (!ready.value || props.relay) return
-    if (props.obstructed || pane.covered) { resizeDeferred = true; return }
+    if (props.obstructed || props.panelOpen || pane.modal) { resizeDeferred = true; return }
     const w = Math.round(vw.value), h = Math.round(vh.value)
     if (!shown.value || !props.dynamic || !validSize(w, h)) return
     const target = w + "x" + h
@@ -637,8 +647,8 @@ watch(() => shown.value && !props.relay, value => {
     if (!native.reserved) refresh()
   })
 })
-watch(() => [props.relay, props.obstructed], () => {
-  if (props.relay || props.obstructed) {
+watch(() => [props.relay, props.obstructed, props.panelOpen], () => {
+  if (props.relay || props.obstructed || props.panelOpen) {
     blurPicture()
     void native.detach()
   } else queueLayout()
@@ -650,12 +660,10 @@ watch(() => props.nativePaused || !props.visible, paused => {
   if (paused) {
     if (pendingPresentation) pendingPresentation.owner = undefined
     cursorOffer = undefined
-    leavePicture()
+    blurPicture()
     native.pointer?.reset()
-    resetIme()
   }
 }, { flush: "sync" })
-watch(() => props.obstructed, blocked => { if (!blocked && resizeDeferred) scheduleResize() })
 watch(() => props.active, active => {
   if (active) {
     resumePointer()
@@ -687,7 +695,15 @@ onMounted(() => {
     // Cursor-only changes must not schedule a native layout or promotion.
     const pointerOnly = (node: Node) => node instanceof HTMLCanvasElement && node.className === "remote-cursor"
     if (records.some(r => r.type === "attributes" ? !pointerOnly(r.target) :
-      ![...r.addedNodes, ...r.removedNodes].every(pointerOnly))) queueLayout()
+      ![...r.addedNodes, ...r.removedNodes].every(pointerOnly))) {
+      // Stop capture before another input task can run ahead of the next RAF.
+      if (shown.value && !pane.modal && modalOpen()) {
+        pane.modal = true
+        blurPicture()
+        void native.detach()
+      }
+      queueLayout()
+    }
   })
   overlays.observe(document.body, { childList: true, subtree: true, attributes: true,
     attributeFilter: ["class", "style", "open", "hidden", "inert", "aria-hidden", "aria-modal", "role"] })
@@ -713,7 +729,7 @@ onMounted(() => {
     sampleRate()
     // Some native window transitions produce neither a DOM mutation nor
     // transitionend. Recheck covered panes only, never request a frame here.
-    if (pane.covered && shown.value && !props.obstructed) queueLayout()
+    if ((pane.covered || pane.modal) && shown.value && !props.obstructed && !props.panelOpen) queueLayout()
   }, 1000)
 })
 onBeforeUnmount(() => {
@@ -738,11 +754,31 @@ onBeforeUnmount(() => {
   document.removeEventListener("visibilitychange", visibility)
 })
 
-function enabled() { return !preview.value && ready.value && !pane.covered && !props.obstructed && !props.relay && props.active && shown.value && document.hasFocus() }
+function enabled() {
+  return !disposed && !preview.value && ready.value && !pane.modal && !props.obstructed && !props.panelOpen &&
+    !props.nativePaused && !props.relay && props.active && shown.value && !document.hidden && document.hasFocus()
+}
+function pictureHit(x: number, y: number) {
+  const hit = document.elementFromPoint(x, y)
+  if (hit === canvas.value) return true
+  if (!buttons || !canvas.value) return false
+  // Preserve clamped dragging in our own letterbox and outside the window,
+  // but recheck the destination pixel at the edge for intervening controls.
+  if (hit !== viewport.value && (hit || (x >= 0 && y >= 0 && x < window.innerWidth && y < window.innerHeight))) return false
+  const box = canvas.value.getBoundingClientRect()
+  return document.elementFromPoint(Math.max(box.left, Math.min(x, box.right - 1)),
+    Math.max(box.top, Math.min(y, box.bottom - 1))) === canvas.value
+}
 function pointer(e: PointerEvent | WheelEvent) {
   const entered = performance.now()
   const start = e.timeStamp || entered
   if (!enabled()) return trackPointer(e)
+  // Pointer capture retargets events even when the pointer has crossed a menu.
+  if (!pictureHit(e.clientX, e.clientY)) {
+    if (buttons) blurPicture()
+    else leavePicture()
+    return
+  }
   const box = canvas.value!.getBoundingClientRect()
   trackPointer(e, box)
   const point = position(box, width.value, height.value, e.clientX, e.clientY, !!buttons)
@@ -784,6 +820,8 @@ function pointer(e: PointerEvent | WheelEvent) {
   }
   if (flags === 0x800) {
     latestMove = { ...point, flags }
+    moveClientX = e.clientX
+    moveClientY = e.clientY
     sampledAt = start
     enteredAt = entered
     sampledUser = e.isTrusted
@@ -844,7 +882,7 @@ function releaseKeys() {
 function focusInput() { input.value?.focus({ preventScroll: true }) }
 function pasteFocused() {
   return !disposed && !props.nativePaused && enabled() && !!input.value && document.activeElement === input.value &&
-    !!canvas.value && !!viewport.value && nativeRect(canvas.value, viewport.value) !== null
+    !!canvas.value && !!viewport.value && !modalOpen()
 }
 function toggleIme() { release(); localIme.value = !localIme.value }
 function finishComposition(e: CompositionEvent) {

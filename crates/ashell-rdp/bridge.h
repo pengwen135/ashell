@@ -23,6 +23,8 @@ int ash_configure(ash_session* s, const char* host, int port, const char* user,
                   const char* domain, const char* password, int width, int height,
                   const char* drive, int to_remote, int from_remote, int file_to, int file_from);
 int ash_connect(ash_session* s);
+void ash_audio_enable(ash_session* s);
+int ash_audio_update(ash_session* s, int volume);
 int ash_drive_listen(ash_session* s);
 int ash_drive_warning(ash_session* s);
 void ash_drive_file_limit(ash_session* s, uint32_t limit);

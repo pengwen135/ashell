@@ -684,6 +684,7 @@ async fn rdp_headless_never_offers_native_renderer() {
     let caps = capabilities(false).await;
     assert_eq!(caps["handover"], true);
     assert!(caps.get("nativeWindow").is_none());
+    assert!(caps.get("audioPlaybackV1").is_none());
     assert!(caps.get("fileClipboardVersion").is_none());
     assert!(caps.get("fileClipboardToRemote").is_none());
     assert!(caps.get("fileClipboardFromRemote").is_none());

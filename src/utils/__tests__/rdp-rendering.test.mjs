@@ -35,6 +35,8 @@ test("split at 125% DPI tolerates edge rounding but rejects a layout unit of cli
   const picture = { x: 395.612518310546875, y: 93.025, width: 464.38751220703125, height: 435.3625 }
   assert.ok(picture.x + picture.width > clip.x + clip.width)
   assert.ok(fits(picture, clip))
+  assert.ok(fits({...clip,x:clip.x-0.00001,y:clip.y-0.000001},clip))
+  assert.equal(fits({...clip,x:clip.x-1/64},clip),false)
   assert.equal(fits({ ...picture, width: picture.width + 1 / 64 }, clip), false)
 })
 

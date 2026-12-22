@@ -168,6 +168,20 @@ def unix_deps(work, sdk, licenses):
     return sdk
 
 
+def check_windows_audio_sdk(sdk):
+    # --reuse-sdk may have no CMakeCache. Check the installed headers,
+    # import library and client DLL, including the two channel entry points.
+    config = (sdk / "include/freerdp3/freerdp/config.h").read_text()
+    client = (sdk / "bin/libfreerdp-client3.dll").read_bytes()
+    imports = (sdk / "lib/libfreerdp-client3.dll.a").read_bytes()
+    # Internal C symbol names can disappear when ARM64 binaries are stripped.
+    symbols = (b"rdpsnd\0", b"VirtualChannelEntryEx\0", b"DVCPluginEntry\0", b"freerdp_rdpsnd_get_context")
+    if ("#define CHANNEL_RDPSND_CLIENT" not in config
+            or not all(name in client for name in symbols)
+            or b"freerdp_rdpsnd_get_context" not in imports):
+        raise SystemExit("Windows SDK lacks RDPSND client support. Rebuild without --reuse-sdk.")
+
+
 def build_sdk(work, sdk, licenses, reuse, arm):
     src = extract(work, FREERDP, FREERDP_HASH) if not reuse else work / "freerdp-3.35.0"
     if WIN:
@@ -178,6 +192,8 @@ def build_sdk(work, sdk, licenses, reuse, arm):
         deps = unix_deps(work, sdk, licenses)
     shutil.copy2(src / "LICENSE", licenses / "FreeRDP-WinPR.txt")
     if reuse:
+        if WIN:
+            check_windows_audio_sdk(sdk)
         return
     disabled = """CLIENT SERVER SERVER_CHANNELS SAMPLE FFMPEG SWSCALE MANPAGES AAD WINPR_JSON
         CUPS FUSE SMARTCARD PCSC WEBVIEW KRB5 OPUS X11 WAYLAND ALSA PULSE PKCS11
@@ -185,6 +201,10 @@ def build_sdk(work, sdk, licenses, reuse, arm):
     flags = ["-DWITH_" + name + "=OFF" for name in disabled.split()]
     if WIN:
         flags.append("-DWITH_NATIVE_SSPI=ON")
+        # The helper links -lwinmm directly for its private PCM output.
+        # Do not build the stock mixer backend (winmm.lib) or microphone.
+        flags.extend(["-DCHANNEL_RDPSND=ON", "-DCHANNEL_RDPSND_CLIENT=ON",
+                      "-DCHANNEL_AUDIN=OFF", "-DWITH_WINMM=OFF"])
         flags.append("-DCMAKE_C_FLAGS=-D__STDC_NO_THREADS__=1")
         if arm:
             flags.extend(["-DCMAKE_SYSTEM_NAME=Windows", "-DCMAKE_SYSTEM_PROCESSOR=ARM64",
@@ -207,6 +227,8 @@ def build_sdk(work, sdk, licenses, reuse, arm):
         "-DBUILD_SHARED_LIBS=ON", *flags)
     run("cmake", "--build", build, "-j", JOBS)
     run("cmake", "--install", build)
+    if WIN:
+        check_windows_audio_sdk(sdk)
     cache = (build / "CMakeCache.txt").read_text()
     for channel in ("DRDYNVC", "DISP", "CLIPRDR", "RDPDR", "DRIVE", "RDPSND"):
         if f"CHANNEL_{channel}_CLIENT:BOOL=ON" not in cache:

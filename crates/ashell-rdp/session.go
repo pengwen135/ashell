@@ -42,6 +42,7 @@ type session struct {
 	channel                      frameChannel
 	sharedReady                  atomic.Bool
 	paste                        pasteState
+	audio                        *audioPlayback
 	pasteFence                   atomic.Uint64
 	pasteReady                   atomic.Uint64
 	clipInbox                    chan []byte
@@ -313,6 +314,12 @@ func (s *session) release(dev input) bool {
 
 func (s *session) apply(dev input, c command) bool {
 	d := &s.screen
+	if c.Type == "audioVolume" {
+		if s.audio != nil && c.Volume >= 0 && c.Volume <= 100 {
+			s.audio.volume = c.Volume
+		}
+		return true
+	}
 	if c.Type == "textPaste" {
 		return s.startPaste(dev, c, time.Now())
 	}

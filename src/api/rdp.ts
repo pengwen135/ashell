@@ -4,6 +4,7 @@ import { isWeb } from "@/utils/platform"
 
 export interface RdpControl { sid: string; controlToken: string }
 export interface RdpCapabilities {
+  audioPlaybackV1?: boolean
   hostIdentityCheck?: boolean; textPasteV1?: boolean; textPasteConfirmV1?: boolean
   directoryMappingVersion?: number; directoryMappingReadOnly?: boolean; directoryMappingWrite?: boolean
   directoryMappingWriteScope?: "createFiles"

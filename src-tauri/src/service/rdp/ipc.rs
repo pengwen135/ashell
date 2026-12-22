@@ -15,7 +15,12 @@ const MAX_FRAME: usize = 72 * 1024 * 1024;
 // Offline feature discovery for old installations. The ready message must
 // independently echo the marker before we send any new IPC command.
 pub(super) const PASTE_V1: &str = "ashell-cliprdr-paste-v1";
+pub(super) const AUDIO_V1: &str = "ashell-rdpsnd-waveout-v1";
 pub(super) fn supports_paste(path: &std::path::Path) -> bool {
+    has_marker(path, PASTE_V1)
+}
+
+pub(super) fn has_marker(path: &std::path::Path, marker: &str) -> bool {
     use std::io::Read;
     if !path.is_file() {
         return false;
@@ -35,12 +40,12 @@ pub(super) fn supports_paste(path: &std::path::Path) -> bool {
         }
         let end = kept + n;
         if buf[..end]
-            .windows(PASTE_V1.len())
-            .any(|part| part == PASTE_V1.as_bytes())
+            .windows(marker.len())
+            .any(|part| part == marker.as_bytes())
         {
             return true;
         }
-        kept = end.min(PASTE_V1.len() - 1);
+        kept = end.min(marker.len() - 1);
         buf.copy_within(end - kept..end, 0);
     }
 }
@@ -310,10 +315,20 @@ pub(super) struct Helper {
     scratch: super::cleanup::LeasedDir,
 }
 
+#[cfg(test)]
 pub(super) fn spawn(
     path: PathBuf,
     db: &std::path::Path,
     drive: Option<&super::files::Drive>,
+) -> AppResult<Helper> {
+    spawn_with_audio(path, db, drive, false)
+}
+
+pub(super) fn spawn_with_audio(
+    path: PathBuf,
+    db: &std::path::Path,
+    drive: Option<&super::files::Drive>,
+    audio: bool,
 ) -> AppResult<Helper> {
     let scratch = super::cleanup::LeasedDir::scratch(db).map_err(super::files::storage_error)?;
     #[cfg(windows)]
@@ -336,6 +351,9 @@ pub(super) fn spawn(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    if audio && cfg!(all(windows, feature = "desktop")) {
+        command.env("ASHELL_RDP_AUDIO", "1");
+    }
     #[cfg(windows)]
     {
         command.env("OPENSSL_MODULES", &runtime.modules);

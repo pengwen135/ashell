@@ -92,6 +92,15 @@ pub async fn capabilities(desktop: bool) -> Value {
         "minDimension":200, "maxDimension":8192, "maxPixels":16777216,
     });
     if let Ok(path) = &checked {
+        if desktop && cfg!(all(windows, feature = "desktop")) {
+            let audio_path = path.clone();
+            if tokio::task::spawn_blocking(move || ipc::has_marker(&audio_path, ipc::AUDIO_V1))
+                .await
+                .unwrap_or(false)
+            {
+                result["audioPlaybackV1"] = true.into();
+            }
+        }
         let path = path.clone();
         if tokio::task::spawn_blocking(move || ipc::supports_paste(&path))
             .await
@@ -330,6 +339,9 @@ impl FrameConsumer for View {
 
 #[derive(Default)]
 struct State {
+    audio_requested: bool,
+    audio: Option<Value>,
+    audio_dirty: bool,
     paste: protocol::Paste,
     authority: Authority,
     guest: bool,
@@ -501,10 +513,12 @@ pub async fn create(app: &AppState, req: Create) -> AppResult<Value> {
     };
     let db_path = app.config.db_path.clone();
     let exchange = drive.clone();
-    let child =
-        tokio::task::spawn_blocking(move || ipc::spawn(path, &db_path, exchange.as_deref()))
-            .await
-            .map_err(|_| AppError::User("RDP_HELPER_START_FAILED".into()))??;
+    let audio_requested = app.desktop && cfg!(all(windows, feature = "desktop"));
+    let child = tokio::task::spawn_blocking(move || {
+        ipc::spawn_with_audio(path, &db_path, exchange.as_deref(), audio_requested)
+    })
+    .await
+    .map_err(|_| AppError::User("RDP_HELPER_START_FAILED".into()))??;
     let ticket = Ticket::new(None, 1);
     let authority = Authority::default();
     let response = json!({"sid":sid,"controlToken":authority.token,"ticket":ticket.token});
@@ -530,6 +544,7 @@ pub async fn create(app: &AppState, req: Create) -> AppResult<Value> {
         drive,
         commands,
         state: Mutex::new(State {
+            audio_requested,
             authority,
             #[cfg(feature = "desktop")]
             mapping,
@@ -663,6 +678,7 @@ pub fn attach(
                 session.emit(&state, "certificate", cert.clone());
             } else if let Some((width, height)) = state.size {
                 session.emit(&state, "ready", json!({"width":width,"height":height}));
+                session.publish_audio(&mut state);
                 if state.has_snapshot() {
                     session.emit(
                         &state,
@@ -711,6 +727,12 @@ impl Session {
         let mut warned = None;
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
+            {
+                let mut state = self.lock();
+                if state.audio_dirty {
+                    self.publish_audio(&mut state);
+                }
+            }
             #[cfg(feature = "desktop")]
             self.lock().uploads.expire(Instant::now());
             if self.lock().detached.is_some_and(|t| t.elapsed() >= GRACE) {
