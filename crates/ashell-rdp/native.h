@@ -16,7 +16,7 @@ struct ash_session {
     BOOL connected, certificate_accepted;
 #ifdef _WIN32
     BOOL audio_enabled;
-    volatile LONG audio_volume, audio_devices;
+    volatile LONG audio_volume, audio_devices, audio_failures;
 #endif
     HANDLE input_event;
     int failure;

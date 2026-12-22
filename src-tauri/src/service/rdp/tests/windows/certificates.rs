@@ -141,6 +141,23 @@ async fn invalid_legacy_changed_or_unattended_pin_always_requires_review() {
     let (key, mut ws) = login.home();
     let s = login.session.clone();
     seed(&s, "example.test", 3389).await;
+    for reason in ["name", "issuer", "time", "invalid", "unknown"] {
+        let mut p = certificate();
+        p["pinReason"] = reason.into();
+        event(&s, "certificate", p).await.unwrap();
+        let prompt = json_event(&mut ws, "certificate");
+        assert_eq!(prompt["payload"]["pinEligible"], false);
+        assert_eq!(
+            prompt["payload"]["pinReason"],
+            if reason == "unknown" {
+                "invalid"
+            } else {
+                reason
+            }
+        );
+        decision(&mut login, &key, true, true);
+        assert!(s.lock().remember.is_none());
+    }
     for (name, value) in [
         ("validFrom", Value::Null),
         ("validTo", Value::Null),

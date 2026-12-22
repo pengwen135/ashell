@@ -17,7 +17,7 @@ typedef struct {
     HWAVEOUT output;
     WAVEFORMATEX format;
     WAVEHDR* slots[16];
-    BOOL available;
+    BOOL available, failed;
     ULONGLONG retry;
 } ash_speaker;
 
@@ -39,32 +39,15 @@ static BOOL pcm(rdpsndDevicePlugin* plugin, const AUDIO_FORMAT* f)
            f->nSamplesPerSec >= 8000 && f->nSamplesPerSec <= 192000;
 }
 
-/* Publish readiness after negotiation even before the first audible packet.
- * WAVE_FORMAT_QUERY never opens a device. Open/Write remain authoritative. */
-static UINT speaker_formats(rdpsndDevicePlugin* plugin, const AUDIO_FORMAT* formats, size_t count)
+/* Format announcements precede the first wave and do not open WinMM.
+ * Keep idle devices neutral, including the unused SVC/DVC sibling. */
+static void failure(ash_speaker* speaker, BOOL failed)
 {
-    ash_speaker* speaker = (ash_speaker*)plugin;
-    BOOL supported = FALSE;
-    for (size_t i = 0; i < count && i < 128; ++i)
+    if (speaker->failed != failed)
     {
-        const AUDIO_FORMAT* f = &formats[i];
-        if (!pcm(plugin, f))
-            continue;
-        WAVEFORMATEX fmt = {0};
-        fmt.wFormatTag = WAVE_FORMAT_PCM;
-        fmt.nChannels = f->nChannels;
-        fmt.nSamplesPerSec = f->nSamplesPerSec;
-        fmt.wBitsPerSample = f->wBitsPerSample;
-        fmt.nBlockAlign = fmt.nChannels * fmt.wBitsPerSample / 8;
-        fmt.nAvgBytesPerSec = fmt.nSamplesPerSec * fmt.nBlockAlign;
-        if (waveOutOpen(NULL, WAVE_MAPPER, &fmt, 0, 0, WAVE_FORMAT_QUERY) == MMSYSERR_NOERROR)
-        {
-            supported = TRUE;
-            break;
-        }
+        speaker->failed = failed;
+        InterlockedExchangeAdd(&speaker->session->audio_failures, failed ? 1 : -1);
     }
-    availability(speaker, supported);
-    return CHANNEL_RC_OK;
 }
 
 static void scale_pcm(BYTE* dst, const BYTE* src, size_t size, WORD bits, LONG volume)
@@ -103,6 +86,7 @@ static void speaker_close(rdpsndDevicePlugin* plugin)
 {
     ash_speaker* speaker = (ash_speaker*)plugin;
     availability(speaker, FALSE);
+    failure(speaker, FALSE);
     if (!speaker->output)
         return;
     waveOutReset(speaker->output);
@@ -126,13 +110,19 @@ static void try_output(ash_speaker* speaker)
     if (speaker->output)
         speaker_close(&speaker->plugin);
     if (speaker->output)
+    {
+        failure(speaker, TRUE);
         return;
+    }
     HWAVEOUT output = NULL;
     if (waveOutOpen(&output, WAVE_MAPPER, &speaker->format, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR)
     {
         speaker->output = output;
         availability(speaker, TRUE);
+        failure(speaker, FALSE);
     }
+    else
+        failure(speaker, TRUE);
 }
 
 static BOOL speaker_open(rdpsndDevicePlugin* plugin, const AUDIO_FORMAT* f, UINT32 latency)
@@ -152,6 +142,8 @@ static BOOL speaker_open(rdpsndDevicePlugin* plugin, const AUDIO_FORMAT* f, UINT
         speaker->retry = 0;
         try_output(speaker);
     }
+    else
+        failure(speaker, TRUE);
     /* A device error must not become a fatal RDPSND channel error. */
     return TRUE;
 }
@@ -196,6 +188,7 @@ static UINT speaker_play(rdpsndDevicePlugin* plugin, const BYTE* data, size_t si
     else
         free(wave);
     speaker_close(plugin);
+    failure(speaker, TRUE);
     speaker->retry = GetTickCount64() + 2000;
     return 0;
 }
@@ -212,7 +205,11 @@ static UINT VCAPITYPE speaker_entry(PFREERDP_RDPSND_DEVICE_ENTRY_POINTS entry)
     if (!speaker)
         return CHANNEL_RC_NO_MEMORY;
     speaker->session = (ash_session*)freerdp_rdpsnd_get_context(entry->rdpsnd);
-    speaker->plugin.ServerFormatAnnounce = speaker_formats;
+    if (!speaker->session)
+    {
+        free(speaker);
+        return CHANNEL_RC_INITIALIZATION_ERROR;
+    }
     speaker->plugin.FormatSupported = pcm;
     speaker->plugin.Open = speaker_open;
     speaker->plugin.GetVolume = speaker_volume;
@@ -240,6 +237,7 @@ void ash_audio_channels(ash_session* s)
 {
     if (!s->audio_enabled)
         return;
+    InterlockedIncrement(&s->audio_failures);
     rdpSettings* settings = s->context.settings;
     const char* const args[] = { "rdpsnd", "sys:ashell" };
     if (freerdp_get_current_addin_provider() != audio_provider)
@@ -252,6 +250,6 @@ void ash_audio_channels(ash_session* s)
         !freerdp_client_add_dynamic_channel(settings, ARRAYSIZE(args), args))
         return;
     /* load_addins also enables RDPDR from the two explicit RDPSND entries. */
-    if (!freerdp_settings_set_bool(settings, FreeRDP_AudioPlayback, TRUE))
-        return;
+    if (freerdp_settings_set_bool(settings, FreeRDP_AudioPlayback, TRUE))
+        InterlockedDecrement(&s->audio_failures);
 }

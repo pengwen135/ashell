@@ -285,6 +285,7 @@ impl Harness {
             view_id: "owner".into(),
             generation: 1,
             offer_id: Some(id.to_owned()),
+            sequence: None,
             direction: Some(direction),
         };
         let (tx, rx) = oneshot::channel();
@@ -323,6 +324,7 @@ impl Harness {
 #[derive(Default, Clone)]
 struct Fake {
     deferred: bool,
+    demand: Option<Arc<AtomicBool>>,
     published: Arc<AtomicBool>,
     changed: Arc<AtomicBool>,
     data: Arc<Mutex<Vec<u8>>>,
@@ -350,6 +352,23 @@ impl Platform for Fake {
     fn read(&self, index: usize, offset: u64, len: usize) -> worker::Result<Vec<u8>> {
         assert_eq!((index, offset, len), (0, 1, 2));
         Ok(vec![2, 3])
+    }
+    fn advertise(&mut self, guard: &dyn Fn() -> worker::Result<()>) -> worker::Result<bool> {
+        guard()?;
+        Ok(self.demand.is_some())
+    }
+    fn render(
+        &mut self,
+        guard: &dyn Fn() -> worker::Result<()>,
+        fetch: &mut dyn FnMut(&mut dyn Platform) -> worker::Result<()>,
+    ) -> worker::Result<()> {
+        while !self.demand.as_ref().unwrap().load(Ordering::Acquire) {
+            guard()?;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        guard()?;
+        fetch(self)?;
+        self.publish(guard)
     }
     fn stage(&mut self, items: &[Item]) -> worker::Result<()> {
         assert_eq!(items.len(), 2);
@@ -563,6 +582,100 @@ async fn unix_handles_are_private_until_the_exact_offer_ack() {
     worker::end(&h.session, &id, "canceled");
     assert_eq!(h.next("fileClipboardCancel").await["offerId"], id);
     assert!(job.await.unwrap().is_err());
+}
+
+#[test]
+fn boundary_requires_explicit_direction_and_exact_sequence() {
+    assert!(matches_sequence(None, 0));
+    assert!(matches_sequence(Some(7), 7));
+    assert!(!matches_sequence(Some(7), 8));
+    assert!(!matches_sequence(Some(7), 0));
+    let mut p = json!({"sid":secret(),"viewId":"owner","generation":1,
+        "controlToken":secret(),"action":"read","sequence":7});
+    let parse = |p: &Value| serde_json::from_value::<Boundary>(p.clone());
+    let mut grant = Sharing {
+        text_to_remote: true,
+        ..Default::default()
+    };
+    assert!(!parse(&p).unwrap().permitted(grant, true));
+    grant.explicit = true;
+    assert!(parse(&p).unwrap().permitted(grant, true));
+    assert!(!parse(&p).unwrap().permitted(grant, false));
+    p["action"] = "write".into();
+    p["text"] = "hello".into();
+    assert!(!parse(&p).unwrap().permitted(grant, true));
+    grant.text_from_remote = true;
+    assert!(parse(&p).unwrap().permitted(grant, true));
+    p["text"] = "bad\0text".into();
+    assert!(!parse(&p).unwrap().permitted(grant, true));
+    p.as_object_mut().unwrap().remove("text");
+    p["action"] = "snapshot".into();
+    assert!(!parse(&p).unwrap().permitted(grant, true));
+    p.as_object_mut().unwrap().remove("sequence");
+    assert!(parse(&p).unwrap().permitted(grant, true));
+    for v in [
+        json!(0),
+        json!(-1),
+        json!(4294967296u64),
+        json!(0.5),
+        Value::Null,
+    ] {
+        p["sequence"] = v;
+        assert!(parse(&p).is_err());
+        let mut file = p.clone();
+        file.as_object_mut().unwrap().remove("action");
+        file["direction"] = "fromRemote".into();
+        assert!(serde_json::from_value::<Args>(file).is_err());
+    }
+}
+
+#[tokio::test]
+async fn delayed_file_receipt_precedes_content_and_cancel_blocks_late_demand() {
+    for cancel in [true, false] {
+        let mut h = Harness::new();
+        let request = Arc::new(AtomicBool::new(false));
+        let fake = Fake {
+            demand: Some(request.clone()),
+            ..Default::default()
+        };
+        let (id, review, job) = h.start(Direction::FromRemote, fake.clone());
+        let mut q = h.next("fileClipboardPrepare").await;
+        q["items"] = json!([{"name":"a","size":0},{"name":"b","size":3}]);
+        h.session.receive_files("fileClipboardPrepared", q);
+        review.await.unwrap();
+        let receipt = h.commit(&id, Direction::FromRemote);
+        h.next("fileClipboardCommit").await;
+        h.event(
+            "fileClipboardReadable",
+            &id,
+            json!({"direction":"fromRemote"}),
+        );
+        assert_eq!(receipt.await.unwrap()["status"], "clipboardReady");
+        assert!(h.session.lock().clips.outgoing.is_none());
+        assert!(fake.data.lock().unwrap().is_empty());
+        if cancel {
+            worker::end(&h.session, &id, "canceled");
+        }
+        request.store(true, Ordering::Release);
+        if !cancel {
+            for data in ["", "AQID"] {
+                let mut q = h.next("fileClipboardRead").await;
+                q["data"] = data.into();
+                h.session.receive_files("fileClipboardData", q);
+            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !fake.published.load(Ordering::Acquire) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            worker::end(&h.session, &id, "canceled");
+        }
+        assert_eq!(job.await.unwrap(), Err("changed"));
+        assert_eq!(fake.published.load(Ordering::Acquire), !cancel);
+        assert!(h.session.lock().clips.outgoing.is_none());
+    }
 }
 
 #[tokio::test]

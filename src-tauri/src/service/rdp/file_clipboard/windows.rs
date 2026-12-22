@@ -1,5 +1,6 @@
 //! CF_HDROP is a list of paths, never an authority to follow arbitrary
 //! shell objects. The only path-to-handle conversion uses the upload walker.
+mod render;
 mod stage;
 #[cfg(test)]
 #[path = "../tests/file_clipboard/windows.rs"]
@@ -20,7 +21,7 @@ use ::windows::{
                 GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
             },
         },
-        UI::WindowsAndMessaging::IsWindow,
+        UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow, IsWindowVisible},
     },
 };
 use stage::Stage;
@@ -88,6 +89,9 @@ impl Block {
         }
     }
     fn put(self, _open: &Open, format: u32) -> Result<()> {
+        self.transfer(format)
+    }
+    fn transfer(self, format: u32) -> Result<()> {
         // SAFETY: successful SetClipboardData transfers ownership to Windows.
         let HGLOBAL(pointer) = self.0;
         unsafe { SetClipboardData(format, Some(HANDLE(pointer))) }.map_err(|_| FAILED)?;
@@ -108,6 +112,101 @@ pub(super) fn sequence() -> Result<u32> {
     // SAFETY: zero denotes unavailable access, never a usable lease.
     let value = unsafe { GetClipboardSequenceNumber() };
     (value != 0).then_some(value).ok_or(FAILED)
+}
+
+const UNICODE: u32 = 13;
+
+fn kind(own: bool, files: bool, text: bool) -> &'static str {
+    match (own, files, text) {
+        (true, _, _) => "own",
+        (_, true, _) => "files",
+        (_, _, true) => "text",
+        _ => "other",
+    }
+}
+
+fn decode_text(bytes: &[u8]) -> Result<String> {
+    let mut units = Vec::new();
+    for pair in bytes.chunks_exact(2) {
+        let u = u16::from_le_bytes([pair[0], pair[1]]);
+        if u == 0 {
+            let text = String::from_utf16(&units).map_err(|_| FAILED)?;
+            return (text.len() <= 128 * 1024).then_some(text).ok_or(FAILED);
+        }
+        units.push(u);
+    }
+    Err(FAILED)
+}
+
+pub(super) fn boundary(
+    window: &Window,
+    action: &str,
+    expected: Option<u32>,
+    text: Option<&str>,
+    guard: &dyn Fn() -> Result<()>,
+) -> Result<serde_json::Value> {
+    use serde_json::json;
+    let hwnd = window
+        .pin
+        .as_ref()
+        .ok_or(FAILED)?
+        .hwnd()
+        .map_err(|_| FAILED)?;
+    let check = || {
+        guard()?;
+        if unsafe { GetForegroundWindow() != hwnd || !IsWindowVisible(hwnd).as_bool() } {
+            return Err(CHANGED);
+        }
+        Ok(())
+    };
+    let marker = unsafe { RegisterClipboardFormatW(w!("AShell.Private.RDP.Files.v1")) };
+    if marker == 0 {
+        return Err(FAILED);
+    }
+    check()?;
+    let open = Open::acquire(Some(hwnd))?;
+    let seq = sequence()?;
+    if expected.is_some_and(|s| s != seq) {
+        return Err(CHANGED);
+    }
+    let ty = kind(open.has(marker), open.has(DROP), open.has(UNICODE));
+    check()?;
+    match action {
+        "snapshot" => Ok(json!({"sequence":seq,"kind":ty})),
+        "read" if ty == "text" => {
+            let value = decode_text(&open.bytes(UNICODE, 256 * 1024 + 64)?)?;
+            check()?;
+            if sequence()? != seq {
+                return Err(CHANGED);
+            }
+            Ok(json!({"sequence":seq,"kind":ty,"text":value}))
+        }
+        "write" => {
+            let bytes: Vec<_> = text
+                .ok_or(FAILED)?
+                .encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            let value = Block::new(&bytes)?;
+            let token = Block::new(secret().as_bytes())?;
+            let exclude = unsafe {
+                RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"))
+            };
+            let local = Block::new(&[0; 4])?;
+            check()?;
+            if exclude == 0 || sequence()? != seq {
+                return Err(CHANGED);
+            }
+            unsafe { EmptyClipboard() }.map_err(|_| FAILED)?;
+            local.put(&open, exclude)?;
+            token.put(&open, marker)?;
+            check()?;
+            value.put(&open, UNICODE)?;
+            Ok(json!({"sequence":sequence()?,"kind":"own"}))
+        }
+        _ => Err(FAILED),
+    }
 }
 
 fn paths(bytes: &[u8]) -> Result<Vec<PathBuf>> {
@@ -199,6 +298,8 @@ pub(super) struct Clipboard {
     sources: Vec<Local>,
     stage: Option<Stage>,
     published: bool,
+    owner: Option<render::Owner>,
+    rendering: bool,
 }
 
 impl Clipboard {
@@ -228,12 +329,18 @@ impl Clipboard {
             sources: Vec::new(),
             stage: None,
             published: false,
+            owner: None,
+            rendering: false,
         })
+    }
+
+    fn owner_hwnd(&self) -> HWND {
+        self.owner.as_ref().map_or(self.hwnd, |o| o.0)
     }
 
     fn owns(&self, open: &Open) -> bool {
         // SAFETY: check both the live native owner and our private marker.
-        (unsafe { GetClipboardOwner().ok() == Some(self.hwnd) })
+        (unsafe { GetClipboardOwner().ok() == Some(self.owner_hwnd()) })
             && open
                 .bytes(self.marker, 64)
                 .is_ok_and(|b| b.starts_with(self.token.as_bytes()))
@@ -250,11 +357,17 @@ impl Platform for Clipboard {
         }
         Ok(())
     }
+    fn initiating(&self) -> Result<()> {
+        if unsafe { GetForegroundWindow() != self.hwnd || !IsWindowVisible(self.hwnd).as_bool() } {
+            return Err(CHANGED);
+        }
+        self.check()
+    }
     fn select(&mut self, guard: &dyn Fn() -> Result<()>) -> Result<Option<Vec<Item>>> {
         let names = {
             guard()?;
             let open = Open::acquire(None)?;
-            self.check()?;
+            self.initiating()?;
             if !open.has(DROP) {
                 return Ok(None);
             }
@@ -325,49 +438,81 @@ impl Platform for Clipboard {
             .ok_or(FAILED)?
             .write(index, offset, bytes)
     }
-    fn publish(&mut self, guard: &dyn Fn() -> Result<()>) -> Result<()> {
-        let stage = self.stage.as_ref().ok_or(FAILED)?;
-        stage.readback(&|| {
-            guard()?;
-            self.check()
-        })?;
-        let list = drop_list(&stage.paths()?)?;
-        let files = Block::new(&list)?;
+    fn advertise(&mut self, guard: &dyn Fn() -> Result<()>) -> Result<bool> {
+        self.owner = Some(render::Owner::new()?);
         let marker = Block::new(self.token.as_bytes())?;
         let effect = Block::new(&1u32.to_le_bytes())?;
-        // Exclude our transient selection from Windows history/cloud sync.
         let exclude =
             unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
         if exclude == 0 {
             return Err(FAILED);
         }
         let local = Block::new(&[0; 4])?;
-        {
-            let open = Open::acquire(Some(self.hwnd))?;
-            self.check()?;
-            guard()?;
-            // SAFETY: staging is complete, exclusive clipboard lock held,
-            // original sequence unchanged. Never clear on an earlier failure.
-            unsafe { EmptyClipboard() }.map_err(|_| FAILED)?;
-            guard()?;
-            local.put(&open, exclude)?;
-            marker.put(&open, self.marker)?;
-            effect.put(&open, self.effect)?;
-            guard()?;
-            files.put(&open, DROP)?;
-            self.seq = sequence()?;
-            self.published = true;
+        let open = Open::acquire(Some(self.owner_hwnd()))?;
+        self.initiating()?;
+        guard()?;
+        unsafe { EmptyClipboard() }.map_err(|_| FAILED)?;
+        local.put(&open, exclude)?;
+        marker.put(&open, self.marker)?;
+        effect.put(&open, self.effect)?;
+        guard()?;
+        // A null return is normal for delayed formats. Check registration
+        // without calling GetClipboardData, which would itself request bytes.
+        unsafe {
+            let _ = SetClipboardData(DROP, None);
         }
-        let open = Open::acquire(None)?;
+        self.seq = sequence()?;
+        self.published = true;
+        if !open.has(DROP) || !self.owns(&open) {
+            return Err(FAILED);
+        }
+        Ok(true)
+    }
+    fn delayed_owner(&self) -> bool {
+        self.published
+    }
+    fn rendering(&self) -> bool {
+        self.rendering
+    }
+    fn render(
+        &mut self,
+        guard: &dyn Fn() -> Result<()>,
+        fetch: &mut dyn FnMut(&mut dyn Platform) -> Result<()>,
+    ) -> Result<()> {
+        let hwnd = self.owner_hwnd();
+        loop {
+            guard()?;
+            self.check()?;
+            if let Some(result) = render::pump(hwnd, || {
+                guard()?;
+                self.check()?;
+                self.rendering = true;
+                fetch(self)?;
+                self.publish(guard)
+            }) {
+                self.rendering = false;
+                return result;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    }
+    fn publish(&mut self, guard: &dyn Fn() -> Result<()>) -> Result<()> {
+        let stage = self.stage.as_ref().ok_or(FAILED)?;
+        stage.readback(&|| {
+            guard()?;
+            self.check()
+        })?;
+        let files = Block::new(&drop_list(&stage.paths()?)?)?;
+        guard()?;
         self.check()?;
-        if !self.owns(&open)
-            || !open.bytes(DROP, MAX_DROP)?.starts_with(&list)
-            || !copy_only(&open.bytes(self.effect, 64)?)
-        {
+        if !self.rendering || unsafe { GetClipboardOwner().ok() } != Some(self.owner_hwnd()) {
             return Err(CHANGED);
         }
-        guard()?;
-        self.check()
+        // WM_RENDERFORMAT runs with the requesting app holding the clipboard.
+        // Never reopen or empty it here.
+        files.transfer(DROP)?;
+        self.seq = sequence()?;
+        Ok(())
     }
 }
 
@@ -382,7 +527,7 @@ impl Drop for Clipboard {
             if self.check().is_err() {
                 return;
             }
-            let Ok(open) = Open::acquire(Some(self.hwnd)) else {
+            let Ok(open) = Open::acquire(Some(self.owner_hwnd())) else {
                 if attempt < 3 {
                     std::thread::sleep(std::time::Duration::from_millis(15));
                 }

@@ -72,5 +72,5 @@ export function createRdpIme(
     publish(text)
   }
 
-  return { start, end, input, nextEdit, reset }
+  return { start, end, input, nextEdit, reset, get composing() { return composing } }
 }

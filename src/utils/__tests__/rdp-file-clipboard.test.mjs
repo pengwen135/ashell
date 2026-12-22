@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { createFileClipboard, fileSupport, fileGrant, filePermission, fileOutbound } from "../rdpFileClipboard.ts"
+import { createFileClipboard, fileSupport, fileGrant, filePermission, fileOutbound, clipboardBoundary } from "../rdpFileClipboard.ts"
 
 const owner={sid:"session",controlToken:"synthetic-token",viewId:"view",generation:2}
 const id="abcdef0123456789".repeat(2),other="0".repeat(32)
@@ -20,6 +20,35 @@ function fixture(overrides={}){
   })
   return {...flow,history,calls,get state(){return history.at(-1)},rotate(next){current=next}}
 }
+
+test("boundary calls validate the version, source, reply fields and current owner",async()=>{
+  const action={action:"read",sequence:7}
+  const result={sequence:7,kind:"text",text:"sample"}
+  for(const patch of [{sequence:8},{kind:"own"},{text:42},{extra:true}]){
+    await assert.rejects(clipboardBoundary(owner,action,()=>true,{invoke:async()=>({...result,...patch})}))
+  }
+  let live=true
+  await assert.rejects(clipboardBoundary(owner,action,()=>live,{invoke:async()=>{
+    live=false
+    return result
+  }}))
+  for(const sequence of [0,-1,1.5,2**32,"1"]){
+    const ui=fixture()
+    await ui.prepare("toRemote",sequence)
+    assert.deepEqual(ui.calls,[])
+    await assert.rejects(clipboardBoundary(owner,{action:"snapshot"},()=>true,{invoke:async()=>({sequence,kind:"files"})}))
+  }
+})
+
+test("a delayed automatic preparation is released after blur without a commit",async()=>{
+  const pending=Promise.withResolvers()
+  const ui=fixture({[prepare]:()=>pending.promise})
+  const operation=ui.prepare("fromRemote",8)
+  ui.focusChanged(false)
+  pending.resolve(offer)
+  await operation
+  assert.deepEqual(ui.calls,[[prepare,{...owner,direction:"fromRemote",sequence:8}],[cancel,{...owner,offerId:id}]])
+})
 
 test("outbound attempt requires the exact pair in one public snapshot",()=>{
   for(const payload of [{},{fileClipboardFromRemote:"allowed"},{offerTransportReady:true},

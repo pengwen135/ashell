@@ -53,30 +53,30 @@ int main(void)
     format.wBitsPerSample = 16;
     format.nSamplesPerSec = 48000;
     const INT16 samples[] = { -30000, 20000 };
-    assert(speaker_formats(plugin, &format, 1) == CHANNEL_RC_OK);
+    assert(!session.audio_devices && !session.audio_failures);
     assert(speaker_open(plugin, &format, 0));
-    assert(!session.audio_devices && !speaker.output);
+    assert(!session.audio_devices && !speaker.output && session.audio_failures == 1);
     speaker_play(plugin, (const BYTE*)samples, sizeof(samples));
     assert(writes == 0);
     present = TRUE;
-    assert(speaker_formats(plugin, &format, 1) == CHANNEL_RC_OK);
-    assert(session.audio_devices == 1);
-    speaker_close(plugin);
-    assert(speaker_open(plugin, &format, 0));
-    assert(session.audio_devices == 1);
+    speaker.retry = 0;
+    session.audio_volume = 0;
+    speaker_play(plugin, (const BYTE*)samples, sizeof(samples));
+    assert(session.audio_devices == 1 && !session.audio_failures);
+    assert(writes == 1 && !captured[0] && !captured[1]);
     const LONG levels[] = { 100, 37, 0, 37 };
     for (size_t i = 0; i < ARRAYSIZE(levels); ++i)
     {
         session.audio_volume = levels[i];
         speaker_play(plugin, (const BYTE*)samples, sizeof(samples));
-        assert(writes == i + 1);
+        assert(writes == i + 2);
         assert(captured[0] == -300 * levels[i] && captured[1] == 200 * levels[i]);
     }
     fail_write = TRUE;
     speaker_play(plugin, (const BYTE*)samples, sizeof(samples));
     assert(!session.audio_devices && !speaker.output && closes == 1);
     speaker_close(plugin);
-    assert(closes == 1 && writes == 4);
+    assert(closes == 1 && writes == 5 && !session.audio_failures);
     BYTE mono[] = {0, 128, 255};
     scale_pcm(mono, mono, sizeof(mono), 8, 0);
     assert(mono[0] == 128 && mono[1] == 128 && mono[2] == 128);

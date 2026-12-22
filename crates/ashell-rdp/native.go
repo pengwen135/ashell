@@ -25,8 +25,8 @@ type device struct {
 	pumpBuffer []byte
 }
 
-func (d device) audioOutput(volume int) bool {
-	return C.ash_audio_update(d.p, C.int(volume)) != 0
+func (d device) audioOutput(volume int) int {
+	return int(C.ash_audio_update(d.p, C.int(volume)))
 }
 
 func flag(v bool) C.int {
@@ -111,8 +111,8 @@ func goCancelled(token C.uintptr_t) C.int {
 }
 
 //export goCertificate
-func goCertificate(token C.uintptr_t, data *C.uint8_t, n C.size_t, host *C.char, port C.uint16_t, changed, anomaly C.int) C.int {
-	return flag(callback(token).verify(C.GoBytes(unsafe.Pointer(data), C.int(n)), C.GoString(host), int(port), changed != 0, anomaly != 0))
+func goCertificate(token C.uintptr_t, data *C.uint8_t, n C.size_t, host *C.char, port C.uint16_t, changed, mismatch, legacy C.int) C.int {
+	return flag(callback(token).verify(C.GoBytes(unsafe.Pointer(data), C.int(n)), C.GoString(host), int(port), changed != 0, mismatch != 0, legacy != 0))
 }
 
 //export goDesktop
@@ -289,8 +289,10 @@ func runNative(s *session, c *connect) string {
 		return "RDP_CONFIGURATION_FAILED"
 	}
 	if runtime.GOOS == "windows" && os.Getenv("ASHELL_RDP_AUDIO") == "1" {
-		s.audio = &audioPlayback{volume: 100}
+		raw, extended := os.LookupEnv("ASHELL_RDP_VOLUME")
+		s.audio = &audioPlayback{volume: initialVolume(raw), legacy: !extended}
 		C.ash_audio_enable(dev.p)
+		C.ash_audio_update(dev.p, C.int(s.audio.volume))
 	}
 	if c.DrivePath != "" {
 		limit, err := strconv.ParseUint(os.Getenv("ASHELL_RDP_DRIVE_FILE_BYTES"), 10, 32)
@@ -332,6 +334,7 @@ func runNative(s *session, c *connect) string {
 	ready := cursor.ready(&s.screen)
 	if s.audio != nil {
 		ready["audioPlaybackV1"] = "ashell-rdpsnd-waveout-v1"
+		ready["audioInitV1"] = "ashell-rdpsnd-init-v1"
 	}
 	if s.textToRemote || s.textFromRemote {
 		ready["textPasteV1"] = "ashell-cliprdr-paste-v1"

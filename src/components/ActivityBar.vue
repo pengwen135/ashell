@@ -78,9 +78,10 @@ function renderIcon(comp: unknown) {
       '--ab-hover': vars?.hoverColor ?? 'var(--ashell-hover)',
     }"
   >
+    <slot v-if="tabs.some(tab => tab.key === activeKey && tab.kind === 'rdp')" name="rdp" />
+    <template v-else>
     <!-- 广播：点击展开配置 popover -->
     <NPopover
-      v-if="!tabs.some(tab => tab.key === activeKey && tab.kind === 'rdp')"
       trigger="click"
       placement="left-start"
       :show-arrow="false"
@@ -233,6 +234,7 @@ function renderIcon(comp: unknown) {
       </template>
       {{ hasAiSession ? t("terminal.activityBar.ai") : t("terminal.activityBar.aiDisabled") }}
     </TipWithKeys>
+    </template>
   </aside>
 </template>
 
@@ -253,6 +255,7 @@ function renderIcon(comp: unknown) {
   z-index: 999;
   user-select: none;
 }
+.activity-bar :slotted(.rdp-dock) { width: 100%; height: 100%; min-height: 0; }
 
 .ab-btn {
   width: 36px;

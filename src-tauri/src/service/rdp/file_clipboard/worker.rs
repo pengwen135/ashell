@@ -165,12 +165,31 @@ pub(super) trait Platform {
         None
     }
     fn check(&self) -> Result<()>;
+    fn initiating(&self) -> Result<()> {
+        self.check()
+    }
     fn select(&mut self, guard: &dyn Fn() -> Result<()>) -> Result<Option<Vec<Item>>>;
     fn verify(&self) -> Result<()>;
     fn read(&self, index: usize, offset: u64, len: usize) -> Result<Vec<u8>>;
     fn stage(&mut self, items: &[Item]) -> Result<()>;
     fn write(&mut self, index: usize, offset: u64, bytes: &[u8]) -> Result<()>;
     fn publish(&mut self, guard: &dyn Fn() -> Result<()>) -> Result<()>;
+    fn advertise(&mut self, _guard: &dyn Fn() -> Result<()>) -> Result<bool> {
+        Ok(false)
+    }
+    fn render(
+        &mut self,
+        _guard: &dyn Fn() -> Result<()>,
+        _fetch: &mut dyn FnMut(&mut dyn Platform) -> Result<()>,
+    ) -> Result<()> {
+        Err(FAILED)
+    }
+    fn delayed_owner(&self) -> bool {
+        false
+    }
+    fn rendering(&self) -> bool {
+        false
+    }
 }
 
 pub(super) struct Job {
@@ -312,7 +331,11 @@ impl Job {
             self.check()?;
             platform.check()?;
             if Instant::now() >= next_check {
-                self.trusted()?;
+                // The requesting UI may be blocked in GetClipboardData.
+                // Keep checking the pinned socket/epoch without a UI round trip.
+                if !platform.rendering() {
+                    self.trusted()?;
+                }
                 platform.verify_sources()?;
                 next_check = Instant::now() + Duration::from_secs(1);
             }
@@ -368,7 +391,13 @@ impl Job {
         phase: Phase,
         until: Instant,
     ) -> Result<()> {
-        self.trusted()?;
+        // A delayed owner has already validated the window before publishing.
+        // Do not wait on a UI that might now be requesting the delayed data.
+        if _platform.delayed_owner() {
+            self.check()?;
+        } else {
+            self.trusted()?;
+        }
         // Window validation can cross the UI thread. Drain XFixes and
         // confirm the owner again after that wait, before locking state.
         #[cfg(target_os = "linux")]
@@ -403,7 +432,7 @@ impl Job {
             prepare["items"] = json!(items);
             local = Some(items);
         }
-        platform.check()?;
+        platform.initiating()?;
         self.send(platform, "fileClipboardPrepare", prepare)?;
         let Message::Prepared(mut p) = self.wait(platform, Instant::now() + TIMEOUT)? else {
             return Err(FAILED);
@@ -436,7 +465,7 @@ impl Job {
         let expires = Instant::now() + Duration::from_secs(300);
         platform.verify()?;
         self.trusted()?;
-        platform.check()?;
+        platform.initiating()?;
         self.send(platform, "fileClipboardCommit", payload)?;
         if !matches!(
             self.wait(platform, deadline.min(Instant::now() + TIMEOUT))?,
@@ -445,6 +474,10 @@ impl Job {
             return Err(FAILED);
         }
         if !outbound {
+            self.trusted()?;
+        }
+        let delayed = !outbound && platform.advertise(&|| self.check())?;
+        if !outbound && !delayed {
             self.receive(platform, &items, deadline)?;
             self.trusted()?;
             platform.publish(&|| self.check())?;
@@ -462,6 +495,15 @@ impl Job {
             Phase::Live,
             expires,
         )?;
+        if delayed {
+            platform.render(&|| self.check(), &mut |target| {
+                self.receive(
+                    target,
+                    &items,
+                    expires.min(Instant::now() + Duration::from_secs(25)),
+                )
+            })?;
+        }
         let mut budget = Budget::default();
         loop {
             let Message::Read(mut q) = self.wait(platform, expires)? else {

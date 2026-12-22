@@ -112,6 +112,120 @@ struct Args {
     direction: Option<Direction>,
     #[serde(default, deserialize_with = "required_id")]
     offer_id: Option<String>,
+    #[serde(default, deserialize_with = "required_sequence")]
+    sequence: Option<u32>,
+}
+
+fn matches_sequence(expected: Option<u32>, current: u32) -> bool {
+    expected.is_none_or(|value| current != 0 && value == current)
+}
+
+fn required_sequence<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<u32>, D::Error> {
+    std::num::NonZeroU32::deserialize(d).map(|v| Some(v.get()))
+}
+
+#[cfg(any(windows, test))]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Boundary {
+    sid: String,
+    control_token: String,
+    view_id: String,
+    generation: u64,
+    action: String,
+    #[serde(default, deserialize_with = "required_sequence")]
+    sequence: Option<u32>,
+    #[serde(default, deserialize_with = "required_id")]
+    text: Option<String>,
+}
+
+#[cfg(any(windows, test))]
+impl Boundary {
+    fn permitted(&self, grant: Sharing, text_allowed: bool) -> bool {
+        let text = grant.explicit && text_allowed;
+        match (self.action.as_str(), self.sequence, &self.text) {
+            ("snapshot", None, None) => grant.clips() || (text && grant.text()),
+            ("read", Some(_), None) => text && grant.text_to_remote,
+            ("write", Some(_), Some(s)) => {
+                text && grant.text_from_remote && s.len() <= 128 * 1024 && !s.contains('\0')
+            }
+            _ => false,
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn rdp_clipboard_boundary(webview: Webview, request: Request<'_>) -> Result<Value> {
+    #[cfg(not(windows))]
+    {
+        let _ = (webview, request);
+        Err(DENIED)
+    }
+    #[cfg(windows)]
+    {
+        let args: Boundary = save::args(request)?;
+        if !valid_id(&args.sid) || !valid_id(&args.control_token) || !installed() {
+            return Err(DENIED);
+        }
+        let control = authorized(&args.sid, &args.control_token).map_err(|_| DENIED)?;
+        if control.generation != args.generation {
+            return Err(DENIED);
+        }
+        let window = Window::capture(&webview)?;
+        let session = control.session;
+        let socket = save::owner(&session.lock(), &window, args.generation)?.to_owned();
+        let permit = WORKERS.try_acquire().map_err(|_| FAILED)?;
+        let (tx, rx) = oneshot::channel();
+        let until = Instant::now() + Duration::from_secs(5);
+        std::thread::Builder::new()
+            .name("rdp-boundary".into())
+            .spawn(move || {
+                let _permit = permit;
+                let guard = || {
+                    let state = session.lock();
+                    if tx.is_closed()
+                        || Instant::now() >= until
+                        || *session.stop.borrow()
+                        || save::owner(&state, &window, args.generation)? != socket
+                        || !state.view.as_ref().is_some_and(|v| v.id == args.view_id)
+                        || !state.flow.interactive()
+                        || !args.permitted(
+                            session.sharing.for_view(state.guest),
+                            session.boundary_text_allowed(&state),
+                        )
+                    {
+                        return Err(DENIED);
+                    }
+                    Ok(())
+                };
+                let result = (|| {
+                    guard()?;
+                    let pin = window.pin.as_ref().ok_or(DENIED)?;
+                    if !pin.is_visible().unwrap_or(false)
+                        || !pin.is_focused().unwrap_or(false)
+                        || !window.same(&Window::capture(pin.as_ref())?)
+                    {
+                        return Err(DENIED);
+                    }
+                    super::windows::boundary(
+                        &window,
+                        &args.action,
+                        args.sequence,
+                        args.text.as_deref(),
+                        &guard,
+                    )
+                    .map_err(|_| FAILED)
+                })();
+                let _ = tx.send(result);
+            })
+            .map_err(|_| FAILED)?;
+        tokio::time::timeout_at(until.into(), rx)
+            .await
+            .map_err(|_| FAILED)?
+            .map_err(|_| FAILED)?
+    }
 }
 
 fn required_direction<'de, D: serde::Deserializer<'de>>(
@@ -356,7 +470,11 @@ pub async fn rdp_file_clipboard_prepare(webview: Webview, request: Request<'_>) 
     let until = Instant::now() + TIME;
     let (args, control, window) = authenticate(&webview, request, true)?;
     let direction = args.direction.ok_or(DENIED)?;
-    if args.offer_id.is_some() {
+    #[cfg(windows)]
+    let version = super::windows::sequence().map_err(|_| FAILED)?;
+    #[cfg(not(windows))]
+    let version = 0;
+    if args.offer_id.is_some() || !matches_sequence(args.sequence, version) {
         return Err(DENIED);
     }
     let session = control.session;
@@ -410,10 +528,6 @@ pub async fn rdp_file_clipboard_prepare(webview: Webview, request: Request<'_>) 
         rx,
         window,
     };
-    #[cfg(windows)]
-    let version = super::windows::sequence().map_err(|_| FAILED)?;
-    #[cfg(not(windows))]
-    let version = 0;
     // A delayed-render clipboard owner can block a native GetClipboardData.
     // A bounded dedicated thread never pins a runtime worker during shutdown.
     std::thread::Builder::new()
@@ -459,8 +573,21 @@ fn confirm(
 pub async fn rdp_file_clipboard_commit(webview: Webview, request: Request<'_>) -> Result<Value> {
     let until = Instant::now() + TIME;
     let (args, control, window) = authenticate(&webview, request, true)?;
+    if args.sequence.is_some() {
+        return Err(DENIED);
+    }
     let id = args.offer_id.clone().ok_or(DENIED)?;
     let session = control.session;
+    #[cfg(windows)]
+    {
+        // Reject stale review before enqueueing. The worker and writer also
+        // recheck the same version after any queue delay.
+        let current = super::windows::sequence().map_err(|_| FAILED)?;
+        let state = session.lock();
+        if state.clips.sequence != Some(current) {
+            return Err(FAILED);
+        }
+    }
     let (reply, result) = oneshot::channel();
     confirm(
         &session,
@@ -484,7 +611,7 @@ pub async fn rdp_file_clipboard_commit(webview: Webview, request: Request<'_>) -
 pub async fn rdp_file_clipboard_cancel(webview: Webview, request: Request<'_>) -> Result<bool> {
     let (args, control, window) = authenticate(&webview, request, false)?;
     let id = args.offer_id.ok_or(DENIED)?;
-    if args.direction.is_some() {
+    if args.direction.is_some() || args.sequence.is_some() {
         return Err(DENIED);
     }
     let mut state = control.session.lock();

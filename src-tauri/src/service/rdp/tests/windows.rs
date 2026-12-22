@@ -129,6 +129,63 @@ fn json_event(rx: &mut mpsc::Receiver<Output>, kind: &str) -> Value {
     event
 }
 
+#[test]
+fn audio_create_volume_is_optional_bounded_and_integral() {
+    let mut p = json!({"hostId":1,"width":200,"height":200});
+    let parse = |v: &Value| serde_json::from_value::<Create>(v.clone()).map(|r| r.audio_volume);
+    assert_eq!(parse(&p).unwrap(), 100);
+    for v in [0, 37, 100] {
+        p["audioVolume"] = json!(v);
+        assert_eq!(parse(&p).unwrap(), v);
+    }
+    for bad in [json!(-1), json!(101), json!(1.5), json!("7"), Value::Null] {
+        p["audioVolume"] = bad;
+        assert!(parse(&p).is_err());
+    }
+}
+
+#[tokio::test]
+async fn audio_initial_mute_waits_then_distinguishes_failure_and_recovery() {
+    let login = Login::new().await;
+    let (home, mut owner) = login.home();
+    let s = &login.session;
+    s.lock().audio_requested = true;
+    s.lock().initial_volume = Some(0);
+    let packet = |kind: &str, payload| {
+        ipc::Packet::Event(ipc::Event {
+            kind: kind.into(),
+            payload,
+        })
+    };
+    s.receive(packet(
+        "ready",
+        json!({"width":200,"height":200,
+        "audioPlaybackV1":ipc::AUDIO_V1,"audioInitV1":ipc::AUDIO_INIT}),
+    ))
+    .await
+    .unwrap();
+    json_event(&mut owner, "ready");
+    assert_eq!(
+        json_event(&mut owner, "audioState")["payload"],
+        json!({"volume":0,"available":false,"waiting":true})
+    );
+    login
+        .send(&home, "home", 1, "audioVolume", json!({"volume":24}))
+        .unwrap();
+    for invalid in [
+        json!({"volume":24,"available":true,"waiting":true}),
+        json!({"volume":24,"available":false,"waiting":1}),
+    ] {
+        s.receive(packet("audioState", invalid)).await.unwrap();
+        assert!(owner.try_recv().is_err());
+    }
+    for available in [false, true] {
+        let p = json!({"volume":24,"available":available,"waiting":false});
+        s.receive(packet("audioState", p.clone())).await.unwrap();
+        assert_eq!(json_event(&mut owner, "audioState")["payload"], p);
+    }
+}
+
 #[tokio::test]
 async fn audio_volume_requires_desktop_negotiation_and_current_owner() {
     for (requested, marker) in [

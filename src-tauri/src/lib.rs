@@ -519,6 +519,7 @@ pub fn run() {
             service::rdp::mapping::desktop::rdp_mapping_choose,
             service::rdp::mapping::desktop::rdp_mapping_discard,
             service::rdp::mapping::desktop::rdp_mapping_bind,
+            service::rdp::file_clipboard::desktop::rdp_clipboard_boundary,
             service::rdp::file_clipboard::desktop::rdp_file_clipboard_prepare,
             service::rdp::file_clipboard::desktop::rdp_file_clipboard_commit,
             service::rdp::file_clipboard::desktop::rdp_file_clipboard_cancel,

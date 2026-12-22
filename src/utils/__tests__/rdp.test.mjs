@@ -6,6 +6,38 @@ import { parseFrame, canvasRenderer } from "../rdpFrame.ts"
 import zh from "../../locales/zh-CN/rdp.ts"
 import en from "../../locales/en-US/rdp.ts"
 import { preferenceKey, readPreferences, savePreferences, sharingDefaults, validPaste, expectedHost, sameHost, sharingRequest } from "../rdp.ts"
+import { desktopPreferences, saveDesktopPreference, readDisplay, saveDisplay } from "../rdp.ts"
+
+test("display memory is scoped to the account and display configuration, with safe storage fallback", async t=>{
+  const saved=new Map(), prior=Object.getOwnPropertyDescriptor(globalThis,"localStorage")
+  Object.defineProperty(globalThis,"localStorage",{configurable:true,value:{
+    getItem:key=>saved.get(key)??null,setItem:(key,value)=>saved.set(key,value),
+  }})
+  t.after(()=>{if(prior) Object.defineProperty(globalThis,"localStorage",prior);else delete globalThis.localStorage})
+  const host={id:1,protocol:"rdp",addr:"private.invalid",username:"private-user",port:"3389"}
+  const key=await preferenceKey(host), profile={...defaultProfile(),domain:"SECRET"}
+  const display={width:1600,height:900,scale:"original"}
+  assert.ok(saveDisplay(key,profile,display))
+  assert.deepEqual(readDisplay(key,profile),display)
+  assert.doesNotMatch(JSON.stringify([...saved]),/private|SECRET/)
+  for(const patch of [{id:2},{username:"another"},{rdp_profile:{domain:"different"}}])
+    assert.equal(readDisplay(await preferenceKey({...host,...patch}),profile),undefined)
+  for(const patch of [{width:1440},{height:800},{scale:"original"},{dynamic_resolution:false}])
+    assert.equal(readDisplay(key,{...profile,...patch}),undefined)
+  const fixed={...profile,dynamic_resolution:false}
+  assert.ok(saveDisplay(key,fixed,display))
+  assert.deepEqual(readDisplay(key,fixed),{width:1280,height:720,scale:"original"})
+  const [field,raw]=[...saved][0]
+  for(const patch of [{width:0},{height:200.1},{width:8192,height:8192},{scale:"stretch"}]){
+    saved.set(field,JSON.stringify({...JSON.parse(raw),...patch}))
+    assert.equal(readDisplay(key,fixed),undefined)
+  }
+  saved.set(field,"{")
+  assert.equal(readDisplay(key,profile),undefined)
+  localStorage.getItem=localStorage.setItem=()=>{throw Error("disabled")}
+  assert.equal(readDisplay(key,profile),undefined)
+  assert.equal(saveDisplay(key,profile,display),false)
+})
 
 test("file clipboard grants are independent of text and drive and omit both fields when off",()=>{
   for(const drive of [true,false]) for(const directional of [true,false])
@@ -124,9 +156,19 @@ test("sharing persists only direction booleans, isolated by host, address, port 
   const key=await preferenceKey(host)
   assert.ok(key)
   assert.deepEqual(readPreferences(key),sharingDefaults())
+  assert.equal(desktopPreferences(key).decided,false)
+  assert.deepEqual(desktopPreferences(key).automatic,sharingDefaults(false))
+  assert.ok(saveDesktopPreference(key,"boundary",sharingDefaults()))
+  assert.ok(saveDesktopPreference(key,"audio",{audible:38,muted:true}))
+  assert.equal(desktopPreferences(key).audible,38)
+  assert.equal(desktopPreferences(key).muted,true)
+  const other=await preferenceKey({...host,username:"different"})
+  assert.equal(desktopPreferences(other).audible,100)
+  assert.equal(desktopPreferences(other).decided,false)
   assert.equal(savePreferences(key,{toRemote:false,fileFromRemote:false,path:"private",ticket:"private"}),true)
   assert.equal(savePreferences(key,{fromRemote:false}),true)
   assert.deepEqual(readPreferences(key),{toRemote:false,fromRemote:false,fileToRemote:true,fileFromRemote:false})
+  assert.deepEqual(desktopPreferences(key).automatic,readPreferences(key))
   assert.doesNotMatch(JSON.stringify([...saved]),/example-user|server\.invalid|EXAMPLE|private|ticket|path/)
   for(const patch of [{id:13},{port:"3391"},{addr:"other.invalid"},{username:"second"},{rdp_profile:{domain:"OTHER"}}])
     assert.deepEqual(readPreferences(await preferenceKey({...host,...patch})),sharingDefaults())

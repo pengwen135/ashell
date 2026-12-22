@@ -39,7 +39,7 @@ export function fileOutbound(payload: Record<string, unknown>) {
   }
 }
 
-type Command = "rdp_file_clipboard_prepare" | "rdp_file_clipboard_commit" | "rdp_file_clipboard_cancel"
+type Command = "rdp_file_clipboard_prepare" | "rdp_file_clipboard_commit" | "rdp_file_clipboard_cancel" | "rdp_clipboard_boundary"
 export interface FileClipboardBridge {
   invoke(command: Command, args: Record<string, unknown>): Promise<unknown>
 }
@@ -76,6 +76,25 @@ function readOffer(value: unknown, binding: FileBinding): Offer {
 async function nativeBridge(): Promise<FileClipboardBridge> {
   if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) throw Error("unavailable")
   return import("@tauri-apps/api/core")
+}
+
+export function clipboardSequence(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 0xffffffff
+}
+
+type BoundaryAction = { action: "snapshot" } | { action: "read"; sequence: number } |
+  { action: "write"; sequence: number; text: string }
+export async function clipboardBoundary(binding: FileBinding, action: BoundaryAction,
+  current: () => boolean, bridge?: FileClipboardBridge) {
+  const host = bridge ?? await nativeBridge()
+  if (!current()) throw Error("stale")
+  const result = await host.invoke("rdp_clipboard_boundary", { ...binding, ...action })
+  if (!current() || !exact(result, action.action === "read" ? ["sequence","kind","text"] : ["sequence","kind"]) ||
+      !clipboardSequence(result.sequence) || typeof result.kind !== "string" ||
+      !["text","files","other","own"].includes(result.kind) || (action.action === "write" && result.kind !== "own") ||
+      (action.action === "read" &&
+        (result.sequence !== action.sequence || result.kind !== "text" || typeof result.text !== "string"))) throw Error("changed")
+  return { sequence: result.sequence, kind: result.kind, text: typeof result.text === "string" ? result.text : undefined }
 }
 
 // The binding stays inside the adapter. Only validated display metadata reaches Vue.
@@ -173,8 +192,10 @@ export function createFileClipboard(access: (direction: FileDirection) => FileBi
       if (dialog?.request === request) clearDialog()
     }
   }
-  async function prepare(direction: FileDirection) {
-    if (!fileDirections.includes(direction) || (state.offer && state.stage !== "review") || state.stage === "preparing") return
+  async function prepare(direction: FileDirection, localSequence?: number) {
+    if (localSequence !== undefined && !clipboardSequence(localSequence)) return
+    const replace = localSequence !== undefined && (state.stage === "offered" || state.stage === "clipboardReady")
+    if (!fileDirections.includes(direction) || (state.offer && state.stage !== "review" && !replace) || state.stage === "preparing") return
     const binding = access(direction)
     if (!binding || ![binding.sid, binding.controlToken, binding.viewId].every(
       value => typeof value === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(value)) ||
@@ -188,7 +209,9 @@ export function createFileClipboard(access: (direction: FileDirection) => FileBi
     publish(request)
     release?.()
     try {
-      await invoke(request, "rdp_file_clipboard_prepare", { direction }, (host, value, expired) => {
+      let automaticReview: FileClipboardState | undefined
+      const extra = localSequence === undefined ? { direction } : { direction, sequence: localSequence }
+      await invoke(request, "rdp_file_clipboard_prepare", extra, (host, value, expired) => {
         const active = !expired && current(request)
         if (value === null) {
           if (active) publish({ stage: "empty" })
@@ -208,7 +231,9 @@ export function createFileClipboard(access: (direction: FileDirection) => FileBi
         if (!active) return discard(host, captured, offerId)
         reviewRelease = () => discard(host, captured, offerId)
         publish({ stage: "review", direction, offer })
+        if (localSequence !== undefined) automaticReview = state
       })
+      if (automaticReview) await commit(automaticReview)
     } catch { if (current(request)) publish({ stage: "check" }) }
   }
   async function commit(review: FileClipboardState, nativeConfirmation = false) {

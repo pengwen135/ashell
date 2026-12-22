@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onBeforeUnmount, ref, shallowReactive, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { position, scan, validSize } from "@/utils/rdp"
+import { imePosition, position, scan, validSize } from "@/utils/rdp"
 import { createRdpIme } from "@/utils/rdpIme"
 import { CursorOverlay } from "@/utils/rdpCursor"
 import { NativeSurface, nativeBackend, nativeRect, nativePoint, validPresentation, type NativeBinding, type NativePresented } from "@/utils/rdpNative"
@@ -10,14 +10,16 @@ import { presentationStats, nativeReason, presentationRate, type ControlLink } f
 import { isTauri } from "@/utils/platform"
 import { canvasRenderer, parseFrame, type FrameCursor, type RdpRenderer } from "@/utils/rdpFrame"
 
-const props = defineProps<{ active: boolean; visible: boolean; dynamic: boolean; original: boolean; obstructed: boolean; panelOpen?: boolean; relay: boolean; link: ControlLink; nativePaused?: boolean; pasteText?: boolean; remotePaste?: boolean | (() => boolean); congested?: () => boolean }>()
+const props = defineProps<{ active: boolean; visible: boolean; dynamic: boolean; original: boolean; obstructed: boolean; panelOpen?: boolean; relay: boolean; link: ControlLink; nativePaused?: boolean; pasteText?: boolean; remotePaste?: boolean | (() => boolean); congested?: () => boolean; boundaryEnabled?: boolean }>()
 const emit = defineEmits<{
   send: [type: string, payload: object]
   synced: [ready: boolean]
+  viewportSize: [width: number, height: number]
   copying: []
   remoteMenu: []
   paste: [data: DataTransfer | null]
   cancelClipboard: []
+  boundary: [action: "enter" | "leave" | "cancel"]
   failed: [reason?: "detach"]
 }>()
 const { t } = useI18n()
@@ -67,7 +69,30 @@ function leavePicture() {
   pointerLayer?.leave()
   native.pointer?.leave()
 }
-function blurPicture() { emit("cancelClipboard"); leavePicture(); release() }
+function blurPicture() {
+  if (props.boundaryEnabled) emit("boundary", "cancel")
+  emit("cancelClipboard")
+  leavePicture()
+  release()
+}
+let overlayExit = false
+function crossPicture(e: PointerEvent, entering: boolean) {
+  if (entering) trackPointer(e)
+  else leavePicture()
+  if (!props.boundaryEnabled || !e.isTrusted || !e.isPrimary || !["mouse", "pen"].includes(e.pointerType)) return
+  if (!canvas.value || !viewport.value) return
+  const { clientX: x, clientY: y } = e
+  const inside = (box: DOMRect) => x >= box.left && x < box.left + box.width && y >= box.top && y < box.top + box.height
+  const picture = inside(canvas.value.getBoundingClientRect()) && inside(viewport.value.getBoundingClientRect())
+  // An overlay appearing over a stationary pointer is not a picture exit.
+  const returning = entering && overlayExit
+  overlayExit = !entering && picture
+  if (!enabled() || buttons || e.buttons || captured !== undefined || modalOpen())
+    return emit("boundary", "cancel")
+  if (entering) {
+    if (!returning && picture && document.elementFromPoint(x, y) === canvas.value) emit("boundary", "enter")
+  } else if (!picture) emit("boundary", "leave")
+}
 function trackPointer(e: PointerEvent | WheelEvent, box?: DOMRect) {
   if ("pointerType" in e && e.pointerType === "touch") return leavePicture()
   if (!props.active && ready.value) {
@@ -89,6 +114,7 @@ function trackPointer(e: PointerEvent | WheelEvent, box?: DOMRect) {
   pointerLayer?.move(e.clientX, e.clientY, box)
 }
 function layoutPointer() {
+  layoutInput()
   if (enabled() && !native.reserved) pointerLayer?.layout()
   else if (!native.reserved) leavePicture()
 }
@@ -121,15 +147,40 @@ function cancelMove() {
   latestMove = undefined
 }
 const ime = createRdpIme(canCommit, text => send("text", { text }))
+let imeAnchor: { x: number; y: number } | undefined
+let clickStart: { x: number; y: number; id: number } | undefined
+function layoutInput() {
+  const field = input.value, view = viewport.value, picture = canvas.value
+  if (!imeAnchor || !field || !view || !picture || !shown.value) return
+  const clip = view.getBoundingClientRect()
+  const point = imePosition(imeAnchor, picture.getBoundingClientRect(), {
+    left: clip.left, top: clip.top, width: Math.min(clip.width, view.clientWidth), height: Math.min(clip.height, view.clientHeight),
+  })
+  if (!point) return
+  const left = point.x + "px", top = point.y + "px"
+  if (field.style.left !== left) field.style.left = left
+  if (field.style.top !== top) field.style.top = top
+}
+function finishClick(e: PointerEvent, box: DOMRect) {
+  const click = clickStart
+  clickStart = undefined
+  if (!click || click.id !== e.pointerId || !e.isTrusted || e.button !== 0 || ime.composing ||
+      document.elementFromPoint(e.clientX, e.clientY) !== canvas.value || modalOpen()) return
+  imeAnchor = { x: (e.clientX - box.left) / box.width, y: (e.clientY - box.top) / box.height }
+  focusInput()
+}
 function canCommit() {
   return !disposed && !props.nativePaused && localIme.value && enabled() && document.activeElement === input.value
 }
 function resetIme() {
+  const resumeResize = ime.composing && resizeDeferred && !disposed
   ime.reset()
   if (input.value) input.value.value = ""
+  if (resumeResize) scheduleResize()
 }
 let expectingPaste = false
 function release() {
+  clickStart = undefined
   expectingPaste = false
   captured = undefined
   cancelMove()
@@ -411,7 +462,12 @@ function place(force = false, settled = false): Promise<void> {
 }
 function queueLayout() {
   if (!layoutFrame && !disposed && width.value && !preview.value) {
-    layoutFrame = requestAnimationFrame(() => { layoutFrame = 0; void place() })
+    layoutFrame = requestAnimationFrame(() => {
+      layoutFrame = 0
+      layoutInput()
+      if (enabled() && !native.reserved) pointerLayer?.layout()
+      void place()
+    })
   }
 }
 function refresh() {
@@ -459,6 +515,8 @@ function reset(w = 0, h = 0, fresh = false, binding?: NativeBinding, readOnly = 
   lastPath.value = ""
   lastRate.value = undefined
   if (fresh || !w) {
+    imeAnchor = undefined
+    if (input.value?.style) input.value.style.left = input.value.style.top = "0px"
     lastRequestedSize = ""
     stats = presentationStats()
     receivedFrame.value = false
@@ -617,7 +675,8 @@ function scheduleResize() {
   if (preview.value || !props.dynamic || !shown.value || !ready.value) return
   resizeTimer = window.setTimeout(() => {
     if (!ready.value || props.relay) return
-    if (props.obstructed || props.panelOpen || pane.modal) { resizeDeferred = true; return }
+    // A remote resize resets the keyboard. Leave the preedit intact.
+    if (ime.composing || props.obstructed || props.panelOpen || pane.modal) { resizeDeferred = true; return }
     const w = Math.round(vw.value), h = Math.round(vh.value)
     if (!shown.value || !props.dynamic || !validSize(w, h)) return
     const target = w + "x" + h
@@ -654,7 +713,7 @@ watch(() => [props.relay, props.obstructed, props.panelOpen], () => {
   } else queueLayout()
 }, { flush: "sync" })
 watch(style, () => { queueLayout(); layoutPointer() }, { flush: "post" })
-// Negotiation may finish while the display drawer still blocks input.
+// Negotiation may finish while the viewport is already visible.
 watch(() => props.dynamic, scheduleResize)
 watch(() => props.nativePaused || !props.visible, paused => {
   if (paused) {
@@ -687,6 +746,7 @@ onMounted(() => {
     if (!entry) return
     vw.value = entry.contentRect.width
     vh.value = entry.contentRect.height
+    emit("viewportSize", Math.round(vw.value), Math.round(vh.value))
     queueLayout()
     scheduleResize()
   })
@@ -794,14 +854,23 @@ function pointer(e: PointerEvent | WheelEvent) {
     if (e.type === "pointerdown") {
       if (![0,1,2].includes(e.button)) return
       e.preventDefault()
-      input.value?.focus({ preventScroll: true })
       try { canvas.value!.setPointerCapture(e.pointerId) } catch { return }
       captured = e.pointerId
+      // Wait for release so a drag never moves the IME anchor.
+      if (e.isTrusted && e.button === 0 && !buttons && !ime.composing)
+        clickStart = { x: e.clientX, y: e.clientY, id: e.pointerId }
+      else if (!ime.composing) focusInput()
     }
+    if (clickStart && (e.clientX !== clickStart.x || e.clientY !== clickStart.y ||
+        (e.buttons & ~1))) clickStart = undefined
+    if (e.type === "pointerup") finishClick(e, box)
     // Pointer Events report chord changes as pointermove until the last up.
     const next = captured === undefined || e.type === "pointerup" ? 0 :
       (e.buttons || (e.type === "pointerdown" ? ([1,4,2][e.button] ?? 0) :
         e.isTrusted && e.buttons === 0 ? 0 : buttons)) & 7
+    // Capture can defer pointerleave until after the final button is released.
+    if (props.boundaryEnabled && buttons && !next && document.elementFromPoint(e.clientX, e.clientY) !== canvas.value)
+      emit("boundary", "cancel")
     if (buttons !== next) {
       emit("cancelClipboard")
       const changed = buttons ^ next
@@ -879,7 +948,11 @@ function releaseKeys() {
   if (!keys.size && !buttons) send("releaseAll")
   release()
 }
-function focusInput() { input.value?.focus({ preventScroll: true }) }
+function focusInput() {
+  if (!enabled() || modalOpen()) return
+  layoutInput()
+  if (document.activeElement !== input.value) input.value?.focus({ preventScroll: true })
+}
 function pasteFocused() {
   return !disposed && !props.nativePaused && enabled() && !!input.value && document.activeElement === input.value &&
     !!canvas.value && !!viewport.value && !modalOpen()
@@ -888,6 +961,7 @@ function toggleIme() { release(); localIme.value = !localIme.value }
 function finishComposition(e: CompositionEvent) {
   ime.end(e.data)
   if (input.value) input.value.value = ""
+  if (resizeDeferred) scheduleResize()
 }
 function commit(e: Event) {
   const { isComposing, inputType } = e as InputEvent
@@ -896,10 +970,10 @@ function commit(e: Event) {
   if (!inputType?.startsWith("insertFromPaste")) ime.input(field.value, isComposing, inputType)
   if (!isComposing || !canCommit()) field.value = ""
 }
-function combo() {
-  if (!enabled()) return
+function combo(action: "secure" | "lock" = "secure") {
+  if (!enabled() || modalOpen()) return
   release()
-  const chord = ["ControlLeft", "AltLeft", "Delete"]
+  const chord = action === "lock" ? ["MetaLeft", "KeyL"] : ["ControlLeft", "AltLeft", "Delete"]
   for (const code of chord) send("key", scan(code, true))
   for (const code of chord.reverse()) send("key", scan(code, false))
 }
@@ -912,26 +986,27 @@ defineExpose({ snapshot, statusText, combo, releaseKeys, localIme, toggleIme, fo
     <div ref="viewport" class="viewport" :class="{ fit: !original }" @scroll="layoutPointer">
       <div
         ref="canvas" class="picture" :style="style" @pointerdown="pointer" @pointermove="pointer"
-        @pointerenter="trackPointer" @pointerleave="leavePicture"
+        @pointerenter="crossPicture($event, true)" @pointerleave="crossPicture($event, false)"
         @pointerup.prevent="pointer" @pointercancel="blurPicture" @lostpointercapture="lostCapture"
         @contextmenu.prevent.stop @wheel.prevent="pointer" />
-      <textarea
+    </div>
+    <textarea
         ref="input" class="keyboard" :aria-label="t('rdp.title')" spellcheck="false"
         autocomplete="off" autocorrect="off" autocapitalize="off" @keydown.stop="key" @keyup.stop="key"
         @compositionstart="ime.start()" @compositionend="finishComposition"
         @paste.prevent.stop="paste" @input="commit" @blur="blurPicture" />
-    </div>
   </div>
 </template>
 
 <style scoped>
-.screen { flex: 1; display: flex; flex-direction: column; min-height: 0; min-width: 0; }
-.viewport { position: relative; flex: 1; min-height: 0; overflow: auto; display: flex; background: #08090b; }
+.screen { position: relative; flex: 1; display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; }
+.viewport { position: relative; flex: 1; min-height: 0; overflow: auto; display: flex; background: #f1f3f5; }
 .viewport.fit { overflow: hidden; }
 .picture :deep(canvas) { width: 100%; height: 100%; display: block; pointer-events: none; }
 .picture { position: relative; overflow: hidden; display: block; margin: auto; flex: none; touch-action: none; max-width: none; }
 .picture[data-remote-pointer], .picture[data-native-pointer] { cursor: none; }
 .picture :deep(canvas.remote-cursor) { position: absolute; left: 0; top: 0; image-rendering: pixelated; }
 .picture :deep(canvas.remote-cursor[hidden]) { display: none; }
-.keyboard { position: absolute; top: 0; left: 0; opacity: 0; pointer-events: none; width: 1px; height: 1px; padding: 0; }
+.keyboard { position: absolute; top: 0; left: 0; opacity: 0; pointer-events: none; width: 1px; height: 1px;
+  line-height: 1px; padding: 0; border: 0; margin: 0; resize: none; overflow: hidden; }
 </style>

@@ -262,7 +262,9 @@ async function screen(binding,first=true,nextLayout=()=>true,render=async()=>{})
     }},
   }
   const gestures=[]
+  const crossings=[]
   instance.$emit=(name,type,payload)=>{
+    if(name==="boundary")crossings.push(type)
     if(["copying","remoteMenu","paste"].includes(name)) gestures.push(name)
     if(name!=="send")return
     sent.push(type)
@@ -270,7 +272,8 @@ async function screen(binding,first=true,nextLayout=()=>true,render=async()=>{})
     if(type==="ack")acks.push(payload.seq)
   }
   const ui=new Function(...Object.keys(imports),stripTypeScriptTypes(setup)+
-    ";return {lostCapture,scheduleResize,pointer,key,paste,input,snapshot,sampleRate,diagnostics,statusText,reasons,place,canvas,viewport,vw,vh,reset,accept,backend,nativePresented,nativeCursor,nativeFallback,blurPicture,trackPointer,retireNative,refresh}")(...Object.values(imports))
+    ";return {ime,finishComposition,layoutInput,combo,crossPicture,lostCapture,scheduleResize,pointer,key,paste,input,snapshot,sampleRate,diagnostics,statusText,reasons,place,canvas,viewport,vw,vh,reset,accept,backend,nativePresented,nativeCursor,nativeFallback,blurPicture,trackPointer,retireNative,refresh}")(...Object.values(imports))
+  ui.crossings=crossings
   ui.canvas.value=picture
   ui.viewport.value={}
   ui.vw.value=320
@@ -348,6 +351,105 @@ test("only validated native completions contribute perf and a covered pane promo
   assert.equal(ui.diagnostics.value.path,"Native wgpu · DX12")
   assert.deepEqual(ui.sent,["ack","ack"])
   assert.deepEqual(ui.snapshot().local.native,{})
+})
+
+test("IME position is set before focus, follows layout and scrolling, never follows hover or drag",async t=>{
+  clock(t)
+  const ui=await screen(undefined)
+  await ui.accept(canvasFrame(1,1))
+  const focuses=[],style={}
+  const field={style,value:"",focus(options){
+    focuses.push({...style,...options})
+    ui.doc.activeElement=field
+  }}
+  ui.input.value=field
+  let box={left:10,top:15,width:320,height:240}
+  const view={left:5,top:10,width:340,height:260}
+  ui.viewport.value={getBoundingClientRect:()=>view,clientWidth:340,clientHeight:260}
+  ui.canvas.value.getBoundingClientRect=()=>box
+  ui.canvas.value.setPointerCapture=()=>{}
+  const mouse=(type,x,y,buttons=0)=>ui.pointer({type,clientX:x,clientY:y,isTrusted:true,button:0,buttons,pointerId:3,preventDefault(){}})
+  const click=(x,y)=>{mouse("pointerdown",x,y,1);mouse("pointerup",x,y)}
+  click(90,135)
+  assert.deepEqual(focuses,[{left:"85px",top:"125px",preventScroll:true}])
+  mouse("pointermove",220,110)
+  mouse("pointerdown",70,60,1)
+  mouse("pointermove",210,120,1)
+  mouse("pointerup",70,60)
+  ui.doc.elementFromPoint=()=>({})
+  click(170,200)
+  ui.doc.elementFromPoint=()=>ui.canvas.value
+  assert.deepEqual(style,{left:"85px",top:"125px"})
+  ui.ime.start()
+  click(180,110)
+  box={left:25,top:30,width:160,height:120}
+  ui.layoutInput()
+  assert.deepEqual(style,{left:"60px",top:"80px"})
+  assert.equal(ui.ime.composing,true)
+  assert.equal(focuses.length,1)
+  ui.ime.end("")
+  box={left:-245,top:10,width:640,height:480}
+  ui.viewport.value.clientHeight=170
+  ui.layoutInput()
+  assert.deepEqual(style,{left:"0px",top:"169px"})
+  assert.equal(focuses.length,1)
+  click(75,85)
+  assert.deepEqual(style,{left:"70px",top:"75px"})
+})
+
+test("dynamic resolution waits for composition to finish and uses the latest dock width",async t=>{
+  const {expire}=clock(t)
+  const ui=await screen(undefined)
+  await ui.accept(canvasFrame(1,1))
+  ui.input.value=ui.doc.activeElement={value:"pin"}
+  ui.props.dynamic=true
+  ui.ime.start()
+  ui.scheduleResize()
+  await expire()
+  assert.equal(ui.ime.composing,true)
+  assert.equal(ui.input.value.value,"pin")
+  assert.equal(ui.sent.includes("resize"),false)
+  ui.vw.value=300
+  ui.finishComposition({data:""})
+  await expire()
+  assert.deepEqual(ui.messages.filter(([type])=>type==="resize"),[["resize",{width:300,height:240}]])
+})
+
+test("lock and secure attention send balanced remote scan codes only while enabled",async t=>{
+  clock(t)
+  const ui=await screen(undefined)
+  await ui.accept(canvasFrame(1,1))
+  ui.combo("lock")
+  ui.combo("secure")
+  ui.props.obstructed=true
+  ui.combo("lock")
+  ui.props.obstructed=false
+  ui.props.nativePaused=true
+  ui.combo("secure")
+  const expected=[]
+  for(const chord of [["MetaLeft","KeyL"],["ControlLeft","AltLeft","Delete"]]){
+    expected.push(...chord.map(k=>protocol.scan(k,true)),...chord.reverse().map(k=>protocol.scan(k,false)))
+  }
+  assert.deepEqual(ui.messages.filter(([type])=>type==="key").map(([,p])=>p),expected)
+})
+
+test("picture crossings ignore internal overlays and exclude drag, focus loss and synthetic events",async t=>{
+  clock(t)
+  const ui=await screen(undefined)
+  await ui.accept(canvasFrame(1,1))
+  ui.viewport.value.getBoundingClientRect=()=>({left:0,top:0,width:400,height:300})
+  ui.props.boundaryEnabled=true
+  const pointer={clientX:25,clientY:25,isTrusted:true,isPrimary:true,pointerType:"mouse",buttons:0}
+  ui.crossPicture({...pointer,isTrusted:false},true)
+  ui.crossPicture(pointer,true)
+  ui.doc.elementFromPoint=()=>({})
+  ui.crossPicture(pointer,false)
+  ui.crossPicture(pointer,true)
+  ui.crossPicture({...pointer,clientX:5},false)
+  ui.crossPicture({...pointer,buttons:1},true)
+  ui.doc.hasFocus=()=>false
+  ui.crossPicture({...pointer,clientX:5},false)
+  assert.deepEqual(ui.crossings,["enter","leave","cancel","cancel"])
 })
 
 test("movement drains before buttons, wheel and keys, and Ctrl+V never sends a stale remote V",async t=>{

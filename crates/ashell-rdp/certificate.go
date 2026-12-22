@@ -73,14 +73,29 @@ func certificateInfo(data []byte, host string, port int) (payload, error) {
 	}
 	sum := sha256.Sum256(cert.Raw)
 	fingerprint := strings.ToUpper(hex.EncodeToString(sum[:]))
-	return payload{
+	p := payload{
 		"host": host, "port": port, "subject": cert.Subject.String(), "issuer": cert.Issuer.String(),
 		"validFrom":   cert.NotBefore.UTC().Format(time.RFC3339),
 		"validTo":     cert.NotAfter.UTC().Format(time.RFC3339),
 		"pinEligible": eligible, "fingerprint": fingerprint, "changed": false,
-	}, nil
+	}
+	if !eligible {
+		reason := "issuer"
+		var validity x509.CertificateInvalidError
+		switch {
+		case errors.As(err, &validity) && validity.Reason == x509.Expired,
+			time.Now().Before(cert.NotBefore), !time.Now().Before(cert.NotAfter):
+			reason = "time"
+		case cert.VerifyHostname(host) != nil:
+			reason = "name"
+		case bytes.Equal(cert.RawSubject, cert.RawIssuer):
+			reason = "invalid"
+		}
+		p["pinReason"] = reason
+	}
+	return p, nil
 }
-func (s *session) verify(data []byte, host string, port int, changed, anomaly bool) bool {
+func (s *session) verify(data []byte, host string, port int, changed, mismatch, legacy bool) bool {
 	s.failure = "RDP_CERTIFICATE_INVALID"
 	if !strings.EqualFold(host, s.host) || port != s.port {
 		return false
@@ -90,8 +105,13 @@ func (s *session) verify(data []byte, host string, port int, changed, anomaly bo
 		return false
 	}
 	p["changed"] = changed
-	if anomaly {
+	if mismatch || legacy {
 		p["pinEligible"] = false
+		if mismatch {
+			p["pinReason"] = "name"
+		} else if p["pinReason"] == nil {
+			p["pinReason"] = "invalid"
+		}
 	}
 	// The parent owns all pins. Even a CA-valid replacement must pass the
 	// parent's comparison. 'remember' never changes trust in this process.

@@ -27,19 +27,22 @@ func TestCertificateConsent(t *testing.T) {
 		t.Fatal(e)
 	}
 	data := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	for _, mode := range []string{"accept", "deny", "cancel", "changed", "anomaly"} {
+	for _, mode := range []string{"accept", "deny", "cancel", "changed", "anomaly", "name"} {
 		s := newSession(connect{Host: "test.invalid", Port: 3389})
-		if s.verify(data, "else.invalid", 3389, false, false) || s.verify(nil, s.host, 3389, false, false) || s.verify(data, s.host, 3390, false, false) {
+		if s.verify(data, "else.invalid", 3389, false, false, false) || s.verify(nil, s.host, 3389, false, false, false) || s.verify(data, s.host, 3390, false, false, false) {
 			t.Fatal("invalid endpoint or data")
 		}
 		result := make(chan bool, 1)
-		go func() { result <- s.verify(data, s.host, s.port, mode == "changed", mode == "anomaly") }()
+		go func() {
+			result <- s.verify(data, s.host, s.port, mode == "changed", mode == "name", mode == "anomaly")
+		}()
 		select {
 		case event := <-s.out:
 			typ, p, e := envelope(event.event)
 			var fields payload
 			if typ != "certificate" || e != nil || json.Unmarshal(p, &fields) != nil || fields["fingerprint"] != fmt.Sprintf("%X", sha256.Sum256(der)) || fields["changed"] != (mode == "changed") ||
-				fields["pinEligible"] != (mode != "anomaly") || fields["validFrom"] != cert.NotBefore.UTC().Format(time.RFC3339) ||
+				fields["pinEligible"] != (mode != "anomaly" && mode != "name") || fields["validFrom"] != cert.NotBefore.UTC().Format(time.RFC3339) ||
+				(mode == "name" && fields["pinReason"] != "name") || (mode == "anomaly" && fields["pinReason"] != "invalid") ||
 				fields["validTo"] != cert.NotAfter.UTC().Format(time.RFC3339) {
 				t.Fatal("certificate event")
 			}
@@ -60,6 +63,25 @@ func TestCertificateConsent(t *testing.T) {
 			t.Fatal("decision timeout")
 		}
 		s.cancel()
+	}
+}
+
+func TestCertificateUnknownIssuerCannotBeRemembered(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	issuer := &x509.Certificate{Subject: pkix.Name{CommonName: "untrusted issuer"}, IsCA: true, BasicConstraintsValid: true}
+	leaf := &x509.Certificate{SerialNumber: big.NewInt(3), Subject: pkix.Name{CommonName: "leaf.invalid"},
+		DNSNames: []string{"leaf.invalid"}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, leaf, issuer, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := certificateInfo(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), "leaf.invalid", 3389)
+	if err != nil || p["pinEligible"] != false || p["pinReason"] != "issuer" {
+		t.Fatal("unknown issuer must require review", err)
 	}
 }
 
@@ -98,6 +120,10 @@ func TestCertificatePinEligibility(t *testing.T) {
 				data = append([]byte("-----BEGIN CERTIFICATE-----\nbad\n"), data...)
 			}
 			fields, e := certificateInfo(data, "fixture.invalid", 3389)
+			want := map[string]string{"expired": "time", "future": "time", "wrong-name": "name", "broken-signature": "invalid"}
+			if reason := want[test]; reason != "" && (e != nil || fields["pinReason"] != reason) {
+				t.Fatalf("want %s, got %v", reason, fields["pinReason"])
+			}
 			if test == "valid" {
 				if e != nil || fields["pinEligible"] != true {
 					t.Fatal("valid self-signed leaf cannot be pinned")

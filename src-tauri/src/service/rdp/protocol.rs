@@ -66,6 +66,10 @@ fn size(payload: &Value) -> Option<(u32, u32)> {
 // Only helpers that checked the name, server usage and chain (or a
 // self-signed leaf signature) can use a pin. Older helpers always prompt.
 fn pin_eligible(cert: &Value) -> bool {
+    pin_reason(cert).is_none()
+}
+
+fn pin_reason(cert: &Value) -> Option<&'static str> {
     let parse = |key: &str| {
         let value = cert[key].as_str()?;
         if value.len() != 20 || !value.ends_with('Z') {
@@ -75,17 +79,26 @@ fn pin_eligible(cert: &Value) -> bool {
         (date.to_rfc3339_opts(chrono::SecondsFormat::Secs, true) == value).then_some(date)
     };
     let (Some(start), Some(end)) = (parse("validFrom"), parse("validTo")) else {
-        return false;
+        return Some("invalid");
     };
     let now = chrono::Utc::now();
-    cert["pinEligible"] == true
-        && start <= now
-        && now < end
-        && ["subject", "issuer"].iter().all(|key| {
-            cert[*key]
-                .as_str()
-                .is_some_and(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
-        })
+    if now < start || now >= end {
+        return Some("time");
+    }
+    if cert["pinEligible"] != true || cert.get("pinReason").is_some() {
+        return Some(match cert["pinReason"].as_str() {
+            Some("name") => "name",
+            Some("time") => "time",
+            Some("issuer") => "issuer",
+            _ => "invalid",
+        });
+    }
+    (!["subject", "issuer"].iter().all(|key| {
+        cert[*key]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+    }))
+    .then_some("invalid")
 }
 
 fn pointer(flags: u32) -> bool {
@@ -193,6 +206,11 @@ impl Session {
             && state.flow.interactive()
             && !*self.stop.borrow()
     }
+    #[cfg(all(windows, feature = "desktop"))]
+    pub(super) fn boundary_text_allowed(&self, state: &super::State) -> bool {
+        !state.paste.resetting && state.text_allowed()
+    }
+
     fn paste_current(&self, state: &super::State, id: u32) -> bool {
         self.can_paste(state)
             && state.paste.pending.as_ref().is_some_and(|p| {
@@ -520,7 +538,7 @@ impl Session {
             .as_ref()
             .is_some_and(|s| s.eq_ignore_ascii_case(&fingerprint));
         let changed = p["changed"] == true || (known.is_some() && !remembered);
-        let cert = json!({
+        let mut cert = json!({
             "host":self.host,"port":self.port,"fingerprint":fingerprint,
             "subject":p["subject"].as_str().unwrap_or_default(),
             "issuer":p["issuer"].as_str().unwrap_or_default(),
@@ -529,6 +547,13 @@ impl Session {
             "changed":changed, "remembered":remembered,
             "pinEligible":p["pinEligible"]==true && p["changed"].is_boolean()
         });
+        if let Some(reason) = p.get("pinReason") {
+            cert["pinReason"] = reason.clone();
+        }
+        if let Some(reason) = pin_reason(&cert) {
+            cert["pinEligible"] = false.into();
+            cert["pinReason"] = reason.into();
+        }
         let mut state = self.lock();
         if state.closed || state.revoked || state.certificate.is_some() {
             return Err(malformed());
@@ -685,7 +710,13 @@ impl Session {
                 if kind == "ready" {
                     state.audio = (state.audio_requested
                         && p["audioPlaybackV1"] == super::ipc::AUDIO_V1)
-                        .then(|| json!({"volume":100,"available":false}));
+                        .then(|| {
+                            if p["audioInitV1"] == super::ipc::AUDIO_INIT {
+                                json!({"volume":state.initial_volume.unwrap_or(100),"available":false,"waiting":true})
+                            } else {
+                                json!({"volume":100,"available":false})
+                            }
+                        });
                     state.paste.supported = p["textPasteV1"] == super::ipc::PASTE_V1;
                     self.files_ready(&mut state, &p)?;
                 }
@@ -757,7 +788,12 @@ impl Session {
                 if state.audio.is_some()
                     && !state.closed
                     && !state.revoked
-                    && p.as_object().is_some_and(|o| o.len() == 2)
+                    && p.as_object().is_some_and(|o| {
+                        o.len() == 2
+                            || (o.len() == 3
+                                && p["waiting"].is_boolean()
+                                && !(p["waiting"] == true && p["available"] == true))
+                    })
                     && p["available"].is_boolean()
                     && number(&p, "volume").is_some_and(|v| v <= 100)
                     && state.audio.as_ref() != Some(&p)

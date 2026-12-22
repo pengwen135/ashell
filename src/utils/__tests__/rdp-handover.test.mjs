@@ -23,7 +23,7 @@ const rendezvousId="d2fdfc01-788a-4633-88e5-91c460acf567"
 const search="?newwin=1&kind=rdp&rendezvous="+rendezvousId
 function setup(standalone = false, handover = true, clipboardDirections, desktop=false, clipboard, options={}) {
   const calls = [], sockets = [], messages = []
-  const initial = { hostId:1, active:true, visible:true, standalone, restored:options.restored }
+  const initial = { hostId:1, active:true, selected:true, visible:true, standalone, restored:options.restored }
   const props = clipboard ? reactive(initial) : initial
   const events = new EventTarget()
   const doc = Object.assign(new EventTarget(), {hidden:false,hasFocus:()=>true,execCommand:()=>false})
@@ -44,6 +44,17 @@ function setup(standalone = false, handover = true, clipboardDirections, desktop
   const bindings = {
     ...diagnosticsHelpers,...protocol,...channels, defineProps:()=>props,defineEmits:()=>()=>{},useI18n:()=>({t:k=>k}),
     ...fileClipboard,
+    readDisplay:()=>options.display,
+    saveDisplay:(_key,_profile,value)=>{options.writes?.push(value);return true},
+    desktopPreferences:()=>options.desktop ?? {automatic:protocol.sharingDefaults(false),audible:100,muted:false,decided:false},
+    saveDesktopPreference:(_,field,value)=>{
+      if(!options.desktop)return false
+      if(field==="audio")Object.assign(options.desktop,value)
+      else Object.assign(options.desktop,{automatic:value,decided:true})
+      return true
+    },
+    clipboardBoundary:(binding,action,current)=>fileClipboard.clipboardBoundary(binding,action,current,
+      clipboard?.boundary ?? {invoke(){throw Error("No native calls in this fixture")}}),
     readPreferences:()=>options.preferences ?? protocol.sharingDefaults(false),
     savePreferences:(_,changes)=>{options.saved?.push(changes);return true},
     ...mapping,
@@ -65,7 +76,7 @@ function setup(standalone = false, handover = true, clipboardDirections, desktop
     pairRdpWindow:async (id,desktopDirect)=>{target=id; port.desktopDirect=desktopDirect; return port},
     rdp:{
       capabilities:async()=>({available:true,renderers:["canvas2d"],fileTransfer:true,handover,clipboardDirections}),
-      create:async body=>{calls.push(body.sharing,"login");return {sid:"sid",controlToken:"old",ticket:"first"}},
+      create:async body=>{options.creates?.push(body);calls.push(body.sharing,"login");return {sid:"sid",controlToken:"old",ticket:"first"}},
       close:async c=>{calls.push(["delete",c]);return {closed:true}},
       ticket:async (c,id,generation,purpose)=>{
         calls.push(["ticket",c.controlToken,id,generation,purpose])
@@ -78,7 +89,7 @@ function setup(standalone = false, handover = true, clipboardDirections, desktop
   })
   const view = new Function(...Object.keys(bindings),code+
     ";const directory={mappingCaps,mappingMode,mappingStage,chooseMapping,resetMapping,boundMode,mappingPeer,mappingRevoker,mappingController,mappingBound,mappingHint};"+
-    "const audioControls={audioSupported,audioAvailable,audioEnabled,volume,setVolume,toggleMute};"+
+    "const audioControls={original,viewportChanged,audioSupported,audioAvailable,audioEnabled,audioWaiting,volume,setVolume,toggleMute,pinHint,automaticChoice,pictureBoundary,automaticKeys,chooseTool,toolRail,toolsTarget,quickAction,canAct,milliseconds};"+
     ";return {audioControls,toolbar,toolbarKey,full,revealed,panel,copyOffer,manualPaste,confirmCopy,beginCopy,pasteGesture,changeOptions,needPassword,password,canResume,reopen,canClose,reconnectSharing,link,size,directory,nativeCopyConfirmation,fileStageLabel,fileAction,fileState,fileGrants,filePeer,fileAllowed,fileCanOperate,fileSupportV1,hasFileClip,fileClipHint,sharingState,drop,nativeDrop,fileRevoker,reconnect,clip,toggle,notice,sendText,caps,profile,remote,resizeEnabled,rdp,detail,canRemember,filesRevision,pathAccess,driveStatus,driveBlocked,revokeText,inbound,outbound,login,decision,move,screen,files,control,preview,send,onSynced,phase,moved,interactive,requestReturn,drive,toRemote,fromRemote,pairing,resume,disconnect,pagehide}")(...Object.values(bindings))
   view.screen.value = {
     pasteFocused:()=>true,focusInput(){},release(){},snapshot(){},reset(...args){calls.push(["reset",...args])},
@@ -86,7 +97,7 @@ function setup(standalone = false, handover = true, clipboardDirections, desktop
     accept:()=>calls.push("draw"),
   }
   return {
-    ...view, ...view.directory, ...view.audioControls, calls, sockets, port, messages, props, mounted, unmount, events, doc,
+    ...view, ...view.directory, ...view.audioControls, calls, sockets, port, messages, props, mounted, unmount, events, doc, win:bindings.window,
     confirm(fn){bindings.window.confirm=fn},
     get ws(){return sockets.at(-1)},get target(){return target},get open(){return open},
     async start(receive=false){
@@ -95,12 +106,89 @@ function setup(standalone = false, handover = true, clipboardDirections, desktop
       view.drive.value = view.toRemote.value = true
       await view.login()
       this.ws.onopen()
-      this.ws.event("ready",size)
+      this.ws.event("ready",options.ready ?? size)
       view.onSynced(true)
     },
     ack(seq=1){ view.send("ack",{seq});view.onSynced(true) },
   }
 }
+
+async function displaySession(display) {
+  const writes=[], creates=[], timers=[]
+  const ui=setup(false,true,true,false,{},{
+    writes,creates,display,host:{rdp_profile:protocol.defaultProfile()},
+    ready:display ? {width:display.width,height:display.height} : size,
+    setTimeout(fn,ms){if(ms===650) timers.push(fn);return 0},
+  })
+  Object.assign(ui.win,{innerWidth:1500,innerHeight:900})
+  await ui.start()
+  ui.ws.event("capabilities",{dynamicResolution:true})
+  ui.viewportChanged(1400,800)
+  return {...ui,writes,creates,settle(){for(const fn of timers.splice(0)) fn()},
+    resize(width){ui.win.innerWidth=width;ui.events.dispatchEvent(new Event("resize"))}}
+}
+
+test("a stable first frame supplies the next connection's create size",async()=>{
+  const first=await displaySession()
+  first.settle()
+  assert.deepEqual(first.writes,[{...size,scale:"fit"}])
+  first.unmount()
+  const next=await displaySession(first.writes[0])
+  assert.equal(next.creates[0].width,size.width)
+  assert.equal(next.creates[0].height,size.height)
+  assert.equal(next.resizeEnabled.value,false)
+  next.unmount()
+})
+
+test("the first create restores display before layout, then only an actual window resize unlocks it",async()=>{
+  const display={width:1600,height:900,scale:"original"}
+  const ui=await displaySession(display)
+  assert.equal(ui.creates[0].width,1600)
+  assert.equal(ui.creates[0].height,900)
+  assert.equal(ui.original.value,true)
+  ui.resize(1510)
+  ui.settle()
+  ui.viewportChanged(1300,700)
+  ui.resize(1510)
+  ui.send("resize",size)
+  assert.equal(ui.resizeEnabled.value,false)
+  assert.equal(ui.ws.sent.some(m=>m.type==="resize"),false)
+  ui.resize(1700)
+  assert.equal(ui.resizeEnabled.value,true)
+  const target={width:1550,height:820}
+  ui.viewportChanged(target.width,target.height)
+  ui.send("resize",target)
+  ui.settle()
+  ui.ws.event("resize",target)
+  ui.settle()
+  assert.deepEqual(ui.writes,[])
+  ui.onSynced(true)
+  ui.settle()
+  assert.deepEqual(ui.writes,[{...target,scale:"original"}])
+  ui.original.value=false
+  ui.settle()
+  assert.deepEqual(ui.writes.at(-1),{...target,scale:"fit"})
+  ui.unmount()
+})
+
+test("temporary layouts, invalidation and teardown discard pending display writes",async()=>{
+  const destroy=ui=>ui.unmount()
+  for(const interrupt of [
+    ui=>{ui.props.temporaryLayout=true;ui.props.temporaryLayout=false},
+    ui=>{ui.panel.value="display";ui.panel.value=""},
+    ui=>{ui.full.value=true;ui.full.value=false},
+    ui=>{ui.props.visible=false;ui.props.visible=true},
+    ui=>{ui.pairing.value=true;ui.pairing.value=false},
+    ui=>{ui.doc.hasFocus=()=>false;ui.events.dispatchEvent(new Event("blur"))},
+    ui=>ui.resize(0),ui=>ui.onSynced(false),ui=>ui.pagehide(),destroy,
+  ]){
+    const ui=await displaySession()
+    interrupt(ui)
+    ui.settle()
+    assert.deepEqual(ui.writes,[])
+    if(interrupt!==destroy) ui.unmount()
+  }
+})
 
 async function clipPanel(directional=true,receive=false) {
   const reads=[], writes=[]
@@ -485,6 +573,44 @@ async function previewGuest(patch={},desktop=true,clipboard) {
   guest.ws.event("ready",ready)
   return guest
 }
+
+test("initial volume is applied on create and waiting permits changes while device errors do not",async()=>{
+  const desktop={muted:true,audible:31,automatic:protocol.sharingDefaults(false)}
+  for(const initial of [0,42]){
+    const ui=setup(false,true,true,true,{}, {desktop})
+    ui.rdp.capabilities=async()=>({...nativeCaps,audioPlaybackV1:true,audioInitV1:true})
+    const create=ui.rdp.create
+    let body
+    ui.rdp.create=args=>{body=args;return create(args)}
+    await ui.start()
+    assert.equal(body.audioVolume,initial)
+    ui.ws.event("audioState",{available:false,waiting:true,volume:initial})
+    assert.equal(ui.audioWaiting.value,true)
+    assert.equal(ui.audioEnabled.value,true)
+    if(!initial){
+      ui.toggleMute()
+      assert.equal(ui.volume.value,31)
+      ui.setVolume(42)
+    }
+    ui.ws.event("audioState",{available:false,waiting:false,volume:42})
+    ui.setVolume(5)
+    assert.equal(ui.audioEnabled.value,false)
+    assert.equal(desktop.audible,42)
+    assert.equal(desktop.muted,false)
+    ui.unmount()
+  }
+})
+
+test("certificate pin failures explain the reason without enabling trust",()=>{
+  const ui=setup()
+  for(const [pinReason,key] of Object.entries({name:"pinName",time:"pinTime",issuer:"pinIssuer",invalid:"pinInvalid"})){
+    const cert={pinReason,pinEligible:true,subject:"a",issuer:"b",validFrom:"2025-01-01T00:00:00Z",validTo:"2027-01-01T00:00:00Z"}
+    assert.equal(ui.canRemember(cert,Date.parse("2026-01-01")),false)
+    assert.equal(ui.pinHint(cert),"rdp."+key)
+    assert.ok(zh[key]&&en[key])
+  }
+  assert.equal(ui.pinHint({}),"rdp.onceOnly")
+})
 
 test("audio controls require a desktop capability, current authority and valid device state",async()=>{
   for(const [desktop,capability] of [[false,true],[true,undefined],[true,1],[true,true]]){
@@ -1027,6 +1153,154 @@ test("revocation needs focus, confirmation and successful close, not just a sock
 const fileV1={fileClipboardVersion:1,fileClipboardToRemote:true,fileClipboardFromRemote:true}
 const fileSignals={fileClipboardToRemote:"allowed",fileClipboardFromRemote:"allowed"}
 const fileOffer={offerId:"f".repeat(32),count:1,bytesTotal:3,names:["报告.txt"]}
+async function boundaryHome(consent=true){
+  const calls=[],files=[]
+  const desktop={automatic:protocol.sharingDefaults(false),decided:false,muted:false,audible:50}
+  const local={sequence:1,kind:"text"}
+  const ui=setup(false,true,true,true,{
+    boundary:{async invoke(command,args){
+      calls.push({command,...args})
+      if(args.action==="snapshot")return {sequence:local.sequence,kind:local.kind}
+      if(args.sequence!==local.sequence)throw Error("changed")
+      if(args.action==="read")return local.pending ?? {...local,text:"local"}
+      local.kind="own"
+      local.sequence++
+      return {...local}
+    }},
+    files:{async invoke(command,args){
+      files.push({command,...args})
+      if(command==="rdp_file_clipboard_prepare")return fileOffer
+      return {offerId:args.offerId,direction:args.direction,
+        status:args.direction==="toRemote"?"offered":"clipboardReady"}
+    }},
+  },{desktop,preferences:protocol.sharingDefaults(),host:{has_password:true}})
+  ui.rdp.capabilities=async()=>({...nativeCaps,...fileV1,clipboardBoundaryV1:true,textClipboard:true,clipboardDirections:true})
+  await ui.mounted()
+  assert.equal(ui.phase.value,"credentials")
+  assert.equal(ui.automaticKeys.value.length,0)
+  ui.automaticChoice.value=consent
+  await ui.login()
+  ui.ws.onopen()
+  ui.ws.event("ready",size)
+  ui.onSynced(true)
+  ui.ws.event("capabilities",{...fileSignals,textClipboard:true})
+  await new Promise(resolve=>setImmediate(resolve))
+  return {ui,local,calls,files,desktop}
+}
+
+test("legacy grants need consent, new local text crosses once, remote text waits for exit and own writes never loop",async()=>{
+  const manual=await boundaryHome(false)
+  await manual.ui.pictureBoundary("enter")
+  assert.deepEqual(manual.calls,[])
+  manual.ui.unmount()
+  const {ui,local,calls}=await boundaryHome()
+  assert.deepEqual(ui.automaticKeys.value,protocol.sharingKeys)
+  await ui.pictureBoundary("enter")
+  await ui.pictureBoundary("leave")
+  local.sequence++
+  await ui.pictureBoundary("enter")
+  await ui.pictureBoundary("enter")
+  assert.deepEqual(ui.ws.sent.filter(m=>m.type==="clipboard").map(m=>m.payload),[{text:"local"}])
+  ui.ws.event("clipboard",{text:"local"})
+  ui.beginCopy()
+  ui.ws.event("clipboard",{text:"remote"})
+  assert.equal(ui.copyOffer.value,undefined)
+  assert.equal(calls.some(c=>c.action==="write"),false)
+  await ui.pictureBoundary("leave")
+  ui.ws.event("clipboard",{text:"late"})
+  await ui.pictureBoundary("leave")
+  await ui.pictureBoundary("enter")
+  assert.deepEqual(calls.filter(c=>c.action==="write").map(c=>[c.text,c.sequence]),[["remote",2]])
+  assert.equal(calls.filter(c=>c.action==="read").length,1)
+  assert.ok(calls.every(c=>c.command==="rdp_clipboard_boundary"&&c.generation===1&&c.controlToken==="old"))
+  ui.unmount()
+})
+
+test("the guest establishes a fresh baseline only after ownership and uses only granted directions",async()=>{
+  const {ui:home,desktop}=await boundaryHome()
+  const seen=[]
+  const guest=setup(true,true,true,true,{boundary:{async invoke(_,args){
+    seen.push(args)
+    return {kind:"text",sequence:seen.length}
+  }}},{desktop,preferences:protocol.sharingDefaults()})
+  guest.rdp.capabilities=home.rdp.capabilities
+  home.move()
+  await guest.mounted()
+  await home.open.approve(home.port,guest.target)
+  guest.port.onmessage({data:home.messages[0]})
+  guest.ws.onopen()
+  guest.ws.event("ready",ready)
+  guest.ack()
+  await guest.pictureBoundary("enter")
+  assert.deepEqual(seen,[])
+  guest.ws.event("ownership",{...grant,textToRemote:false,textFromRemote:true},2)
+  guest.ws.event("capabilities",{textClipboard:true},2)
+  await new Promise(resolve=>setImmediate(resolve))
+  await guest.pictureBoundary("enter")
+  assert.deepEqual(guest.automaticKeys.value,["fromRemote"])
+  assert.deepEqual(seen.map(a=>[a.action,a.generation,a.controlToken]),[["snapshot",2,"new"],["snapshot",2,"new"]])
+  guest.unmount()
+  home.unmount()
+})
+
+test("a local copy made during the visit wins over a remote update",async()=>{
+  const {ui,local,calls}=await boundaryHome()
+  await ui.pictureBoundary("enter")
+  ui.ws.event("clipboard",{text:"new"})
+  local.sequence++
+  await ui.pictureBoundary("leave")
+  assert.equal(calls.at(-1).sequence,1)
+  assert.equal(local.kind,"text")
+  assert.equal(ui.notice.value,"rdp.autoFailed")
+  ui.unmount()
+})
+
+test("a retired read cannot send after a panel, loss of focus, revocation or handover",async()=>{
+  for(const stop of [
+    ({ui})=>{ui.toggle("clipboard");ui.toggle("")},
+    ({ui})=>{ui.doc.hasFocus=()=>false;ui.events.dispatchEvent(new Event("blur"))},
+    ({desktop})=>{desktop.automatic.toRemote=false},
+    ({ui})=>{ui.pairing.value=true;ui.pairing.value=false},
+    ({local})=>{local.sequence++},
+  ]){
+    const fixture=await boundaryHome()
+    const {ui,local,calls}=fixture
+    const late=Promise.withResolvers()
+    local.sequence=2
+    const run=ui.pictureBoundary("enter")
+    local.pending=late.promise
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(calls.at(-1).action,"read")
+    stop(fixture)
+    late.resolve({sequence:2,kind:"text",text:"retired"})
+    await run
+    assert.equal(ui.ws.sent.some(m=>m.type==="clipboard"),false)
+    ui.unmount()
+  }
+})
+
+test("automatic file offers bind the local version, survive blur and need new remote evidence",async()=>{
+  for(const direction of ["toRemote","fromRemote"]){
+    const {ui,local,files}=await boundaryHome()
+    if(direction==="toRemote")Object.assign(local,{kind:"files",sequence:2})
+    await ui.pictureBoundary("enter")
+    if(direction==="fromRemote"){
+      ui.ws.event("capabilities",fileSignals)
+      await ui.pictureBoundary("leave")
+      assert.deepEqual(files,[])
+      await ui.pictureBoundary("enter")
+      ui.beginCopy()
+      ui.ws.event("capabilities",fileSignals)
+      await ui.pictureBoundary("leave")
+    }
+    ui.doc.hasFocus=()=>false
+    ui.events.dispatchEvent(new Event("blur"))
+    assert.deepEqual(files.map(c=>[c.command,c.direction,c.sequence]),[
+      ["rdp_file_clipboard_prepare",direction,local.sequence],["rdp_file_clipboard_commit",direction,undefined]])
+    assert.equal(ui.fileState.value.stage,direction==="toRemote"?"offered":"clipboardReady")
+    ui.unmount()
+  }
+})
 async function clipboardHome({desktop=true,features=fileV1,from=true,to=true,drive=false,text=false,
   direct=true,prepare=()=>fileOffer,commit,cancel,folder=false}={}){
   const commands=[]
@@ -1208,7 +1482,89 @@ test("copy expiry, delayed A after B and paste timeouts cannot replay old clipbo
   ui.unmount()
 })
 
-test("Alt+F10 reveals fullscreen controls and skips hidden compact buttons",async()=>{
+test("the RDP slot replaces only the active RDP tab's terminal tools and a dock never flags screen occlusion",()=>{
+  const component=name=>readFileSync(new URL("../../components/"+name+".vue",import.meta.url),"utf8")
+  const activity=component("ActivityBar")
+  const app=readFileSync(new URL("../../App.vue",import.meta.url),"utf8")
+  assert.match(app,/standalone selected active visible/)
+  assert.match(app,/:selected="tab.key === activeTabKey"/)
+  assert.match(component("sftp/LocalPane"),/terminalActions: true/)
+  assert.match(activity,/slot v-if="tabs.some\(tab => tab.key === activeKey && tab.kind === 'rdp'\)" name="rdp" \/>\s*<template v-else>/)
+  for(const name of ["sftp","host-info","forward","tmux","ai","template","local-files"])
+    assert.ok(activity.includes("emit('toggle-"+name+"')"))
+  const tools=component("RdpTools")
+  for(const key of ["files","clipboard","hostInfo","display","actions","settings"]){
+    assert.ok(tools.includes('["'+key+'",'))
+    assert.ok(zh[key]&&en[key])
+  }
+  const view=component("RdpView")
+  assert.doesNotMatch(view,/:panel-open="!!panel"/)
+  assert.match(view,/class="workspace">\s*<RdpScreen/)
+  assert.match(view,/\.workspace \{ display: flex/)
+  assert.doesNotMatch(view,/\naside \{[^}]*position: absolute/)
+  assert.match(view,/LocalPane .*standalone :terminal-actions="false"/)
+})
+
+test("side tools stay on the selected session and preserve input and cursor delivery",async()=>{
+  const a=setup(false,true,true,true,{}), b=setup(false,true,true,true,{})
+  await a.start()
+  await b.start()
+  a.props.toolTarget={dock:true}
+  assert.equal(a.toolsTarget.value.dock,true)
+  a.full.value=true
+  assert.equal(a.toolsTarget.value,undefined)
+  a.full.value=false
+  a.props.toolTarget=undefined
+  assert.equal(a.toolsTarget.value,undefined)
+  const received=[]
+  a.screen.value.remoteCursor=p=>received.push(p)
+  for(const name of ["files","clipboard","hostInfo","display","actions","settings"]){
+    a.chooseTool(name)
+    assert.equal(a.panel.value,name)
+    assert.equal(a.interactive.value,true)
+    a.ws.event("cursor",{version:received.length+1})
+    assert.equal(b.panel.value,"")
+  }
+  assert.equal(received.length,6)
+  assert.equal(a.milliseconds(undefined),"rdp.notProvided")
+  assert.equal(a.milliseconds(0),"0.00 ms")
+  a.props.selected=false
+  a.chooseTool("files")
+  assert.equal(a.panel.value,"")
+  assert.equal(a.interactive.value,false)
+  b.chooseTool("clipboard")
+  assert.equal(b.panel.value,"clipboard")
+  a.unmount()
+  b.unmount()
+})
+
+test("quick actions require a synced, unobstructed current controller and cannot cross ownership",async()=>{
+  const ui=setup(false,true,true,true,{})
+  await ui.start()
+  const sent=[]
+  ui.screen.value.combo=action=>sent.push(action)
+  ui.chooseTool("actions")
+  const lock=ui.quickAction("lock")
+  lock()
+  ui.quickAction("secure")()
+  ui.props.obstructed=true
+  lock()
+  ui.props.obstructed=false
+  ui.onSynced(false)
+  lock()
+  ui.onSynced(true)
+  ui.pairing.value=true
+  lock()
+  ui.pairing.value=false
+  ui.control.value={sid:"sid",controlToken:"replacement"}
+  lock()
+  ui.props.active=false
+  ui.quickAction("lock")()
+  assert.deepEqual(sent,["lock","secure"])
+  ui.unmount()
+})
+
+test("Alt+F10 reveals fullscreen controls and skips hidden buttons",async()=>{
   const ui=setup()
   await ui.start()
   const actions=[]
@@ -1221,6 +1577,9 @@ test("Alt+F10 reveals fullscreen controls and skips hidden compact buttons",asyn
   await Promise.resolve()
   assert.equal(ui.revealed.value,true)
   assert.deepEqual(actions,[true])
+  ui.toolRail.value={querySelector:selector=>({focus:()=>actions.push(selector)})}
+  ui.toolbarKey({altKey:true,shiftKey:true,code:"F10",preventDefault(){},stopPropagation(){}})
+  assert.deepEqual(actions,[true,"button:enabled"])
   ui.unmount()
 })
 

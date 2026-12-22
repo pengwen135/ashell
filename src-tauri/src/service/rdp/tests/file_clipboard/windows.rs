@@ -2,6 +2,22 @@
 use super::*;
 
 #[test]
+fn boundary_avoids_echo_and_validates_unicode() {
+    assert_eq!(kind(true, true, true), "own");
+    assert_eq!(kind(true, false, true), "own");
+    assert_eq!(kind(false, true, true), "files");
+    assert_eq!(kind(false, false, true), "text");
+    assert_eq!(kind(false, false, false), "other");
+    let bytes: Vec<_> = "远程🙂\0padding"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    assert_eq!(decode_text(&bytes).unwrap(), "远程🙂");
+    assert!(decode_text(&[1, 0]).is_err());
+    assert!(decode_text(&[0, 216, 0, 0]).is_err());
+}
+
+#[test]
 fn refuse_cut_links_devices_and_truncated_drop() {
     assert!(copy_only(&1u32.to_le_bytes()));
     for effect in [0u32, 2, 3, 4, 7] {

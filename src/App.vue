@@ -493,6 +493,7 @@ watch(settingsOpen, (open) => {
 const launchParams = new URLSearchParams(window.location.search);
 const soloKind = launchParams.get("newwin") === "1" ? launchParams.get("kind") : null;
 const soloRdp = soloKind === "rdp";
+const rdpDock = ref<HTMLElement>();
 const soloSftp = soloKind === "sftp";
 const soloAi = soloKind === "ai";
 const soloHostInfo = soloKind === "hostinfo";
@@ -503,7 +504,7 @@ const soloHostInfo = soloKind === "hostinfo";
 // 露出一条活动栏宽度的空隙。solo 独立窗口无活动栏，恒为 0。
 watchEffect(() => {
   const w =
-    !soloSftp && !soloAi && !soloHostInfo && tabs.value.length > 0 && activityBarVisible.value
+    !soloRdp && !soloSftp && !soloAi && !soloHostInfo && tabs.value.length > 0 && activityBarVisible.value
       ? "44px"
       : "0px";
   document.documentElement.style.setProperty("--ashell-activity-w", w);
@@ -682,7 +683,7 @@ if (!isTauri) {
           <NotifyBridge />
           <LoginGate>
             <UpdateChecker v-if="isTauri && !soloRdp && !soloSftp && !soloAi && !soloHostInfo" />
-            <RdpView v-if="soloRdp" standalone active visible :host-id="0" />
+            <RdpView v-if="soloRdp" standalone selected active visible :host-id="0" />
             <SftpWindow v-else-if="soloSftp" />
             <AiWindow v-else-if="soloAi" />
             <HostInfoWindow v-else-if="soloHostInfo" />
@@ -830,10 +831,13 @@ if (!isTauri) {
                   <RdpView
                     v-else-if="tab.kind === 'rdp' && tab.hostId != null"
                     :ref="(el) => setRdpRef(tab.key, el)"
+                    :selected="tab.key === activeTabKey"
+                    :tool-target="tab.key === activeTabKey && activityBarVisible ? rdpDock : undefined"
                     :host-id="tab.hostId"
                     :active="tab.key === activeTabKey && !splitDragging && !settingsOpen && !quickConnectOpen && !quitConfirmOpen"
                     :visible="visiblePaneKeys.has(tab.key)"
                     :obstructed="splitDragging || settingsOpen || quickConnectOpen || quitConfirmOpen"
+                    :temporary-layout="splitEnabled || splitDragging || hostsOpen || localFilesOpen || aiOpen || sftpOpen || hostInfoOpen || forwardOpen || tmuxOpen || templateOpen"
                     :restored="restoredTabKeys.has(tab.key)"
                     @status="onStatusChange(tab.key, $event)"
                     @edit="hostDrawer?.onEditHost($event)"
@@ -984,7 +988,9 @@ if (!isTauri) {
                 @toggle-ai="toggleAi"
                 @toggle-template="toggleTemplate"
                 @toggle-local-files="toggleLocalFiles"
-              />
+              >
+                <template #rdp><div ref="rdpDock" class="rdp-dock" /></template>
+              </ActivityBar>
 
               <HostsDrawer ref="hostDrawer" v-model:open="hostsOpen" @open-host="openHost" />
               <QuickConnectPalette

@@ -72,7 +72,7 @@ import { useFileDrag } from "@/composables/useFileDrag"
 import { dispatchPathDrop } from "@/composables/useFileDropBridge"
 import { useMultiSelect } from "@/composables/useMultiSelect"
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   /** 双栏打开时父组件持久化的本地目录（v-model:dir） */
   dir: string
   /** SFTP 会话 id：复制任务挂到该会话的下载列表 */
@@ -80,7 +80,9 @@ const props = defineProps<{
   /** 独立模式（本地文件抽屉）：无远程侧，隐藏上传类入口、
    *  双击文件改为系统默认程序打开、OS 拖入直接落盘不记传输任务 */
   standalone?: boolean
-}>()
+  /** RDP 内嵌本机浏览器没有关联的终端。 */
+  terminalActions?: boolean
+}>(), { terminalActions: true })
 
 const emit = defineEmits<{
   (e: "update:dir", dir: string): void
@@ -486,7 +488,7 @@ function rowProps(row: SftpFile) {
       // 文件/目录行都可拖（双栏拖到远程栏上传；独立/双栏均可拖到终端填路径），
       // 提示 grab
       cursor:
-        !viewingRoots.value &&
+        props.terminalActions !== false && !viewingRoots.value &&
         (row.file_type === "file" || row.file_type === "dir")
           ? "grab"
           : "default",
@@ -495,7 +497,7 @@ function rowProps(row: SftpFile) {
       // Shift+单击的默认行为是扩展文本选择，须在 pointerdown 阶段拦掉
       // （click 阶段已经选完了）
       if (e.shiftKey) e.preventDefault()
-      onRowPointerdown(row, e)
+      if (props.terminalActions !== false) onRowPointerdown(row, e)
     },
     onClick: (e: MouseEvent) => {
       e.stopPropagation()
@@ -586,7 +588,7 @@ const ctxMenuOptions = computed<DropdownOption[]>(() => {
         { type: "divider", key: "d-local-blank-2" },
       )
     }
-    if (props.standalone && !viewingRoots.value && currentPath.value) {
+    if (props.standalone && props.terminalActions !== false && !viewingRoots.value && currentPath.value) {
       opts.push({
         key: "local-open-in-terminal",
         label: t("sftp.localPane.ctxOpenInTerminal"),
@@ -616,7 +618,7 @@ const ctxMenuOptions = computed<DropdownOption[]>(() => {
     },
   ]
   // 独立抽屉（本地终端）：把终端 cd 到目标目录（文件则取其父目录）
-  if (props.standalone && !viewingRoots.value) {
+  if (props.standalone && props.terminalActions !== false && !viewingRoots.value) {
     opts.push({
       key: "open-in-terminal",
       label: t("sftp.localPane.ctxOpenInTerminal"),
@@ -1329,7 +1331,7 @@ onMounted(() => {
       <!-- 目录跟随开关（仅独立抽屉）：开启后地址栏随当前本地终端 cwd 跳动；
            双栏模式无此按钮，本地栏保持手动浏览 -->
       <NButton
-        v-if="standalone"
+        v-if="standalone && terminalActions !== false"
         size="small"
         quaternary
         circle

@@ -15,6 +15,35 @@ export function sharingDefaults(enabled = true): SharingPreferences {
   return { toRemote: enabled, fromRemote: enabled, fileToRemote: enabled, fileFromRemote: enabled }
 }
 
+// Keep opt-in separate from legacy sharing flags (which can default to true).
+export function desktopPreferences(key?: string) {
+  const automatic = sharingDefaults(false)
+  let audible = 100, muted = false, decided = false
+  if (key) {
+    try {
+      const saved = JSON.parse(localStorage.getItem(key + ".boundary.v1") ?? "null")
+      decided = sharingKeys.every(k => typeof saved?.[k] === "boolean")
+      if (decided) for (const k of sharingKeys) automatic[k] = saved[k]
+    } catch { /* Missing or unreadable consent always means manual. */ }
+    try {
+      const audio = JSON.parse(localStorage.getItem(key + ".audio.v1") ?? "null")
+      if (Number.isInteger(audio?.audible) && audio.audible > 0 && audio.audible <= 100 && typeof audio.muted === "boolean") {
+        audible = audio.audible
+        muted = audio.muted
+      }
+    } catch { /* Keep defaults. */ }
+  }
+  return { automatic, audible, muted, decided }
+}
+export function saveDesktopPreference(key: string | undefined, field: "audio" | "boundary",
+  value: SharingPreferences | { audible: number; muted: boolean }) {
+  if (!key) return false
+  try {
+    localStorage.setItem(key + "." + field + ".v1", JSON.stringify(value))
+    return true
+  } catch { return false }
+}
+
 export function expectedHost(host: Host) {
   const { addr, port, username } = host
   return { addr, port, username, domain: host.rdp_profile?.domain ?? "" }
@@ -52,6 +81,13 @@ export function savePreferences(key: string | undefined, changes: Partial<Sharin
   for (const k of sharingKeys) if (typeof changes[k] === "boolean") values[k] = changes[k]
   try {
     localStorage.setItem(key, JSON.stringify(values))
+    if (sharingKeys.some(k => changes[k] === false)) {
+      const { automatic } = desktopPreferences(key)
+      if (sharingKeys.some(k => changes[k] === false && automatic[k])) {
+        for (const k of sharingKeys) if (changes[k] === false) automatic[k] = false
+        if (!saveDesktopPreference(key, "boundary", automatic)) return false
+      }
+    }
     failedWrites.delete(key)
     return true
   } catch {
@@ -79,6 +115,42 @@ export function parseAccount(value: string, domain: string) {
 
 export function validSize(w: number, h: number) {
   return [w, h].every(n => Number.isInteger(n) && n >= 200 && n <= 8192) && w * h <= 16_777_216
+}
+
+type DisplaySize = Pick<RdpProfile, "width" | "height" | "scale">
+function displayConfig({ width, height, scale, dynamic_resolution }: RdpProfile) {
+  return JSON.stringify([width, height, scale, dynamic_resolution])
+}
+export function readDisplay(key: string | undefined, profile: RdpProfile): DisplaySize | undefined {
+  if (!key) return
+  try {
+    const saved = JSON.parse(localStorage.getItem(key + ".display.v1") ?? "null")
+    if (saved?.config !== displayConfig(profile) || !validSize(saved.width, saved.height) ||
+        (saved.scale !== "fit" && saved.scale !== "original")) return
+    const { width, height } = profile.dynamic_resolution ? saved : profile
+    return { width, height, scale: saved.scale }
+  } catch { return }
+}
+export function saveDisplay(key: string | undefined, profile: RdpProfile, { width, height, scale }: DisplaySize) {
+  if (!key || !validSize(width, height) || (scale !== "fit" && scale !== "original")) return false
+  try {
+    localStorage.setItem(key + ".display.v1", JSON.stringify({ config: displayConfig(profile), width, height, scale }))
+    return true
+  } catch { return false }
+}
+
+type ImeBox = Pick<DOMRect, "left" | "top" | "width" | "height">
+// The textarea sits outside the scrolling viewport, in its own CSS pixel space.
+export function imePosition(anchor: { x: number; y: number }, picture: ImeBox, viewport: ImeBox) {
+  const left = picture.left - viewport.left, top = picture.top - viewport.top
+  const x0 = Math.max(0, left), y0 = Math.max(0, top)
+  const x1 = Math.min(viewport.width, left + picture.width) - 1
+  const y1 = Math.min(viewport.height, top + picture.height) - 1
+  if (x1 < x0 || y1 < y0) return
+  return {
+    x: Math.max(x0, Math.min(x1, left + anchor.x * picture.width)),
+    y: Math.max(y0, Math.min(y1, top + anchor.y * picture.height)),
+  }
 }
 
 export function position(rect: Pick<DOMRect, "left" | "top" | "width" | "height">,

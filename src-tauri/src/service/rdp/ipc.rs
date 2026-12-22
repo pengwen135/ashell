@@ -16,6 +16,7 @@ const MAX_FRAME: usize = 72 * 1024 * 1024;
 // independently echo the marker before we send any new IPC command.
 pub(super) const PASTE_V1: &str = "ashell-cliprdr-paste-v1";
 pub(super) const AUDIO_V1: &str = "ashell-rdpsnd-waveout-v1";
+pub(super) const AUDIO_INIT: &str = "ashell-rdpsnd-init-v1";
 pub(super) fn supports_paste(path: &std::path::Path) -> bool {
     has_marker(path, PASTE_V1)
 }
@@ -321,14 +322,14 @@ pub(super) fn spawn(
     db: &std::path::Path,
     drive: Option<&super::files::Drive>,
 ) -> AppResult<Helper> {
-    spawn_with_audio(path, db, drive, false)
+    spawn_with_audio(path, db, drive, None)
 }
 
 pub(super) fn spawn_with_audio(
     path: PathBuf,
     db: &std::path::Path,
     drive: Option<&super::files::Drive>,
-    audio: bool,
+    audio: Option<u8>,
 ) -> AppResult<Helper> {
     let scratch = super::cleanup::LeasedDir::scratch(db).map_err(super::files::storage_error)?;
     #[cfg(windows)]
@@ -351,7 +352,8 @@ pub(super) fn spawn_with_audio(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    if audio && cfg!(all(windows, feature = "desktop")) {
+    if let Some(volume) = audio.filter(|_| cfg!(all(windows, feature = "desktop"))) {
+        command.env("ASHELL_RDP_VOLUME", volume.to_string());
         command.env("ASHELL_RDP_AUDIO", "1");
     }
     #[cfg(windows)]

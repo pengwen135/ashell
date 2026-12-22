@@ -39,7 +39,9 @@ int ash_audio_update(ash_session* s, int volume)
 #ifdef _WIN32
     if (volume >= 0 && volume <= 100)
         InterlockedExchange(&s->audio_volume, volume);
-    return InterlockedCompareExchange(&s->audio_devices, 0, 0) > 0;
+    if (InterlockedCompareExchange(&s->audio_devices, 0, 0) > 0)
+        return 1;
+    return InterlockedCompareExchange(&s->audio_failures, 0, 0) > 0 ? -1 : 0;
 #else
     (void)s;
     (void)volume;
@@ -87,8 +89,8 @@ static int verify_certificate(freerdp* f, const BYTE* data, size_t size, const c
     }
     s->certificate_accepted = goCertificate(s->token, (uint8_t*)data, size, (char*)host, port,
                                              (flags & VERIFY_CERT_FLAG_CHANGED) != 0,
-                                             (flags & (VERIFY_CERT_FLAG_MISMATCH |
-                                                       VERIFY_CERT_FLAG_MATCH_LEGACY_SHA1)) != 0);
+                                             (flags & VERIFY_CERT_FLAG_MISMATCH) != 0,
+                                             (flags & VERIFY_CERT_FLAG_MATCH_LEGACY_SHA1) != 0);
     return s->certificate_accepted ? 1 : -1;
 }
 

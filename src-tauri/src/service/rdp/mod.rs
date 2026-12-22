@@ -93,12 +93,20 @@ pub async fn capabilities(desktop: bool) -> Value {
     });
     if let Ok(path) = &checked {
         if desktop && cfg!(all(windows, feature = "desktop")) {
+            result["clipboardBoundaryV1"] = true.into();
+            let init_path = path.clone();
             let audio_path = path.clone();
             if tokio::task::spawn_blocking(move || ipc::has_marker(&audio_path, ipc::AUDIO_V1))
                 .await
                 .unwrap_or(false)
             {
                 result["audioPlaybackV1"] = true.into();
+                if tokio::task::spawn_blocking(move || ipc::has_marker(&init_path, ipc::AUDIO_INIT))
+                    .await
+                    .unwrap_or(false)
+                {
+                    result["audioInitV1"] = true.into();
+                }
             }
         }
         let path = path.clone();
@@ -240,6 +248,8 @@ impl Sharing {
 pub struct Create {
     #[serde(default, deserialize_with = "expected_host")]
     expected_host: Option<ExpectedHost>,
+    #[serde(default = "default_volume", deserialize_with = "audio_volume")]
+    audio_volume: u8,
     host_id: i64,
     width: i64,
     height: i64,
@@ -255,6 +265,18 @@ struct ExpectedHost {
     port: String,
     username: String,
     domain: String,
+}
+
+fn default_volume() -> u8 {
+    100
+}
+
+fn audio_volume<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    let v = u8::deserialize(d)?;
+    if v > 100 {
+        return Err(serde::de::Error::custom("invalid audio volume"));
+    }
+    Ok(v)
 }
 
 fn expected_host<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ExpectedHost>, D::Error> {
@@ -340,6 +362,7 @@ impl FrameConsumer for View {
 #[derive(Default)]
 struct State {
     audio_requested: bool,
+    initial_volume: Option<u8>,
     audio: Option<Value>,
     audio_dirty: bool,
     paste: protocol::Paste,
@@ -514,8 +537,9 @@ pub async fn create(app: &AppState, req: Create) -> AppResult<Value> {
     let db_path = app.config.db_path.clone();
     let exchange = drive.clone();
     let audio_requested = app.desktop && cfg!(all(windows, feature = "desktop"));
+    let initial_volume = audio_requested.then_some(req.audio_volume);
     let child = tokio::task::spawn_blocking(move || {
-        ipc::spawn_with_audio(path, &db_path, exchange.as_deref(), audio_requested)
+        ipc::spawn_with_audio(path, &db_path, exchange.as_deref(), initial_volume)
     })
     .await
     .map_err(|_| AppError::User("RDP_HELPER_START_FAILED".into()))??;
@@ -545,6 +569,7 @@ pub async fn create(app: &AppState, req: Create) -> AppResult<Value> {
         commands,
         state: Mutex::new(State {
             audio_requested,
+            initial_volume,
             authority,
             #[cfg(feature = "desktop")]
             mapping,
