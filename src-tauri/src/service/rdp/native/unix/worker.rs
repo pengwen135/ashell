@@ -112,7 +112,7 @@ impl Worker {
                     .ok()?;
                 {
                     let session = self.session.upgrade()?;
-                    let state = session.lock();
+                    let mut state = session.lock();
                     if *session.stop.borrow()
                         || !live.load(Ordering::Acquire)
                         || !self.bound(&state, token)
@@ -121,6 +121,7 @@ impl Worker {
                     {
                         return Some(false);
                     }
+                    state.flow.start_draw(h.seq);
                 }
                 Some(
                     screen
@@ -135,7 +136,8 @@ impl Worker {
                     if *session.stop.borrow()
                         || !live.load(Ordering::Acquire)
                         || !self.bound(&state, token)
-                        || state.cursor_draw(key, self.id, serial).as_ref() != Some(&draw)
+                        || (state.cursor_draw(key, self.id, serial).as_ref() != Some(&draw)
+                            && !matches!((&draw,state.feedback_draw(key,self.id,serial)),(Draw::Present{epoch,..},Some(Draw::Present{epoch:current,..})) if *epoch==current))
                     {
                         return Some(false);
                     }
@@ -159,7 +161,7 @@ impl Worker {
         Some(true)
     }
 
-    async fn rebuild(&self, old: u64) -> Option<Canvas> {
+    async fn rebuild(&self, old: u64, frames: &mut UnixFrames) -> Option<Canvas> {
         let session = self.session.upgrade()?;
         {
             let mut state = session.lock();
@@ -168,6 +170,7 @@ impl Worker {
             }
             // Invalidate any pending receipt, pointer, and input baseline
             // before waiting. The bounded queue can hold the new full frame.
+            frames.discard_queued();
             session.refresh(&mut state).ok()?;
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -337,7 +340,8 @@ impl Worker {
                     if !active || !self.current(token) || !recovery.attempt(Instant::now()) {
                         break;
                     }
-                    let Ok(Some(next)) = timeout(LIMIT, self.rebuild(token)).await else {
+                    let Ok(Some(next)) = timeout(LIMIT, self.rebuild(token, &mut frames)).await
+                    else {
                         break;
                     };
                     screen = next;

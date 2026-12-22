@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 #[cfg(feature = "desktop")]
 use std::time::Instant;
 use std::{collections::VecDeque, io, sync::Arc, time::Duration};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::Notify;
 
 // A Value would silently keep the last copy of a duplicated permission
 // or item field. Check the original wire object before consuming evidence.
@@ -393,14 +393,17 @@ impl Link {
 // behind a backlog of file data.
 pub(super) struct Writer<'a> {
     session: &'a Session,
-    control: &'a mut mpsc::Receiver<Value>,
+    control: &'a mut crate::service::rdp::commands::Receiver,
     wake: Arc<Notify>,
     #[cfg(feature = "desktop")]
     directory: Option<Arc<Notify>>,
 }
 
 impl<'a> Writer<'a> {
-    pub(super) fn new(session: &'a Session, control: &'a mut mpsc::Receiver<Value>) -> Self {
+    pub(super) fn new(
+        session: &'a Session,
+        control: &'a mut crate::service::rdp::commands::Receiver,
+    ) -> Self {
         let state = session.lock();
         Self {
             session,

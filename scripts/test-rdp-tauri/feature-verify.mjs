@@ -23,7 +23,7 @@ export function verifyOff(lines,events,exit,right){
     if(line.startsWith("SCENE_GONE "))assert.match(line,/^SCENE_GONE [12] \d+ 1$/)
     if(line.startsWith("JS ")){
       const [,w,raw]=line.split(" "),code=Number(raw)
-      assert.ok(![65,90,91,92,93,94,96,98,99].includes(code) &&
+      assert.ok(![65,88,89,90,91,92,93,94,96,98,99].includes(code) &&
         (code<100 || [100,511,512,611,612,613,621].includes(code)),"native feedback or page error")
       if(code===64 || code===80)assert.ok(line==="JS "+w+" "+code+" 1 0","native capability")
     }
@@ -109,7 +109,8 @@ export function verifyOff(lines,events,exit,right){
 
 export function verifyPair(off,on){
   assert.deepEqual(off.options,{overlap:true,requireNative:false,requireCursor:false,nativeOff:true},"off mode")
-  assert.deepEqual(on.options,{overlap:true,requireNative:true,requireCursor:true},"strict restoration")
+  assert.deepEqual(on.options,{overlap:true,requireNative:true,requireCursor:true,
+    ...(on.options.requireCurrentTrace===true?{requireCurrentTrace:true}:{})},"strict restoration")
   assert.match(off.feature.id,/^[0-9a-f-]{36}$/)
   assert.equal(off.feature.id,on.feature.id,"different cycle")
   assert.notEqual(off.feature.trace,on.feature.trace,"reused session")
@@ -118,6 +119,7 @@ export function verifyPair(off,on){
     assert.equal(r.feature.native,native,"native environment")
     assert.match(r.feature.trace,/^[A-Za-z0-9]{6}$/)
     assert.equal(r.feature.cleaned,true,"session cleanup")
+    if(r.closeFailures!==undefined)assert.equal(r.closeFailures,0,"peer shutdown not confirmed")
     assert.equal(r.feature.resourcesClear,true,"lease or scratch residue")
     assert.deepEqual(r.feature.peerExits,[0,0],"peer exits")
     assert.equal(r.feature.checked,true,"phase did not complete")

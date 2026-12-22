@@ -123,6 +123,29 @@ int main(void)
     s.clip = &c;
     ash_files_bind(&s);
     assert(!c.ServerCapabilities && !ash_files_flags(&s));
+    /* Text-only and combined transports use the same anonymous ACK ledger. */
+    s.to_remote = TRUE;
+    ash_files_bind(&s);
+    CLIPRDR_FORMAT_LIST_RESPONSE reply = { 0 };
+    reply.common.msgFlags = CB_RESPONSE_OK;
+    ash_files_announced(&s, FALSE, CHANNEL_RC_OK);
+    s.paste_status = 1;
+    s.paste_status = 0; /* canceled A, still waiting for its reply */
+    assert(s.files.acks == 1);
+    assert(c.ServerFormatListResponse(&c, &reply) == CHANNEL_RC_OK);
+    assert(!s.paste_status && !s.files.acks);
+    ash_files_announced(&s, FALSE, CHANNEL_RC_OK);
+    s.paste_status = 1;
+    reply.common.msgFlags = CB_RESPONSE_FAIL;
+    assert(c.ServerFormatListResponse(&c, &reply) == CHANNEL_RC_OK);
+    assert(s.paste_status == -1 && !s.files.acks);
+    ash_files_announced(&s, FALSE, CHANNEL_RC_OK);
+    s.paste_status = 1;
+    reply.common.msgFlags = CB_RESPONSE_OK;
+    assert(c.ServerFormatListResponse(&c, &reply) == CHANNEL_RC_OK);
+    assert(s.paste_status == 2 && !s.files.acks);
+    s.paste_status = 0;
+    s.to_remote = FALSE;
     s.files.to = s.files.from = TRUE;
     ash_files_bind(&s);
     CLIPRDR_FORMAT_LIST_RESPONSE ok = { 0 };

@@ -14,7 +14,11 @@ use rdp_renderer::{Gpu, Screen, Tile};
 use std::{os::windows::io::BorrowedHandle, process::Stdio};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 
-async fn flush(commands: &mut mpsc::Receiver<Value>, input: &mut ChildStdin, expected: &[&str]) {
+async fn flush(
+    commands: &mut crate::service::rdp::commands::Receiver,
+    input: &mut ChildStdin,
+    expected: &[&str],
+) {
     for kind in expected {
         let cmd = commands.try_recv().unwrap();
         assert_eq!(cmd["type"], *kind);
@@ -87,12 +91,20 @@ fn draw(screen: &mut Screen, frame: &Frame) {
 #[tokio::test]
 #[ignore = "requires ASHELL_RDP_TEST_PEER=absolute path to go test -c binary and hardware DX12"]
 async fn rdp_shared_cross_process_dx12_and_canvas() {
-    timeout(Duration::from_secs(60), exercise_shared())
+    timeout(Duration::from_secs(60), exercise_shared(false))
         .await
         .unwrap();
 }
 
-async fn exercise_shared() {
+#[tokio::test]
+#[ignore = "requires ASHELL_RDP_TEST_PEER=absolute path to go test -c binary and hardware DX12"]
+async fn rdp_shared_pipeline_cross_process_dx12_and_canvas() {
+    timeout(Duration::from_secs(60), exercise_shared(true))
+        .await
+        .unwrap();
+}
+
+async fn exercise_shared(pipeline: bool) {
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -115,6 +127,7 @@ async fn exercise_shared() {
         .arg("-test.run=^TestSharedPipePeer$")
         .env_clear()
         .env("ASHELL_RDP_TEST_PIPE", "1")
+        .env("ASHELL_RDP_PIPELINE", if pipeline { "1" } else { "0" })
         .env("PATH", std::env::var_os("PATH").unwrap())
         .env("SystemRoot", std::env::var_os("SystemRoot").unwrap())
         .env("TEMP", std::env::temp_dir())
@@ -170,12 +183,28 @@ async fn exercise_shared() {
     assert_eq!(pixels.len(), 1920 * 1080 * 4);
     assert_eq!(&pixels[1920 * 4 + 4..1920 * 4 + 8], &[1, 1, 75, 255]);
     assert!(ws.try_recv().is_err());
+    if pipeline {
+        flush(&mut login.commands, &mut input, &["sharedRelease"]).await;
+        s.receive(notice(&mut out).await).await.unwrap();
+        // The private copy must survive slot reuse. No ACK or delta admission yet.
+        flush(&mut login.commands, &mut input, &["sharedRelease"]).await;
+        assert_eq!(&pixels[..4], &[0, 0, 75, 255]);
+        assert!(rx.try_recv().is_err() && !s.lock().flow.interactive());
+        s.presented(901, 3, 3, false);
+        assert!(login.commands.try_recv().is_err() && ws.try_recv().is_err());
+        s.lock().flow.start_draw(2);
+    }
     draw(&mut screen, &full);
     s.presented(901, 3, 2, true);
     s.presented(901, 3, 2, true);
-    json_event(&mut ws, "nativePresented");
-    flush(&mut login.commands, &mut input, &["sharedRelease", "ack"]).await;
-    s.receive(notice(&mut out).await).await.unwrap();
+    let receipt = json_event(&mut ws, "nativePresented");
+    if pipeline {
+        assert_eq!(receipt["payload"]["perf"]["merged"], 0);
+        flush(&mut login.commands, &mut input, &["ack"]).await;
+    } else {
+        flush(&mut login.commands, &mut input, &["sharedRelease", "ack"]).await;
+        s.receive(notice(&mut out).await).await.unwrap();
+    }
     let patch = rx.try_recv().unwrap();
     let p = &patch.parts[0];
     assert_eq!(
@@ -187,7 +216,11 @@ async fn exercise_shared() {
     draw(&mut screen, &patch);
     s.presented(901, 3, 3, false);
     json_event(&mut ws, "nativePresented");
-    flush(&mut login.commands, &mut input, &["sharedRelease", "ack"]).await;
+    if pipeline {
+        flush(&mut login.commands, &mut input, &["ack"]).await;
+    } else {
+        flush(&mut login.commands, &mut input, &["sharedRelease", "ack"]).await;
+    }
 
     let mut corrupt = notice(&mut out).await;
     let ipc::Packet::Event(ref mut event) = corrupt else {

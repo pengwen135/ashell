@@ -168,3 +168,90 @@ func TestSharedIPCValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestSharedPipelineFencesAndRuns(t *testing.T) {
+	s := newSession(connect{})
+	defer s.cancel()
+	d := &s.screen
+	d.pipeline = true
+	const w, h = 257, 201
+	if !d.reset(w, h) {
+		t.Fatal("reset")
+	}
+	src := make([]byte, w*h*4)
+	dst := make([]byte, len(src))
+	d.shared = &surface{id: 7, data: dst, unmap: func() {}}
+	dev := &recordedInput{}
+	release := func(seq, epoch uint32) {
+		t.Helper()
+		if !s.apply(dev, command{Type: "sharedRelease", ID: 7, Seq: seq, Epoch: epoch}) {
+			t.Fatal("release")
+		}
+	}
+	send := func(seq, base uint32) {
+		t.Helper()
+		if !s.publishPixels(src, w*4) {
+			t.Fatal("capture")
+		}
+		if seq == 0 {
+			if len(s.out) != 0 {
+				t.Fatal("exceeded credit")
+			}
+			return
+		}
+		var msg struct {
+			Payload struct {
+				Seq, Base uint32
+				Merged    *uint64
+				Parts     [][6]int
+			}
+		}
+		if len(s.out) != 1 || json.Unmarshal((<-s.out).event, &msg) != nil ||
+			msg.Payload.Seq != seq || msg.Payload.Base != base || msg.Payload.Merged == nil || *msg.Payload.Merged != d.merged {
+			t.Fatal("bad descriptor", msg)
+		}
+		if seq == 2 && (len(msg.Payload.Parts) != 1 || msg.Payload.Parts[0] != [6]int{0, 0, w, 128, 0, w * 4}) {
+			t.Fatal("unmerged horizontal run", msg)
+		}
+	}
+	d.mark(0, 0, w, h)
+	send(1, 0)
+	src[0] = 13
+	d.paint(0, 0, 1, 1, true)
+	d.paint(128, 0, 1, 1, false)
+	d.paint(256, 0, 1, 1, true)
+	if d.merged != 1 {
+		t.Fatal("paint count", d.merged)
+	}
+	release(1, 2)
+	send(0, 0)
+	if dst[0] != 0 {
+		t.Fatal("leased bytes overwritten")
+	}
+	release(1, 1)
+	send(2, 1)
+	if dst[0] != 13 || d.enabled || d.base != 0 {
+		t.Fatal("speculative input")
+	}
+	release(2, 1)
+	d.mark(1, 1, 1, 1)
+	d.ack(2)
+	send(0, 0)
+	if d.enabled || d.pending != 1 || d.ahead != 2 {
+		t.Fatal("out of order ACK")
+	}
+	d.ack(1)
+	if !d.enabled || d.pending != 2 || d.base != 1 {
+		t.Fatal("promotion")
+	}
+	send(3, 2)
+	d.refresh()
+	d.ack(2)
+	d.ack(3)
+	send(0, 0)
+	release(3, 1)
+	send(4, 0)
+	if d.enabled || d.epoch != 2 || d.ahead != 0 {
+		t.Fatal("stale ACK after rebase")
+	}
+}

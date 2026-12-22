@@ -17,7 +17,7 @@ struct Fixture {
     incoming: PathBuf,
     out: PathBuf,
     _ws: mpsc::Receiver<Output>,
-    _helper: mpsc::Receiver<Value>,
+    _helper: crate::service::rdp::commands::Receiver,
     _root: tempfile::TempDir,
 }
 
@@ -33,7 +33,7 @@ impl Fixture {
         // fixture root. Never canonicalize a supplied save destination.
         #[cfg(target_os = "macos")]
         let incoming = incoming.canonicalize().unwrap();
-        let (commands, helper) = mpsc::channel(16);
+        let (commands, helper) = crate::service::rdp::commands::channel(16);
         let (tx, ws) = mpsc::channel(16);
         let session = Arc::new(Session {
             sid,

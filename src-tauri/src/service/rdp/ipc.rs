@@ -7,11 +7,43 @@ use std::{io, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     process::{Child, Command},
-    sync::mpsc,
     time::timeout,
 };
 
 const MAX_FRAME: usize = 72 * 1024 * 1024;
+
+// Offline feature discovery for old installations. The ready message must
+// independently echo the marker before we send any new IPC command.
+pub(super) const PASTE_V1: &str = "ashell-cliprdr-paste-v1";
+pub(super) fn supports_paste(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut file = file.take(64 * 1024 * 1024);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut kept = 0;
+    loop {
+        let Ok(n) = file.read(&mut buf[kept..]) else {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+        let end = kept + n;
+        if buf[..end]
+            .windows(PASTE_V1.len())
+            .any(|part| part == PASTE_V1.as_bytes())
+        {
+            return true;
+        }
+        kept = end.min(PASTE_V1.len() - 1);
+        buf.copy_within(end - kept..end, 0);
+    }
+}
 
 fn unavailable() -> AppError {
     AppError::User("RDP_HELPER_UNAVAILABLE: ashell-rdp is not installed or executable".into())
@@ -296,6 +328,8 @@ pub(super) fn spawn(
         // Private opt-in. Old helpers ignore the environment variable and
         // would reject any new connect field or command.
         .env("ASHELL_RDP_CURSOR", "1")
+        .env("ASHELL_RDP_PIPELINE", "1")
+        .env("ASHELL_RDP_QUEUE_METRICS", "1")
         .env("ASHELL_RDP_SCRATCH", scratch.path())
         .current_dir(path.parent().unwrap())
         .stdin(Stdio::piped())
@@ -465,7 +499,7 @@ pub(super) async fn write(out: &mut (impl AsyncWrite + Unpin), message: Value) -
 pub(super) async fn supervise(
     session: Arc<Session>,
     helper: Helper,
-    mut commands: mpsc::Receiver<Value>,
+    mut commands: crate::service::rdp::commands::Receiver,
     connect: Value,
 ) {
     let Helper {
@@ -509,8 +543,9 @@ pub(super) async fn supervise(
                 break;
             }
         }
-        let state = session.lock();
+        let mut state = session.lock();
         if !state.closed {
+            session.paste_pipe_closed(&mut state);
             session.emit(
                 &state,
                 "error",
@@ -532,6 +567,9 @@ pub(super) async fn supervise(
         let mapped = session.lock().mapping.bound();
         let mut commands = super::file_clipboard::Writer::new(&session, &mut commands);
         while let Some(command) = commands.recv().await {
+            if !session.paste_write_allowed(&command) {
+                continue;
+            }
             #[cfg(feature = "desktop")]
             if mapped {
                 connected = false;
@@ -560,6 +598,7 @@ pub(super) async fn supervise(
         _ = read_loop => {}
         _ = write_loop => {}
         _ = session.expire_detached() => {}
+        _ = session.paste_timer() => {}
         _ = session.handover_timer() => {}
         _ = session.file_notices() => {}
     }

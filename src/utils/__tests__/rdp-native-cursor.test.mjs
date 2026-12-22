@@ -125,6 +125,9 @@ test("first layout stays legacy and pointer-only revisions coalesce without swit
   slow.resolve(true)
   await tick()
   await frame()
+  assert.equal(layouts.length,before+1)
+  pane.feedback(feedback(before+1))
+  await tick()
   assert.equal(layouts.length,before+2)
   assert.deepEqual(layouts.at(-1).pointer,{epoch:7,x:39,y:3})
   await place()
@@ -231,7 +234,8 @@ async function screen(binding,first=true,nextLayout=()=>true,render=async()=>{})
   let time=0
   const instance={},acks=[]
   const props={visible:true,active:true,relay:false,obstructed:false,link:"socketOpen"}
-  const layouts=[], sent=[], attributes=new Set(), watchers=[]
+  const layouts=[], sent=[], messages=[], attributes=new Set(), watchers=[]
+  let hit=rect
   const picture={
     getBoundingClientRect:()=>({...rect,left:rect.x,top:rect.y}),
     toggleAttribute(name,value){if(value) attributes.add(name); else attributes.delete(name)},
@@ -247,7 +251,7 @@ async function screen(binding,first=true,nextLayout=()=>true,render=async()=>{})
     defineExpose(exposed){instance.$={exposed}},
     useI18n:()=>({t:k=>k}),ref:value=>({value}),computed:get=>({get value(){return get()}}),
     nextTick:fn=>Promise.resolve().then(fn),watch(get,notify){if(typeof get==="function")watchers.push({get,notify})},onMounted(){},onBeforeUnmount(){},
-    nativeRect:()=>rect,
+    nativeRect:()=>hit,
     nativePoint:(element,w,h,client)=>doc.hasFocus() && doc.elementFromPoint()===element ?
       protocol.position(element.getBoundingClientRect(),w,h,client.x,client.y,false):undefined,
     core:{invoke:async(command,args)=>{
@@ -257,20 +261,23 @@ async function screen(binding,first=true,nextLayout=()=>true,render=async()=>{})
       return layouts.length===1 ? first : nextLayout(args.layout)
     }},
   }
+  const gestures=[]
   instance.$emit=(name,type,payload)=>{
+    if(["copying","remoteMenu","paste"].includes(name)) gestures.push(name)
     if(name!=="send")return
     sent.push(type)
+    messages.push([type,payload])
     if(type==="ack")acks.push(payload.seq)
   }
   const ui=new Function(...Object.keys(imports),stripTypeScriptTypes(setup)+
-    ";return {sampleRate,diagnostics,statusText,reasons,place,canvas,viewport,vw,vh,reset,accept,backend,nativePresented,nativeCursor,nativeFallback,blurPicture,trackPointer,retireNative,refresh}")(...Object.values(imports))
+    ";return {lostCapture,scheduleResize,pointer,key,paste,input,snapshot,sampleRate,diagnostics,statusText,reasons,place,canvas,viewport,vw,vh,reset,accept,backend,nativePresented,nativeCursor,nativeFallback,blurPicture,trackPointer,retireNative,refresh}")(...Object.values(imports))
   ui.canvas.value=picture
   ui.viewport.value={}
   ui.vw.value=320
   ui.vh.value=240
   ui.reset(640,480,true,binding)
   await tick()
-  return {...ui,props,layouts,sent,acks,instance,doc,advance:ms=>{time+=ms;ui.sampleRate()},hidden:()=>attributes.has("data-native-pointer"),
+  return {...ui,props,layouts,sent,messages,acks,instance,doc,gestures,setHit:value=>{hit=value},advance:ms=>{time+=ms;ui.sampleRate()},hidden:()=>attributes.has("data-native-pointer"),
     focus(active){
       const before=watchers.map(w=>w.get())
       props.active=active
@@ -311,6 +318,98 @@ for(const backend of backends) test(backend+" requires the exact v1 full-frame o
   assert.equal(ui.hidden(),false)
   assert.equal(ui.layouts.length,2)
   assert.deepEqual(ui.sent,[])
+})
+
+test("only validated native completions contribute perf and a covered pane promotes once on recovery",async t=>{
+  clock(t)
+  const ui=await screen(owner)
+  ui.nativePresented({...full,perf:{queueMs:2,drawMs:1,merged:3,rttMs:13,secret:"private"}},owner)
+  ui.nativePresented({...full,perf:{rttMs:800}},owner)
+  ui.nativePresented({...full,seq:2,perf:{drawMs:99}},guest)
+  assert.deepEqual(ui.snapshot().local.native,{queueMs:2,drawMs:1,merged:3})
+  assert.deepEqual(ui.snapshot().remote,{rttMs:13})
+  ui.setHit(null)
+  await ui.place()
+  await ui.place()
+  assert.equal(ui.diagnostics.value.picture,"nativePaused")
+  assert.deepEqual(ui.sent,[])
+  await ui.accept(canvasFrame(8,2))
+  await ui.accept(canvasFrame(8,3,2))
+  assert.deepEqual(ui.acks,[2])
+  ui.setHit(rect)
+  await ui.place()
+  await ui.place()
+  ui.nativePresented({...full,epoch:9,seq:4},owner)
+  assert.equal(ui.diagnostics.value.picture,"pictureReady")
+  assert.deepEqual(ui.sent,["ack"])
+  assert.deepEqual(ui.snapshot().local.native,{})
+})
+
+test("movement drains before buttons, wheel and keys, and Ctrl+V never sends a stale remote V",async t=>{
+  clock(t)
+  const ui=await screen(undefined)
+  await ui.accept(canvasFrame(1,1))
+  ui.canvas.value.setPointerCapture=()=>{}
+  ui.input.value=ui.doc.activeElement={focus(){}}
+  const pointer=(type,x,other={})=>ui.pointer({type,clientX:x,clientY:25,button:0,pointerId:1,preventDefault(){},...other})
+  pointer("pointermove",20)
+  pointer("pointermove",21)
+  pointer("pointerdown",22)
+  pointer("pointermove",23)
+  pointer("wheel",24,{deltaY:-1,deltaX:0})
+  pointer("pointermove",25)
+  pointer("pointerup",26)
+  pointer("pointermove",27)
+  const key=(type,code)=>ui.key({type,code,key:code,ctrlKey:true,isTrusted:true,preventDefault(){}})
+  key("keydown","ControlLeft")
+  ui.props.pasteText=true
+  key("keydown","KeyV")
+  key("keyup","KeyV")
+  key("keyup","ControlLeft")
+  assert.deepEqual(ui.messages.filter(([type])=>type==="mouse").map(([,p])=>[p.x,p.flags]),[
+    [20,0x800],[22,0x800],[24,0x9000],[26,0x800],[28,0x278],[30,0x800],[32,0x1000],[34,0x800],
+  ])
+  assert.deepEqual(ui.messages.slice(-2).map(([type,p])=>[type,p.down]),[["key",true],["key",false]])
+  assert.equal(ui.snapshot().local.input.count,10)
+  assert.equal(ui.snapshot().local.userDispatch.count,2)
+  for(const mode of [{pasteText:false,remotePaste:false},{pasteText:true,remotePaste:true},{pasteText:true,remotePaste:()=>true}]){
+    Object.assign(ui.props,mode)
+    key("keydown","ControlLeft")
+    key("keydown","KeyV")
+    key("keyup","KeyV")
+    key("keyup","ControlLeft")
+    assert.deepEqual(ui.messages.slice(-4).map(([,p])=>[p.scanCode,p.down]),[[29,true],[47,true],[47,false],[29,false]])
+  }
+})
+
+test("copy, cut and context menus route the next Ctrl+V remotely even without a notification",async t=>{
+  clock(t)
+  const ui=await screen(undefined)
+  await ui.accept(canvasFrame(1,1))
+  ui.canvas.value.setPointerCapture=()=>{}
+  ui.input.value=ui.doc.activeElement={focus(){}}
+  ui.props.pasteText=true
+  ui.props.remotePaste=()=>ui.gestures.length>0
+  const tap=(code,ctrlKey=true,shiftKey=false)=>{
+    for(const type of ["keydown","keyup"])
+      ui.key({code,key:code,type,ctrlKey,shiftKey,isTrusted:true,preventDefault(){}})
+  }
+  for(const code of ["KeyC","KeyX","Insert","ContextMenu","F10","rightClick"]){
+    ui.gestures.length=0
+    const copy=["KeyC","KeyX","Insert"].includes(code)
+    if(code==="rightClick"){
+      for(const type of ["pointerdown","pointerup"])
+        ui.pointer({type,button:2,buttons:type==="pointerdown"?2:0,pointerId:7,
+          clientX:40,clientY:30,isTrusted:true,preventDefault(){}})
+    }else{
+      tap(code,copy,code==="F10")
+      assert.deepEqual(ui.messages.slice(-2).map(([,p])=>p),[protocol.scan(code,true),protocol.scan(code,false)])
+    }
+    tap("KeyV")
+    ui.paste({isTrusted:true,get clipboardData(){assert.fail("local paste")}})
+    assert.deepEqual(ui.gestures,[copy?"copying":"remoteMenu"])
+    assert.deepEqual(ui.messages.slice(-2).map(([,p])=>[p.scanCode,p.down]),[[47,true],[47,false]])
+  }
 })
 
 test("unknown identifiers stay out of path labels and cannot inherit a known cursor",async t=>{
@@ -441,7 +540,7 @@ test("a visible split pane resumes only the latest valid native offer with fresh
   }
 })
 
-test("handover reverts to legacy layout and canvas fallback keeps its usual refresh and ACK",async t=>{
+test("handover reverts to legacy layout and acknowledges the backend refresh once",async t=>{
   const {frame}=clock(t)
   const ui=await screen(owner)
   ui.nativePresented({...full,backend:"Metal"},owner)
@@ -469,7 +568,7 @@ test("handover reverts to legacy layout and canvas fallback keeps its usual refr
   await tick()
   ui.nativeCursor(current,guest)
   assert.equal(ui.hidden(),false)
-  assert.deepEqual(ui.sent,["refresh"])
+  assert.deepEqual(ui.sent,[])
   const pixels=new Uint32Array(12+640*480)
   pixels.set([1,8,2,0,1,1,0,0,640,480,0,640*480*4])
   await ui.accept(pixels.buffer)
@@ -477,7 +576,7 @@ test("handover reverts to legacy layout and canvas fallback keeps its usual refr
   ui.nativeCursor(current,guest)
   assert.equal(ui.backend.value,"Canvas 2D")
   assert.equal(ui.hidden(),false)
-  assert.deepEqual(ui.sent,["refresh","ack"])
+  assert.deepEqual(ui.sent,["ack"])
 })
 
 test("deltas arriving before the first invoke resolves preserve only a continuous backend",async t=>{
@@ -617,7 +716,7 @@ test("native FPS counts only accepted GPU completions and freezes the prior path
   assert.equal(ui.diagnostics.value.path,"Native wgpu · DX12")
   assert.equal(ui.diagnostics.value.fps,1.6)
   assert.deepEqual(ui.reasons.value,[])
-  assert.deepEqual(ui.sent,["refresh","ack"])
+  assert.deepEqual(ui.sent,["ack"])
   ui.props.obstructed=false
   await ui.place()
   assert.equal(ui.diagnostics.value.picture,"pictureRecovering")
@@ -636,7 +735,7 @@ test("native fallback diagnostics are local and handover never reports a hardwar
     ui.nativeFallback(detail)
     await tick()
     assert.deepEqual(ui.reasons.value,key?["rdp."+key]:[])
-    assert.deepEqual(ui.sent,["refresh"])
+    assert.deepEqual(ui.sent,[])
     assert.equal(ui.diagnostics.value.picture,"pictureRecovering")
   }
 })
@@ -725,4 +824,120 @@ test("canvas publishes count once, ACK, duplicate frames and stale native events
   assert.deepEqual(ui.sent,["ack","ack","refresh"])
   ui.reset()
   assert.equal(ui.diagnostics.value.path,"")
+})
+
+test("button chords, immediate drag dispatch and loss of capture keep exact order",async t=>{
+  clock(t)
+  const ui=await screen(undefined)
+  await ui.accept(canvasFrame(1,1))
+  ui.canvas.value.setPointerCapture=()=>{}
+  ui.input.value=ui.doc.activeElement={focus(){}}
+  const mouse=(buttons,type="pointermove")=>ui.pointer({type,clientX:40,clientY:30,button:0,buttons,pointerId:4,preventDefault(){}})
+  mouse(1,"pointerdown")
+  for(let i=0;i<120;i++) mouse(1)
+  assert.equal(ui.messages.filter(([,p])=>p.flags===0x800).length,120)
+  assert.equal(ui.snapshot().local.moveDispatch.count,120)
+  assert.equal(ui.snapshot().local.moveWait.count,120)
+  for(const mask of [3,7,5,4]) mouse(mask)
+  ui.lostCapture({pointerId:9})
+  ui.lostCapture({pointerId:4})
+  ui.lostCapture({pointerId:4})
+  assert.deepEqual(ui.messages.slice(-5).map(([type,p])=>p.flags??type),[0xa000,0xc000,0x2000,0x1000,"releaseAll"])
+})
+
+test("fit waits for Vue during fractional resize, but a real overlay detaches immediately",async t=>{
+  clock(t)
+  const ui=await screen(owner)
+  ui.nativePresented(full,owner)
+  ui.viewport.value.getBoundingClientRect=()=>({width:307.2,height:240})
+  ui.setHit(undefined)
+  const pending=ui.place()
+  ui.setHit({...rect,width:307.2})
+  await pending
+  assert.equal(ui.vw.value,307.2)
+  assert.equal(ui.layouts.at(-1).width,307.2)
+  assert.equal(ui.diagnostics.value.picture,"pictureReady")
+  ui.setHit(null)
+  const detached=ui.place()
+  assert.equal(ui.diagnostics.value.picture,"nativePaused")
+  await ui.accept(canvasFrame(8,2))
+  await detached
+  await tick()
+  assert.deepEqual(ui.sent,["ack"])
+})
+
+test("a complete frame arriving before bind failure is preserved without another refresh",async t=>{
+  clock(t)
+  const bind=Promise.withResolvers()
+  const ui=await screen(owner,bind.promise)
+  await ui.accept(canvasFrame(1,1))
+  bind.resolve(false)
+  await tick()
+  assert.deepEqual(ui.sent,["ack"])
+})
+
+test("unbound native failure requests one canvas frame",async t=>{
+  clock(t)
+  const ui=await screen(owner,false)
+  await ui.place()
+  assert.deepEqual(ui.sent,["refresh"])
+  await ui.accept(canvasFrame(1,1))
+  assert.deepEqual(ui.sent,["refresh","ack"])
+})
+
+test("slow GPU drops stale feedback and sends the last queued hit",async t=>{
+  const {frame,expire}=clock(t)
+  const {pane,pointer,layouts,hidden,place}=surface()
+  await place()
+  pointer.negotiate(7,1)
+  pointer.move(1,2)
+  await frame()
+  pane.feedback(feedback(2))
+  pointer.move(3,4)
+  await tick()
+  pointer.move(5,6)
+  await expire()
+  pane.feedback(feedback(3))
+  assert.deepEqual(hidden,[true,false])
+  assert.deepEqual(layouts.at(-1).pointer,{epoch:7,x:5,y:6})
+  pane.feedback(feedback(4))
+  assert.deepEqual(hidden,[true,false,true])
+})
+
+test("geometry preserves committed epoch, resize refusal is deduplicated and stale ACKs cannot restore it",async t=>{
+  const {expire}=clock(t)
+  const ui=await screen(owner)
+  ui.nativePresented(full,owner)
+  ui.setHit({...rect,width:310})
+  await ui.place()
+  ui.nativePresented({...full,seq:2,full:false},owner)
+  assert.equal(ui.diagnostics.value.picture,"pictureReady")
+  ui.props.dynamic=true
+  for(let i=0;i<3;i++){ui.scheduleResize();await expire()}
+  assert.deepEqual(ui.sent,["resize"])
+  ui.vw.value=350
+  ui.scheduleResize()
+  await expire()
+  assert.deepEqual(ui.sent,["resize","resize"])
+  ui.refresh()
+  ui.nativePresented({...full,seq:3,full:false},owner)
+  assert.equal(ui.diagnostics.value.picture,"pictureRecovering")
+})
+
+test("web and clipped Canvas suspend on real overlays and refresh once on removal",async t=>{
+  clock(t)
+  for(const hit of [undefined,rect]){
+    const ui=await screen(undefined)
+    await ui.accept(canvasFrame(1,1))
+    ui.setHit(null)
+    await ui.place()
+    await ui.accept(canvasFrame(1,2,1))
+    assert.deepEqual(ui.acks,[1])
+    ui.setHit(hit)
+    await ui.place()
+    await ui.place()
+    assert.deepEqual(ui.sent,["ack","refresh"])
+    await ui.accept(canvasFrame(2,3))
+    assert.deepEqual(ui.acks,[1,3])
+  }
 })

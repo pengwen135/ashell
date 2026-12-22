@@ -9,7 +9,7 @@ import {fileURLToPath} from "node:url"
 // One offline compilation per run. The two live peers share only executable files.
 export function buildPeers(base){
   const build=fileURLToPath(new URL("../test-rdp-ui-loopback/build.py",import.meta.url))
-  execFileSync("python",["-I","-B",build,base],{windowsHide:true,stdio:"ignore"})
+  execFileSync("python",["-I","-B",build,base,"--repaint"],{windowsHide:true,stdio:"ignore"})
   return join(base,"bin")
 }
 
@@ -41,6 +41,7 @@ export async function startPeer(bin,cwd){
   child.stdin.on("error",()=>{})
   child.stdin.end(secret)
   const events=new Set()
+  const paints=[]
   let timer
   try{
     const port=await new Promise((resolve,reject)=>{
@@ -49,10 +50,11 @@ export async function startPeer(bin,cwd){
       createInterface({input:child.stdout}).on("line",line=>{
         if(/^PORT \d+$/.test(line))resolve(Number(line.slice(5)))
         if(["NLA","CONNECTED","PAINT","EXIT"].includes(line))events.add(line)
+        if(/^REPAINT [12]$/.test(line)) paints.push(Number(line.at(-1)))
         if(/^(FAIL |OPEN_|[A-Z]+_FAILED)/.test(line))events.add("FAILED")
       })
     })
-    return {port,events,cert,done,close,helper:join(bin,"ashell-rdp.exe"),
+    return {port,events,paints,cert,done,close,helper:join(bin,"ashell-rdp.exe"),
       async login(fill){
         try{await fill(secret)}finally{secret=""}
       }}

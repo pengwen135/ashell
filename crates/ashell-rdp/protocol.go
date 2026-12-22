@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -33,6 +34,9 @@ type connect struct {
 	Mapping                                     *mappingGrant
 }
 type command struct {
+	fence                                uint64
+	queued                               time.Time
+	move                                 *pointerMove // internal queue cell, never read from the wire
 	ID, Handle                           uint64
 	Epoch, Slot                          uint32
 	Type                                 string
@@ -223,6 +227,10 @@ func parseCommand(data []byte) (command, error) {
 		keys = map[string]any{"x": &c.X, "y": &c.Y, "flags": &c.Flags}
 	case "key":
 		keys = map[string]any{"scanCode": &c.ScanCode, "extended": &c.Extended, "down": &c.Down}
+	case "textPaste":
+		keys = map[string]any{"id": &c.ID, "text": &c.Text}
+	case "textPasteCommit", "textReset":
+		keys = map[string]any{"id": &c.ID}
 	case "text", "clipboard":
 		keys = map[string]any{"text": &c.Text}
 	default:
@@ -265,6 +273,14 @@ func parseCommand(data []byte) (command, error) {
 		}
 	case "text":
 		if len(c.Text) > 4096 {
+			return c, invalid
+		}
+	case "textReset":
+		if c.ID == 0 {
+			return c, invalid
+		}
+	case "textPaste", "textPasteCommit":
+		if c.ID == 0 || c.ID > 0xffffffff || (typ == "textPaste" && (len(c.Text) == 0 || len(c.Text) > maxClipboard)) {
 			return c, invalid
 		}
 	case "clipboard":

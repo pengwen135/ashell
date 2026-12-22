@@ -77,7 +77,9 @@ export class NativeCursor {
 
   move(x: number, y: number) {
     this.client = { x, y }
-    if (this.epoch) this.schedule()
+    // IPC acceptance can precede the GPU fence by many input events.
+    // Keep that revision current until both halves of its receipt arrive.
+    if (this.epoch && this.frame === undefined) this.flush()
   }
 
   leave() {
@@ -101,14 +103,17 @@ export class NativeCursor {
   }
 
   private flush() {
-    if (this.busy) { this.dirty = true; return }
+    if (this.busy || (this.receipt && (!this.receipt.accepted || this.receipt.hide === undefined))) {
+      this.dirty = true
+      return
+    }
+    this.dirty = false
     this.busy = true
     void this.submit().finally(() => {
       this.busy = false
       if (!this.dirty) return
       this.dirty = false
-      if (this.client) this.schedule()
-      else this.flush()
+      this.flush()
     })
   }
 
@@ -121,7 +126,13 @@ export class NativeCursor {
     // Preserve a confirmed native cursor across moves. Bound the time it can
     // stay hidden without fresh confirmation, even under continuous motion.
     else if (this.timeout === undefined) {
-      this.timeout = window.setTimeout(() => this.leave(), 1000)
+      this.timeout = window.setTimeout(() => {
+        this.receipt = undefined
+        this.showLocal()
+        // Never lose the last movement queued behind a slow GPU fence.
+        if (this.dirty) this.flush()
+        else this.leave()
+      }, 16)
     }
     return { cursorVersion: 1, pointer: point ? { epoch: this.epoch, x: point.x, y: point.y } : null }
   }
@@ -146,11 +157,16 @@ export class NativeCursor {
   }
 
   private apply(receipt: Receipt) {
-    if (receipt.hide === false) return this.showLocal()
-    if (!receipt.accepted || receipt.hide !== true) return
+    if (!receipt.accepted || receipt.hide === undefined) return
+    if (receipt.hide === false) {
+      this.showLocal()
+      if (this.dirty) this.flush()
+      return
+    }
     if (!this.client || !this.host.hit(this.client)) return this.leave()
     this.cancelTimeout()
     if (!this.hidden) this.host.hideLocal(true)
     this.hidden = true
+    if (this.dirty) this.flush()
   }
 }

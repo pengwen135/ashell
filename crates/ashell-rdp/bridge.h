@@ -27,6 +27,7 @@ int ash_drive_listen(ash_session* s);
 int ash_drive_warning(ash_session* s);
 void ash_drive_file_limit(ash_session* s, uint32_t limit);
 void ash_drive_mode(ash_session* s, uint32_t mode);
+void ash_wake(ash_session* s);
 int ash_poll(ash_session* s);
 enum { ASH_UNKNOWN, ASH_NEGOTIATING, ASH_ALLOWED, ASH_DENIED };
 typedef struct { int drive, clip, display; } ash_capabilities;
@@ -69,5 +70,8 @@ int ash_key(ash_session* s, int code, int extended, int down);
 int ash_text(ash_session* s, const uint16_t* text, size_t length);
 int ash_mouse(ash_session* s, int x, int y, int flags);
 int ash_layout(ash_session* s, int width, int height);
+void ash_reset_text(ash_session* s);
+int ash_paste_begin(ash_session* s, const uint8_t* data, size_t length);
+int ash_paste_status(ash_session* s, int action);
 int ash_clipboard(ash_session* s, const uint8_t* data, size_t length);
 #endif

@@ -3,10 +3,11 @@ import assert from "node:assert/strict"
 import {readFileSync} from "node:fs"
 import {verify} from "./verify.mjs"
 
-const {lines,events,right,exit,options,cleaned}=JSON.parse(readFileSync(process.argv[2],"utf8"))
+const {lines,events,right,exit,options,cleaned,closeFailures}=JSON.parse(readFileSync(process.argv[2],"utf8"))
 const flags=process.argv.slice(3)
 // Legacy two-file traces predate the cleanup field. Strict cursor replay requires it.
 if(cleaned!==undefined || options?.requireCursor)assert.equal(cleaned,true,"session cleanup not confirmed")
+if(closeFailures!==undefined)assert.equal(closeFailures,0,"peer shutdown not confirmed")
 assert.ok(flags.every(flag=>flag==="--require-cursor"),"unexpected replay option")
 if(flags.includes("--require-cursor")){
   assert.equal(options?.requireCursor,true,"cursor evidence required")
@@ -50,11 +51,44 @@ if(collision){
   reject("same epoch and sequence on wrong peer","JS 1 96 "+pair,["JS 1 90 "+pair],/wrong window/)
 }
 reject("relogin","LOGIN 2",["LOGIN 2","LOGIN 2"],/login count/)
+for(const who of [1,2])
+  reject("main window session "+who+" error","LOGIN 2",["LOGIN 2","JS 1 92 "+who+" 0"],/unexpected RDP session error/)
+reject("guest window session error","LOGIN 2",["LOGIN 2","JS 2 92 1 0"],/unexpected RDP session error/)
+const resizeStage=lines.slice(stage(7)+1,stage(8))
+const retained=resizeStage.find(s=>/^JS 1 87 [1-9]\d{3,} /.test(s))
+if(retained){
+  const geometry=resizeStage.find(s=>s.startsWith("RESIZE "))
+  assert.ok(geometry,"retained geometry evidence")
+  reject("duplicate retained resize",geometry,[geometry,geometry],/repeated pane geometry/)
+  reject("retained resize refresh",retained,[retained,"JS 1 57 1 0"],/pure geometry sent a refresh/)
+  const detachRefresh=lines.slice(stage(9)+1,stage(10)).find(s=>s==="REFRESH 1")
+  assert.ok(detachRefresh,"bound detach refresh evidence")
+  const copy=lines.slice()
+  copy.splice(stage(9)+1,0,detachRefresh)
+  assert.throws(()=>check(copy),/bound detach must refresh exactly once/)
+  if(options.requireCurrentTrace){
+    const canvas=lines.slice(stage(9)+1,stage(10)).find(s=>s.startsWith("JS 1 58 "))
+    const seq=canvas.split(" ").at(-1)
+    reject("missing bound-detach receipt",canvas,[],/missing first canvas receipt/)
+    reject("missing full bound-detach evidence","JS 1 59 "+seq+" 1",[],/missing full bound-detach/)
+    assert.throws(()=>check(lines.filter(s=>!s.startsWith("JS 1 87 "))),/stable geometry evidence required/)
+  }
+}
 if(lines.includes("JS 2 84 0 1")){
   assert.throws(()=>check(lines,{...options,requireNative:true}),/nativeWindow=true required/)
   console.log("Rejected canvas when native required")
 }else{
   const firstSeq=lines.find(s=>s.startsWith("JS 2 68 ")).split(" ")[3]
+  if(retained){
+    const returned=lines.indexOf("JS 1 61 1 1")
+    const firstBack=frames.find(f=>f.peer==="1" && f.win==="1" && f.index>returned)
+    assert.ok(firstBack,"missing first returned frame")
+    const picture="PICTURE "+firstBack.id+" "+firstBack.epoch+" "+firstBack.seq
+    reject("old returned pixels",picture+" 1",[picture+" 0"],/returned first picture/)
+    if(options.requireCurrentTrace){
+      reject("missing guest native gate",lines.find(s=>s.startsWith("JS 2 69 ")),[],/guest preview\/native gate/)
+    }
+  }
   const frame=frames.find(f=>f.peer==="1" && f.win==="2" && f.seq===firstSeq)
   assert.ok(frame,"missing guest presentation before wrong-view probe")
   const {id:guest,epoch,seq}=frame

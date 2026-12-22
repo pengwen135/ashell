@@ -82,7 +82,19 @@ mod probe {
     }
     #[tauri::command]
     async fn resize_probe(window: WebviewWindow) -> Result<(),()> {
+        if window.label() != "main" { return Err(()); }
         window.set_size(tauri::LogicalSize::new(860.,600.)).map_err(|_|())
+    }
+    #[tauri::command]
+    fn repaint_probe(window: WebviewWindow, second: bool, serial: u8) -> Result<(),()> {
+        let peer = match (window_number(window.label()), second, serial) {
+            (1, true, 1 | 2) => "right",
+            (2, false, 1) => "left",
+            _ => return Err(()),
+        };
+        std::fs::OpenOptions::new().write(true).create_new(true)
+            .open(data().join(peer).join(format!("repaint-{serial}"))).map_err(|_| ())?;
+        Ok(())
     }
     #[tauri::command]
     fn marker(window: WebviewWindow, code: u32, a: u32, b: u32) {
@@ -114,7 +126,7 @@ mod probe {
         tauri::Builder::default()
             .on_page_load(|w,_| println!("T PAGE {}",u8::from(w.label()=="main")))
             .manage(credentials)
-            .invoke_handler(tauri::generate_handler![super::get_api_info,fixture,matches_peer,guest,resize_probe,marker,finish,probe_state,
+            .invoke_handler(tauri::generate_handler![super::get_api_info,fixture,matches_peer,guest,resize_probe,repaint_probe,marker,finish,probe_state,
                 service::rdp::native::rdp_native_layout,service::rdp::native::rdp_native_detach])
             .on_window_event(|w,e| {
                 service::rdp::native::window_event(w.label(),e);

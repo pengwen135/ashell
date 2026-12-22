@@ -7,7 +7,7 @@ import { rdp, streamUrl, type RdpControl, type RdpCapabilities } from "@/api/rdp
 import { capabilityReason, type ControlLink } from "@/utils/rdpDiagnostics"
 import { isWeb } from "@/utils/platform"
 import { copyText, pasteText } from "@/utils/clipboard"
-import { defaultProfile, validSize, rdpEnvelope, attachTicket, readEvent, sharingRequest, textGrant } from "@/utils/rdp"
+import { validPaste, expectedHost, sameHost, sharingKeys, preferenceKey, readPreferences, savePreferences, type SharingPreferences, defaultProfile, validSize, rdpEnvelope, attachTicket, readEvent, sharingRequest, textGrant } from "@/utils/rdp"
 import { openRdpWindow, pairRdpWindow, rdpRendezvous } from "@/utils/newWindow"
 import type { Host, TerminalTab } from "@/types"
 import RdpScreen from "./RdpScreen.vue"
@@ -44,6 +44,52 @@ const fileState = shallowRef<FileClipboardState>({ stage: "idle" })
 const updating = ref(false)
 const profile = ref(defaultProfile())
 const password = ref("")
+const changeOptions = ref(false)
+const needPassword = ref(false)
+const loadingOptions = ref(false)
+const optionsEdited = ref(false)
+let requireRetype = false
+let loadedPreferences: SharingPreferences
+let loadedHost: Host | undefined
+let preferenceId: string | undefined
+let preferencesRevision = 0
+function preferencesChanged() {
+  const latest = readPreferences(preferenceId)
+  return sharingKeys.some(k => latest[k] !== loadedPreferences[k])
+}
+async function loadOptions(saved: Host) {
+  const revision = ++preferencesRevision
+  loadingOptions.value = true
+  const snapshot = { ...saved, rdp_profile: saved.rdp_profile && { ...saved.rdp_profile } }
+  const key = await preferenceKey(snapshot)
+  if (revision !== preferencesRevision || disposed || host.value?.id !== snapshot.id) return
+  preferenceId = key
+  optionsEdited.value = false
+  const prefs = readPreferences(key)
+  loadedPreferences = { ...prefs }
+  loadedHost = snapshot
+  const text = caps.value?.textClipboard === true && directional.value
+  toRemote.value = text && prefs.toRemote
+  fromRemote.value = text && prefs.fromRemote
+  fileGrants.value = {
+    toRemote: fileSupportV1.value.toRemote && prefs.fileToRemote,
+    fromRemote: fileSupportV1.value.fromRemote && prefs.fileFromRemote,
+  }
+  loadingOptions.value = false
+}
+function remember(changes: Partial<SharingPreferences>) {
+  if (!savePreferences(preferenceId, changes)) notice.value = t("rdp.preferencesFailed")
+  else loadedPreferences = { ...readPreferences(preferenceId) }
+}
+function promptPassword() {
+  teardown()
+  requireRetype = true
+  needPassword.value = true
+  changeOptions.value = false
+  phase.value = "credentials"
+  detail.value = t("rdp.auth")
+  if (host.value) void loadOptions(host.value)
+}
 const phase = ref("loading")
 const detail = ref("")
 const notice = ref("")
@@ -160,11 +206,19 @@ watch(phase, value => {
   emit("status", status)
 }, { immediate: true })
 
+let hostRevision = 0
 watch(() => hostStore.findHost(props.hostId), saved => {
+  hostRevision++
   if (saved && phase.value === "credentials" && saved !== host.value) {
+    if (!loadingOptions.value && loadedHost && sameHost(loadedHost, saved) && saved.has_password === loadedHost.has_password &&
+        JSON.stringify(saved.rdp_profile) === JSON.stringify(loadedHost.rdp_profile) &&
+        !preferencesChanged()) return
     password.value = ""
     if (saved.protocol !== "rdp") { fail(t("rdp.protocol")); return }
     host.value = saved
+    needPassword.value = requireRetype || saved.has_password !== true
+    drive.value = false
+    void loadOptions(saved)
     profile.value = { ...defaultProfile(), ...saved.rdp_profile }
     original.value = profile.value.scale === "original"
   }
@@ -179,11 +233,14 @@ function describe(error: unknown) {
   const code = String(error).match(/\bRDP_[A-Z0-9_]{1,64}\b/)?.[0] ?? ""
   if (code === "RDP_RUNTIME_UNAVAILABLE" || code === "RDP_HELPER_UNAVAILABLE" || code === "RDP_DISABLED")
     return t("rdp." + capabilityReason(code))
+  if (code === "RDP_HOST_CHANGED") return t("rdp.settingsChanged")
   if (/AUTH|PASSWORD|LOGON/.test(code)) return t("rdp.auth")
   if (/DENIED|DISABLED/.test(code)) return t("rdp.denied")
   return t("rdp.failed")
 }
 function clearBuffers() {
+  invalidateClip()
+  manualPaste.value = false
   mappingPeer.value = "unknown"
   resetFilePeer()
   driveConfirmed.value = false
@@ -231,6 +288,7 @@ function protectExchange(event: BeforeUnloadEvent) {
   event.returnValue = true
 }
 function teardown(remoteClosed = false) {
+  preferencesRevision++
   attempt++
   resuming = false
   resetMapping()
@@ -251,6 +309,8 @@ function teardown(remoteClosed = false) {
   socket = undefined
   link.value = "socketClosed"
   sid = ""
+  pasteId = 0
+  cancelPaste()
   generation = 1
   sessionDrive.value = drive.value = toRemote.value = fromRemote.value = false
   fileGrants.value = { toRemote: false, fromRemote: false }
@@ -281,7 +341,7 @@ function fail(message: string) {
 function canResume() { return phase.value === "detached" || resuming }
 function reopen() {
   if (phase.value === "detached") return resume()
-  if (phase.value === "closed") return reconnect()
+  if (phase.value === "closed" || phase.value === "error") return reconnect()
 }
 function reconnect() {
   if (phase.value === "detached") return resume()
@@ -315,16 +375,24 @@ async function restartSession(changeSharing: boolean) {
     caps.value = features
     if (!features.available) return fail(t("rdp." + capabilityReason(features.reason)))
     if (!features.renderers.some(value => /^canvas[ -]?2d$/i.test(value) || (!isWeb && value === "native-wgpu"))) return fail(t("rdp.noCanvas"))
+    await loadOptions(saved)
+    if (stamp !== attempt) return
+    if (saved.id !== props.hostId) return fail(t("rdp.protocol"))
+    needPassword.value = requireRetype || saved.has_password !== true
+    changeOptions.value = changeSharing
     phase.value = "credentials"
+    if (!changeSharing && !needPassword.value) await login()
   } catch (error) { if (stamp === attempt) fail(describe(error)) }
 }
 
 async function login() {
-  if (phase.value !== "credentials") return
+  if (phase.value !== "credentials" || loadingOptions.value) return
   if (mappingStage.value === "choosing" || mappingStage.value === "binding") return
+  if (requireRetype && !password.value) { detail.value = t("rdp.required"); return }
+  if (hostStore.savingHost) { detail.value = t("rdp.settingsChanged"); return }
   const mode = mappingStage.value === "selected" ? mappingMode.value : undefined
   if (mode && !canChooseMapping()) return
-  const target = props.hostId, revision = mappingRevision
+  const target = props.hostId, revision = mappingRevision, observedHost = hostRevision
   const current = () => revision === mappingRevision && target === props.hostId &&
     mode !== undefined && mappingMode.value === mode && mappingCaps.value[mode] === true &&
     host.value?.id === target && phase.value === "connecting" && mappingActive()
@@ -334,12 +402,38 @@ async function login() {
   phase.value = "connecting"
   detail.value = ""
   try {
+    const latest = await getHost(target)
+    if (stamp !== attempt || disposed) return
+    if (target !== props.hostId || latest.id !== target || latest.protocol !== "rdp" ||
+        Object.values(expectedHost(latest)).some(value => typeof value !== "string")) return fail(t("rdp.protocol"))
+    if (observedHost !== hostRevision || !loadedHost || !sameHost(loadedHost, latest) || latest.has_password !== loadedHost.has_password ||
+        JSON.stringify(latest.rdp_profile) !== JSON.stringify(loadedHost.rdp_profile) || hostStore.savingHost ||
+        preferencesChanged() || (mode && !current())) {
+      resetMapping()
+      password.value = ""
+      drive.value = false
+      host.value = latest
+      profile.value = { ...defaultProfile(), ...latest.rdp_profile }
+      original.value = profile.value.scale === "original"
+      needPassword.value = requireRetype || latest.has_password !== true
+      changeOptions.value = true
+      phase.value = "credentials"
+      detail.value = t("rdp.settingsChanged")
+      await loadOptions(latest)
+      return
+    }
     const requested = sharingRequest(directional.value, drive.value, toRemote.value, fromRemote.value, {
       toRemote: fileSupportV1.value.toRemote && fileGrants.value.toRemote,
       fromRemote: fileSupportV1.value.fromRemote && fileGrants.value.fromRemote,
     })
+    if (changeOptions.value || optionsEdited.value) remember({
+      ...(caps.value?.textClipboard === true && directional.value ? { toRemote: toRemote.value, fromRemote: fromRemote.value } : {}),
+      ...(fileSupportV1.value.toRemote ? { fileToRemote: fileGrants.value.toRemote } : {}),
+      ...(fileSupportV1.value.fromRemote ? { fileFromRemote: fileGrants.value.fromRemote } : {}),
+    })
     const pending = rdp.create({
       hostId: props.hostId, width, height, password: password.value || undefined,
+      ...(caps.value?.hostIdentityCheck === true ? { expectedHost: expectedHost(latest) } : {}),
       sharing: requested,
     })
     password.value = ""
@@ -370,9 +464,13 @@ async function login() {
     if (stamp !== attempt) return
     if (mode) resetMapping()
     if (String(error).includes("RDP_PASSWORD_REQUIRED")) {
+      requireRetype = true
+      needPassword.value = true
+      changeOptions.value = false
       phase.value = "credentials"
       detail.value = t("rdp.required")
-    } else fail(describe(error))
+    } else if (/RDP_(AUTHENTICATION|LOGON)_FAILED/.test(String(error))) promptPassword()
+    else fail(describe(error))
   }
 }
 function nativeBinding() {
@@ -382,6 +480,8 @@ function nativeBinding() {
 }
 
 function attach(ticket: string) {
+  invalidateClip()
+  manualPaste.value = false
   mappingPeer.value = "unknown"
   resetFilePeer()
   driveConfirmed.value = false
@@ -459,6 +559,7 @@ function attach(ticket: string) {
         case "resize":
           if (!validSize(p.width, p.height)) throw Error()
           if (msg.type === "ready") {
+            requireRetype = false
             mappingPeer.value = "unknown"
             resetFilePeer()
           }
@@ -512,11 +613,31 @@ function attach(ticket: string) {
         case "fileClipboardEnded":
           if (fileController()) fileClip.ended(p)
           break
+        case "textPasteReady":
+          if (Object.keys(p).length === 1) commitPaste(p.id)
+          break
+        case "textPasteResult":
+          if (typeof p.ok === "boolean" && Object.keys(p).length === 2) finishPaste(p.id, p.ok)
+          else if (p.unknown === true && p.retryable === false && Object.keys(p).length === 3)
+            finishPaste(p.id, "unknown")
+          break
         case "clipboard":
-          if (!textBlocked.value && fromRemote.value && typeof p.text === "string") inbound.value = p.text
+          // CLIPRDR does not identify the operation, even for identical text.
+          // A notification alone must never authorize writing the local clipboard.
+          if (!textBlocked.value && typeof p.text === "string" && !copySession?.current()) preferRemotePaste()
+          if (!textBlocked.value && fromRemote.value && typeof p.text === "string" &&
+              !p.text.includes("\0") && new TextEncoder().encode(p.text).length <= 131072) {
+            inbound.value = p.text
+            if (copySession?.current()) offerCopy(p.text)
+          }
           break
         case "error":
-          if (live.value && /CLIPBOARD|DRIVE|RESIZE|REDIRECTION|UNICODE/.test(p.code)) notice.value = describe(p.code)
+          if (!props.standalone && !live.value && ["RDP_AUTHENTICATION_FAILED", "RDP_LOGON_FAILED", "RDP_PASSWORD_REQUIRED"].includes(p.code))
+            return promptPassword()
+          if (live.value && /CLIPBOARD|UNICODE/.test(p.code)) {
+            invalidateClip()
+            notice.value = t("rdp.manual")
+          } else if (live.value && /DRIVE|RESIZE|REDIRECTION/.test(p.code)) notice.value = describe(p.code)
           else fail(describe(p.code))
           break
         case "closed":
@@ -576,6 +697,7 @@ async function resume() {
     detail.value = t("rdp.resumeRetry")
   } finally { if (c === control.value) resuming = false }
 }
+function congested() { return !!socket && socket.bufferedAmount > 65536 }
 function localSend(type: string, payload: object) {
   if (props.standalone || !channel) send(type, payload)
 }
@@ -591,11 +713,10 @@ function send(type: string, payload: object = {}) {
       previewAck = true
     } else if (!moved.value || type !== "reclaim") return
   } else {
-    if (type === "clipboard" && (!toRemote.value || textBlocked.value)) return
+    if ((type === "clipboard" || type === "textPaste") && (!toRemote.value || textBlocked.value)) return
     if (type === "reclaim" || (type === "return" && (!direct.value || !props.standalone))) return
     if (!["ack","refresh","releaseAll","certificateDecision","return"].includes(type) && phase.value !== "online") return
   }
-  if (type === "mouse" && socket.bufferedAmount > 65536 && (payload as { flags: number }).flags === 0x800) return
   if (type === "refresh") {
     mappingPeer.value = "unknown"
     driveConfirmed.value = false
@@ -661,6 +782,7 @@ async function revokeText(direction: "to" | "from" | "both") {
       !confirmSessionEnd("rdp.revokeWarning") || !eligible()) return
   const requested = sharingRequest(directional.value, drive.value,
     direction === "from" && toRemote.value, direction === "to" && fromRemote.value, fileGrants.value)
+  remember({ ...(direction !== "from" ? { toRemote: false } : {}), ...(direction !== "to" ? { fromRemote: false } : {}) })
   if (requested.fileClipboard) return revokeAccess(owner, generation, requested)
   // Stop local clipboard access immediately, even if the response is lost.
   applyTextGrant(requested)
@@ -866,6 +988,7 @@ function fileAction(action: "prepare" | "commit" | "cancel" | "revoke", directio
     if (!direction || !fileGrants.value[direction]) return
     if (action === "prepare") return fileClip.prepare(direction)
     if (props.standalone || !confirmSessionEnd("rdp.fileClipRevokeWarning") || !valid()) return
+    remember(direction === "toRemote" ? { fileToRemote: false } : { fileFromRemote: false })
     const remaining = { ...fileGrants.value, [direction]: false }
     return revokeAccess(owner, current, sharingRequest(directional.value, drive.value, toRemote.value, fromRemote.value, remaining))
   }
@@ -958,17 +1081,220 @@ const pathAccess = computed(() => {
     owner === candidate && owner === control.value && owner.sid === sid && current === generation &&
     ws === socket && ws.readyState === WebSocket.OPEN
 })
+const toolbar = ref<HTMLElement>()
+const full = ref(false)
+const revealed = ref(false)
+const metrics = shallowRef<ReturnType<InstanceType<typeof RdpScreen>["snapshot"]>>()
+let hideTimer = 0
+function fullscreenChange() {
+  full.value = !!root.value && document.fullscreenElement === root.value
+  if (full.value && !panel.value) screen.value?.focusInput()
+  revealed.value = false
+  clearTimeout(hideTimer)
+}
+function showToolbar(keyboard = false) {
+  revealed.value = true
+  clearTimeout(hideTimer)
+  if (!full.value && !keyboard) return
+  if (keyboard) void nextTick(() => {
+    const buttons = toolbar.value?.querySelectorAll<HTMLButtonElement>("button:enabled")
+    if (buttons) Array.from(buttons).find(button => button.getClientRects().length)?.focus()
+  })
+  else hideTimer = window.setTimeout(() => {
+    if (!toolbar.value?.matches(":hover,:focus-within")) revealed.value = false
+  }, 1800)
+}
+function toolbarPointer(event: PointerEvent) {
+  if (!full.value || panel.value || event.buttons) return
+  if (event.clientY <= 4) showToolbar()
+  else if (event.clientY > (toolbar.value?.offsetHeight ?? 40) + 8 &&
+      !toolbar.value?.matches(":focus-within")) revealed.value = false
+}
+function toolbarKey(event: KeyboardEvent) {
+  if (!props.active || !live.value) return
+  if (event.altKey && event.code === "F10") {
+    event.preventDefault()
+    event.stopPropagation()
+    if (panel.value) toggle("")
+    showToolbar(true)
+  } else if (event.code === "Escape" && (panel.value || toolbar.value?.contains(event.target as Node))) {
+    event.preventDefault()
+    event.stopPropagation()
+    toggle("")
+    revealed.value = false
+  }
+}
+function exportStats() {
+  const values = screen.value?.snapshot()
+  if (!values) return
+  const url = URL.createObjectURL(new Blob([JSON.stringify(values, null, 2)], { type: "application/json" }))
+  const a = document.createElement("a")
+  a.href = url
+  a.download = "rdp-diagnostics.json"
+  a.click()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
 function toggle(name: string) {
   screen.value?.release()
   panel.value = panel.value === name ? "" : name
+  if (panel.value === "display") metrics.value = screen.value?.snapshot()
   if (panel.value && panelBody.value) panelBody.value.scrollTop = 0
+  if (root.value) void nextTick(() => {
+    if (panel.value) panelBody.value?.querySelector("button")?.focus()
+    else screen.value?.focusInput()
+  })
 }
 // Invalidate synchronously: close/reopen and edit/undo can finish in one tick.
 let clipRevision = 0
-function invalidateClip() { clipRevision++ }
-watch([control, panel, phase, synced, pairing, preview, moved, updating, textBlocked,
-  toRemote, fromRemote, outbound, () => props.active, () => props.visible, () => props.obstructed],
+const manualPaste = ref(false)
+function remotePasteActive() {
+  return manualPaste.value || fileState.value.stage === "offered"
+}
+const copyOffer = shallowRef<{ text: string; serial: number }>()
+let offerSerial = 0
+let copySession: { current: () => boolean } | undefined
+let copyTimer = 0
+let pasteId = 0
+let pendingPaste: { id: number; timer: number; owner: RdpControl; ws: WebSocket; version: number; expires: number; committed: boolean } | undefined
+function invalidateClip() {
+  cancelPaste()
+  clipRevision++
+  copySession = undefined
+  copyOffer.value = undefined
+  clearTimeout(copyTimer)
+}
+function cancelPaste(notify = true) {
+  const pending = pendingPaste
+  if (!pending) return
+  clearTimeout(pending.timer)
+  pendingPaste = undefined
+  // Cancellation belongs to the original controller even during revocation.
+  if (notify && pending.ws === socket && pending.ws.readyState === WebSocket.OPEN) {
+    try {
+      pending.ws.send(rdpEnvelope(pending.owner.sid, viewId, ++requestId, "textPasteCancel",
+        { id: pending.id }, pending.version))
+    } catch { /* Socket closure also retires uncommitted requests. */ }
+  }
+}
+// A fullscreen toolbar can temporarily promote the picture to Canvas.
+watch([phase, synced], () => {
+  cancelPaste()
+  if (!full.value || !copyOffer.value || !live.value) invalidateClip()
+}, { flush: "sync" })
+watch([control, panel, pairing, preview, moved, updating, textBlocked,
+  toRemote, fromRemote, outbound, () => remote.value.textClipboard, () => props.active, () => props.visible, () => props.obstructed],
   invalidateClip, { flush: "sync" })
+watch(() => fileState.value.stage === "offered", offered => {
+  if (offered) cancelPaste()
+}, { flush: "sync" })
+function shortcutAllowed(to: boolean) {
+  return interactive.value && mappingActive() && synced.value && !!control.value && !channel &&
+    socket?.readyState === WebSocket.OPEN && !pairing.value && !preview.value && !moved.value &&
+    !updating.value && !revocation && !textBlocked.value && directional.value &&
+    remote.value.textClipboard === "allowed" && (to ? toRemote.value : fromRemote.value)
+}
+function manualFallback(reason = "rdp.manual") {
+  if (!interactive.value || !mappingActive() || !control.value || pairing.value) return
+  notice.value = t(reason)
+  toggle("clipboard")
+}
+function supportsPaste() {
+  return caps.value?.textPasteV1 === true && caps.value.textPasteConfirmV1 === true
+}
+function commitPaste(id: unknown) {
+  const pending = pendingPaste
+  if (!pending || pending.id !== id || pending.committed) return
+  if (pending.owner !== control.value || pending.ws !== socket || pending.version !== generation ||
+      !supportsPaste() || !shortcutAllowed(true) || !screen.value?.pasteFocused() ||
+      manualPaste.value || fileState.value.stage === "offered") return cancelPaste()
+  if (performance.now() >= pending.expires) return finishPaste(id, false, true)
+  pending.committed = true
+  try { send("textPasteCommit", { id }) } catch { finishPaste(id, false, true) }
+}
+function finishPaste(id: unknown, result: boolean | "unknown", expired = false) {
+  const pending = pendingPaste
+  if (!pending || id !== pending.id || (result !== false && !pending.committed) ||
+      pending.owner !== control.value || pending.ws !== socket || pending.version !== generation) return
+  cancelPaste(expired)
+  if (result === true || !toRemote.value || textBlocked.value) return
+  if (result === "unknown" || (expired && pending.committed)) notice.value = t("rdp.pasteUnknown")
+  else manualFallback()
+}
+function pasteGesture(data: DataTransfer | null) {
+  if (pendingPaste) return
+  invalidateClip()
+  if (manualPaste.value || fileState.value.stage === "offered" || !toRemote.value) return
+  if (!shortcutAllowed(true) || !socket || !control.value || !supportsPaste() ||
+      !data || data.files.length || !data.types.includes("text/plain"))
+    return manualFallback()
+  let text: string
+  try { text = data.getData("text/plain") } catch { return manualFallback() }
+  requestPaste(text)
+}
+async function pasteLocal() {
+  if (!supportsPaste() || !shortcutAllowed(true) || pendingPaste || fileState.value.stage === "offered")
+    return manualFallback()
+  invalidateClip()
+  screen.value?.focusInput()
+  const revision = clipRevision, owner = control.value, ws = socket, version = generation
+  const current = () => revision === clipRevision && ws === socket && owner === control.value &&
+    version === generation && shortcutAllowed(true) && supportsPaste() && !!screen.value?.pasteFocused() &&
+    !pendingPaste && fileState.value.stage !== "offered"
+  if (!current()) return manualFallback()
+  try {
+    const text = await pasteText(current)
+    if (!current()) return
+    manualPaste.value = false
+    requestPaste(text)
+  } catch { if (current()) manualFallback() }
+}
+function requestPaste(text: string) {
+  if (!socket || !control.value || !shortcutAllowed(true) || !supportsPaste() || pendingPaste) return
+  if (!text || text.includes("\0")) return manualFallback()
+  if (!validPaste(text)) return manualFallback("rdp.tooLarge")
+  // Independent windows share the control generation, not JS state. Reserve
+  // a disjoint increasing range for each owner, never wrap a u32.
+  const id = Math.max(pasteId, (generation - 1) * 65535) + 1
+  if (id > generation * 65535 || id > 0xffffffff) return manualFallback()
+  pasteId = id
+  pendingPaste = { id, owner: control.value, ws: socket, version: generation,
+    committed: false, expires: performance.now() + 5000,
+    timer: window.setTimeout(() => finishPaste(id, false, true), 5000) }
+  try { send("textPaste", { id, text, confirm: true }) } catch { finishPaste(id, false, true) }
+}
+function offerCopy(text: string) {
+  copyOffer.value = text ? { text, serial: ++offerSerial } : undefined
+}
+function preferRemotePaste() {
+  invalidateClip()
+  manualPaste.value = true
+}
+function beginCopy() {
+  preferRemotePaste()
+  if (!shortcutAllowed(false)) return
+  // There is no provenance token on a CLIPRDR announcement. Even an
+  // identical repeat may produce no event. Offer the last remote value,
+  // never read or replace local formats until the user explicitly agrees.
+  const revision = clipRevision, owner = control.value, ws = socket, version = generation
+  const expires = performance.now() + 10000
+  const current = () => revision === clipRevision && ws === socket && owner === control.value &&
+    generation === version && performance.now() < expires && shortcutAllowed(false)
+  copySession = { current }
+  if (toolbar.value) toolbar.value.scrollLeft = 0
+  offerCopy(inbound.value)
+  copyTimer = window.setTimeout(() => {
+    if (revision === clipRevision) invalidateClip()
+  }, 10000)
+}
+async function confirmCopy(serial: number) {
+  const offer = copyOffer.value, session = copySession
+  if (!session || !session.current() || !offer || offer.serial !== serial) return
+  copyOffer.value = undefined
+  copySession = undefined
+  const current = () => session.current() && inbound.value === offer.text && offerSerial === serial
+  try { await copyText(offer.text, current) }
+  catch { if (current()) manualFallback() }
+}
 function clipAllowed(read: boolean) {
   return !disposed && props.active && showing.value && !props.obstructed && !document.hidden && document.hasFocus() &&
     panel.value === "clipboard" && phase.value === "online" && synced.value && !!control.value &&
@@ -977,24 +1303,30 @@ function clipAllowed(read: boolean) {
 }
 async function clip(read: boolean) {
   if (!clipAllowed(read) || (!read && !inbound.value)) return
-  const revision = ++clipRevision
+  invalidateClip()
+  const revision = clipRevision
   const owner = control.value
   const ws = socket
   const current = () => revision === clipRevision && owner === control.value && ws === socket && clipAllowed(read)
   try {
     if (read) {
-      const text = await pasteText()
+      const text = await pasteText(current)
       if (current()) outbound.value = text
-    } else await copyText(inbound.value)
+    } else {
+      const text = inbound.value
+      await copyText(text, () => current() && inbound.value === text)
+    }
   } catch {
     if (current()) notice.value = t("rdp.manual")
   }
 }
 function sendText() {
   invalidateClip()
-  if (!clipAllowed(true) || !outbound.value) return
-  if (new TextEncoder().encode(outbound.value).length > 131072) { notice.value = t("rdp.tooLarge"); return }
+  if (!clipAllowed(true) || !outbound.value || outbound.value.includes("\0")) return
+  if (!validPaste(outbound.value)) { notice.value = t("rdp.tooLarge"); return }
+  cancelPaste()
   send("clipboard", { text: outbound.value })
+  manualPaste.value = true
   outbound.value = ""
 }
 async function fullscreen() {
@@ -1383,6 +1715,7 @@ function pagehide() {
 onMounted(async () => {
   updatePathVisibility()
   updateFileFocus()
+  document.addEventListener("fullscreenchange", fullscreenChange)
   window.addEventListener("focus", updateFileFocus)
   window.addEventListener("blur", updateFileFocus)
   window.addEventListener("pageshow", updatePathVisibility)
@@ -1398,6 +1731,10 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => {
   disposed = true
+  invalidateClip()
+  cancelPaste()
+  clearTimeout(hideTimer)
+  document.removeEventListener("fullscreenchange", fullscreenChange)
   window.removeEventListener("focus", updateFileFocus)
   window.removeEventListener("blur", updateFileFocus)
   window.removeEventListener("pageshow", updatePathVisibility)
@@ -1420,26 +1757,44 @@ defineExpose({ canResume, reopen, reconnect, disconnect, canClose, move })
 <template>
   <section
     ref="root" class="rdp-view" :class="{ standalone }" @dragover.prevent.stop @drop.prevent.stop="drop"
-    @ashell-drop.stop="nativeDrop">
-    <div v-if="live" class="bar">
-      <template v-if="!moved && !preview">
-        <button @click="original = !original">{{ t(original ? "rdp.fit" : "rdp.original") }}</button>
-        <button @click="fullscreen">{{ t("rdp.fullscreen") }}</button>
-        <button v-if="control" @click="toggle('display')">{{ t("rdp.display") }}</button>
-        <button v-if="control" @click="toggle('clipboard')">{{ t("rdp.clipboard") }}</button>
-        <button v-if="control" @click="toggle('files')">{{ t("rdp.files") }}</button>
+    @pointermove="toolbarPointer" @keydown.capture="toolbarKey" @ashell-drop.stop="nativeDrop">
+    <div v-if="live" ref="toolbar" class="bar" role="group" :aria-label="t('rdp.toolbar')" aria-keyshortcuts="Alt+F10"
+      :class="{ concealed: full && !revealed && !copyOffer }" @focusin="showToolbar()"
+      @pointerleave="full && !panel && !$event.buttons && !toolbar?.matches(':focus-within') && (revealed = false)"
+      @mousedown.prevent>
+      <template v-if="copyOffer">
+        <button :key="copyOffer.serial" :disabled="!synced" class="confirm-copy" :data-serial="copyOffer.serial"
+          @click="confirmCopy(Number(($event.currentTarget as HTMLButtonElement).dataset.serial))">
+          {{ t("rdp.confirmCopy") }} <bdi>{{ copyOffer.text.slice(0, 100) }}{{ copyOffer.text.length > 100 ? "…" : "" }}</bdi>
+        </button>
+        <button :aria-label="t('rdp.close')" @click="invalidateClip">×</button>
       </template>
-      <button v-if="!standalone" :disabled="pairing" @click="move">{{ t(moved ? "rdp.reclaim" : "rdp.move") }}</button>
-      <button v-if="standalone && !preview" :disabled="pairing" @click="requestReturn">{{ t("rdp.reclaim") }}</button>
+      <template v-if="!moved && !preview">
+        <button class="secondary" @click="original = !original">{{ t(original ? "rdp.fit" : "rdp.original") }}</button>
+        <button class="secondary" @click="fullscreen">{{ t(full ? "rdp.exitFull" : "rdp.fullscreen") }}</button>
+        <button :disabled="!interactive || !synced || !!obstructed" @click="screen?.combo()">Ctrl+Alt+Del</button>
+        <button v-if="control" class="wide" @click="toggle('clipboard')">{{ t("rdp.clipboard") }}</button>
+        <button v-if="control && toRemote && directional && !textBlocked && manualPaste"
+          :disabled="!interactive || !synced || pairing" @click="pasteLocal">{{ t("rdp.pasteLocal") }}</button>
+        <button v-if="control" class="wide" @click="toggle('files')">{{ t("rdp.files") }}</button>
+      </template>
+      <button v-if="!standalone" :class="{ secondary: !moved && !preview }" :disabled="pairing" @click="move">{{ t(moved ? "rdp.reclaim" : "rdp.move") }}</button>
+      <button v-if="standalone && !preview" class="secondary" :disabled="pairing" @click="requestReturn">{{ t("rdp.reclaim") }}</button>
       <span v-if="standalone && !direct">{{ t("rdp.revokeAtHome") }}</span>
+      <button v-if="!moved && !preview" class="more" :aria-expanded="!!panel" @click="toggle('more')">{{ t("rdp.more") }}</button>
+      <span v-if="!pairing && !moved" class="status" :aria-label="screen?.statusText">
+        {{ synced ? t("rdp.online") : t("rdp.waiting") }} · {{ display?.fps ?? "—" }} FPS
+      </span>
       <button v-if="control" @click="disconnect">{{ t("rdp.disconnect") }}</button>
       <span v-if="direct && pairing" role="status">{{ t(preview || moved ? "rdp.preview" : "rdp.handover") }}</span>
     </div>
-    <div v-if="notice" class="note" role="alert">{{ notice }} <button @click="notice = ''">×</button></div>
+    <div v-if="notice" class="note" role="alert">{{ notice }} <button :aria-label="t('rdp.close')" @click="notice = ''">×</button></div>
     <RdpScreen
       v-show="live && (!moved || preview)" ref="screen" :active="interactive" :visible="showing"
       :obstructed="!!obstructed || !!panel" :relay="legacyRelay" :link="link" :native-paused="pairing || moved"
-      :original="original" :dynamic="resizeEnabled"
+      :congested="congested" :original="original" :dynamic="resizeEnabled"
+      :paste-text="toRemote && !textBlocked" :remote-paste="remotePasteActive"
+      @copying="beginCopy" @remote-menu="preferRemotePaste" @paste="pasteGesture" @cancel-clipboard="invalidateClip"
       @send="localSend" @synced="onSynced" @failed="fail(t($event === 'detach' ? 'rdp.detachFailed' : 'rdp.noCanvas'))" />
     <div v-if="(moved && !preview) || !live" class="center">
       <div class="card">
@@ -1448,42 +1803,42 @@ defineExpose({ canResume, reopen, reconnect, disconnect, canClose, move })
         <p v-if="isWeb && !standalone">{{ t("rdp.server") }}</p>
         <p v-if="detail" role="alert">{{ detail }}</p>
         <form v-if="phase === 'credentials'" @submit.prevent="login">
-          <label>{{ t("rdp.password") }}<input v-model="password" type="password" autocomplete="off"></label>
-          <div class="line">
-            <label>{{ t("rdp.width") }}<input v-model.number="profile.width" type="number" min="200" max="8192" required></label>
-            <label>{{ t("rdp.height") }}<input v-model.number="profile.height" type="number" min="200" max="8192" required></label>
-          </div>
-          <label><input v-model="drive" type="checkbox" :disabled="!caps?.fileTransfer">{{ t("rdp.drive") }}</label>
-          <small v-if="!caps?.fileTransfer">{{ t("rdp.noFiles") }}</small>
-          <label><input v-model="toRemote" type="checkbox" :disabled="caps?.textClipboard === false">{{ t("rdp.toRemote") }}</label>
-          <label><input v-model="fromRemote" type="checkbox" :disabled="caps?.textClipboard === false">{{ t("rdp.fromRemote") }}</label>
-          <small v-if="(toRemote || fromRemote) && !directional">{{ t("rdp.aggregate") }}</small>
-          <template v-if="hasFileClip">
-            <p>{{ t("rdp.fileClipOnly") }}</p>
-            <template v-for="direction in fileDirections" :key="direction">
-              <label v-if="fileSupportV1[direction]">
-                <input v-model="fileGrants[direction]" type="checkbox">{{ t("rdp.fileClip_" + direction) }}
-              </label>
-              <p v-else class="boundary">{{ fileClipHint }}</p>
+          <label v-if="needPassword">{{ t("rdp.password") }}<input v-model="password" type="password" autocomplete="off" required></label>
+          <button type="button" :aria-expanded="changeOptions" :disabled="mappingStage === 'choosing'" @click="changeOptions = !changeOptions">{{ t("rdp.options") }}</button>
+          <fieldset v-if="changeOptions" :disabled="loadingOptions" @change="optionsEdited = true">
+            <legend>{{ t("rdp.localSharing") }}</legend>
+            <label><input v-model="drive" type="checkbox" :disabled="!caps?.fileTransfer">{{ t("rdp.drive") }}</label>
+            <small v-if="!caps?.fileTransfer">{{ t("rdp.noFiles") }}</small>
+            <label><input v-model="toRemote" type="checkbox" :disabled="caps?.textClipboard === false">{{ t("rdp.toRemote") }}</label>
+            <label><input v-model="fromRemote" type="checkbox" :disabled="caps?.textClipboard === false">{{ t("rdp.fromRemote") }}</label>
+            <small v-if="(toRemote || fromRemote) && !directional">{{ t("rdp.aggregate") }}</small>
+            <template v-if="hasFileClip">
+              <p>{{ t("rdp.fileClipOnly") }}</p>
+              <template v-for="direction in fileDirections" :key="direction">
+                <label v-if="fileSupportV1[direction]">
+                  <input v-model="fileGrants[direction]" type="checkbox">{{ t("rdp.fileClip_" + direction) }}
+                </label>
+                <p v-else class="boundary">{{ fileClipHint }}</p>
+              </template>
             </template>
-          </template>
-          <fieldset v-if="mappingCaps.readOnly && !standalone">
-            <legend>{{ t("rdp.mapping") }}</legend>
-            <label v-if="mappingCaps.readWrite">
-              <input v-model="mappingMode" type="checkbox" true-value="readWrite" false-value="readOnly"
-                :disabled="mappingStage === 'choosing'">{{ t("rdp.mappingWrite") }}
-            </label>
-            <p>{{ t("rdp.mapping_" + mappingMode) }}</p>
-            <p v-if="mappingMode === 'readWrite'" class="boundary">{{ t("rdp.mappingCreateRisk") }}</p>
-            <p class="boundary">{{ mappingHint() }}</p>
-            <button type="button" :disabled="mappingStage === 'choosing'" @click="chooseMapping">
-              {{ t(mappingStage === 'selected' ? "rdp.mappingReplace" : "rdp.mappingChoose") }}
-            </button>
-            <button v-if="mappingStage === 'selected' || mappingStage === 'choosing'" type="button"
-              @click="resetMapping">{{ t("rdp.cancel") }}</button>
-            <p v-if="mappingStage !== 'idle'" role="status">{{ t("rdp.mapping_" + mappingStage) }}</p>
+            <fieldset v-if="mappingCaps.readOnly && !standalone">
+              <legend>{{ t("rdp.mapping") }}</legend>
+              <label v-if="mappingCaps.readWrite">
+                <input v-model="mappingMode" type="checkbox" true-value="readWrite" false-value="readOnly"
+                  :disabled="mappingStage === 'choosing'">{{ t("rdp.mappingWrite") }}
+              </label>
+              <p>{{ t("rdp.mapping_" + mappingMode) }}</p>
+              <p v-if="mappingMode === 'readWrite'" class="boundary">{{ t("rdp.mappingCreateRisk") }}</p>
+              <p class="boundary">{{ mappingHint() }}</p>
+              <button type="button" :disabled="mappingStage === 'choosing'" @click="chooseMapping">
+                {{ t(mappingStage === 'selected' ? "rdp.mappingReplace" : "rdp.mappingChoose") }}
+              </button>
+              <button v-if="mappingStage === 'selected' || mappingStage === 'choosing'" type="button"
+                @click="resetMapping">{{ t("rdp.cancel") }}</button>
+              <p v-if="mappingStage !== 'idle'" role="status">{{ t("rdp.mapping_" + mappingStage) }}</p>
+            </fieldset>
           </fieldset>
-          <button type="submit" class="primary" :disabled="mappingStage === 'choosing'">{{ t("rdp.connect") }}</button>
+          <button type="submit" class="primary" :disabled="loadingOptions || mappingStage === 'choosing'">{{ t("rdp.connect") }}</button>
         </form>
         <template v-if="phase === 'certificate' && cert">
           <p v-if="cert.changed" role="alert">{{ t("rdp.changed") }}</p>
@@ -1507,6 +1862,7 @@ defineExpose({ canResume, reopen, reconnect, disconnect, canClose, move })
           <button v-if="phase === 'detached'" @click="resume">{{ t("rdp.resume") }}</button>
           <button v-if="['closed','error'].includes(phase)" @click="reconnect">{{ t("rdp.retry") }}</button>
           <button v-else @click="disconnect">{{ t("rdp.cancel") }}</button>
+          <button v-if="['closed','error'].includes(phase)" @click="restartSession(true)">{{ t("rdp.options") }}</button>
           <button v-if="host && ['closed','error','credentials'].includes(phase)" @click="emit('edit', host)">{{ t("rdp.edit") }}</button>
         </template>
       </div>
@@ -1515,6 +1871,19 @@ defineExpose({ canResume, reopen, reconnect, disconnect, canClose, move })
       <div class="panel-head">
         <strong>{{ t("rdp." + (panel || "display")) }}</strong>
         <button class="dismiss" @click="toggle('')">{{ t("rdp.close") }}</button>
+      </div>
+      <div v-if="panel === 'more'">
+        <div class="compact">
+          <button @click="original = !original; toggle('')">{{ t(original ? "rdp.fit" : "rdp.original") }}</button>
+          <button @click="toggle(''); fullscreen()">{{ t(full ? "rdp.exitFull" : "rdp.fullscreen") }}</button>
+          <button :disabled="pairing" @click="toggle(''); standalone ? requestReturn() : move()">{{ t(standalone ? "rdp.reclaim" : "rdp.move") }}</button>
+        </div>
+        <button v-if="control" @click="toggle('clipboard')">{{ t("rdp.clipboard") }}</button>
+        <button v-if="control" @click="toggle('files')">{{ t("rdp.files") }}</button>
+        <button @click="screen?.releaseKeys()">{{ t("rdp.release") }}</button>
+        <label><input type="checkbox" :checked="screen?.localIme" @change="screen?.toggleIme()">{{ t("rdp.ime") }}</label>
+        <button @click="toggle('display')">{{ t("rdp.display") }}</button>
+        <p>{{ t("rdp.toolbarHint") }}</p>
       </div>
       <div v-if="panel === 'display'">
         <strong>{{ size.width }} × {{ size.height }}</strong>
@@ -1527,7 +1896,20 @@ defineExpose({ canResume, reopen, reconnect, disconnect, canClose, move })
           <dd>{{ t("rdp." + (display?.picture ?? "firstFrame")) }}</dd>
           <dt>{{ t("rdp.controlLabel") }}</dt>
           <dd>{{ t("rdp." + link) }}</dd>
+          <template v-if="metrics">
+            <dt>{{ t("rdp.inputTime") }}</dt><dd>{{ metrics.local.input.p95Ms?.toFixed(2) ?? "—" }} ms</dd>
+            <dt>{{ t("rdp.userDispatch") }}</dt><dd>{{ metrics.local.userDispatch.p95Ms?.toFixed(2) ?? "—" }} ms</dd>
+            <dt>{{ t("rdp.moveWait") }}</dt><dd>{{ metrics.local.moveWait.p95Ms?.toFixed(2) ?? "—" }} ms</dd>
+            <dt>{{ t("rdp.moveDispatch") }}</dt><dd>{{ metrics.local.moveDispatch.p95Ms?.toFixed(2) ?? "—" }} ms</dd>
+            <dt>{{ t("rdp.canvasTime") }}</dt><dd>{{ metrics.local.canvas.p95Ms?.toFixed(2) ?? "—" }} ms</dd>
+            <dt>{{ t("rdp.drawTime") }}</dt><dd>{{ metrics.local.native.drawMs ?? "—" }} ms</dd>
+            <dt>{{ t("rdp.queueTime") }}</dt><dd>{{ metrics.local.native.queueMs ?? "—" }} ms</dd>
+            <dt>{{ t("rdp.merged") }}</dt><dd>{{ metrics.local.native.merged ?? "—" }}</dd>
+            <dt>{{ t("rdp.remoteTime") }}</dt><dd>{{ metrics.remote.rttMs ?? "—" }} ms</dd>
+            <dt>{{ t("rdp.recoveries") }}</dt><dd>{{ metrics.visibility.recoveries }}</dd>
+          </template>
         </dl>
+        <button @click="exportStats">{{ t("rdp.exportStats") }}</button>
         <p class="boundary">{{ t("rdp.linkScope") }}</p>
         <p v-if="display?.clipped">{{ t("rdp.covered") }}</p>
         <p v-for="reason in screen?.reasons" :key="reason">{{ reason }}</p>
@@ -1538,6 +1920,7 @@ defineExpose({ canResume, reopen, reconnect, disconnect, canClose, move })
         <p role="status" :data-display="remote.dynamicResolution">{{ sharingState(remote.dynamicResolution) }}</p>
       </div>
       <div v-if="panel === 'clipboard'">
+        <p v-if="directional">{{ t("rdp.shortcutHint") }}</p>
         <p>{{ t(hasFileClip ? "rdp.manualText" : "rdp.unsupportedClip") }}</p>
         <p>{{ t(directional ? "rdp.directional" : "rdp.aggregate") }}</p>
         <p v-if="!toRemote && !fromRemote">{{ t(standalone ? "rdp.clipHome" : "rdp.reconnectShare") }}</p>
@@ -1546,6 +1929,7 @@ defineExpose({ canResume, reopen, reconnect, disconnect, canClose, move })
           <label>{{ t("rdp.toRemote") }}<textarea v-model="outbound" maxlength="131072"
             @compositionstart="invalidateClip" @input="invalidateClip" /></label>
           <button @click="clip(true)">{{ t("rdp.read") }}</button>
+          <button v-if="manualPaste && directional" @click="invalidateClip(); manualPaste = false; toggle('')">{{ t("rdp.endRemoteCopy") }}</button>
           <button :disabled="!synced || !outbound" @click="sendText">{{ t("rdp.send") }}</button>
         </template>
         <template v-if="fromRemote && !textBlocked">
@@ -1623,12 +2007,24 @@ defineExpose({ canResume, reopen, reconnect, disconnect, canClose, move })
 <style scoped>
 .file-clip { border-top: 1px solid currentColor; margin-top: .8rem; padding-top: .8rem; }
 .file-clip ul { max-height: 10rem; overflow: auto; padding-inline-start: 1.5rem; }
-.rdp-view { position: relative; display: flex; flex-direction: column; height: 100%; width: 100%; background: var(--ashell-bg-solid,#15161a); color: var(--ashell-text-strong,#eee); font-size: 13px; overflow: hidden; }
+.rdp-view { container-type: inline-size; position: relative; display: flex; flex-direction: column; height: 100%; width: 100%; background: var(--ashell-bg-solid,#15161a); color: var(--ashell-text-strong,#eee); font-size: 13px; overflow: hidden; }
 .standalone { position: fixed; inset: 0; }
-.bar, .line { display: flex; align-items: center; gap: .45rem; }
-.bar { padding: .3rem; flex-wrap: wrap; gap: .15rem .35rem; overflow: auto; max-height: 32%; flex-shrink: 0; }
-.bar button { white-space: nowrap; }
-.bar span { flex: 1 1 12em; }
+.bar { display: flex; align-items: center; padding: 2px 4px; gap: 2px; overflow-x: auto;
+  flex: none; height: 38px; box-sizing: border-box; overflow-y: hidden; white-space: nowrap; background: var(--ashell-panel-bg,#202127); }
+.rdp-view:fullscreen > .bar { position: absolute; inset: 0 0 auto; z-index: 1; }
+.rdp-view .bar .confirm-copy { max-width: calc(100% - 36px); overflow: hidden; text-overflow: ellipsis; }
+.bar.concealed:not(:focus-within) { position: absolute; inset: 0 0 auto; transform: translateY(-100%); pointer-events: none; }
+.bar .status { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: right; font-size: 12px; font-variant-numeric: tabular-nums; padding-inline: 6px; }
+.rdp-view .bar button { flex: none; margin: 0; border-color: transparent; padding: 5px 7px; }
+.rdp-view :focus-visible { outline: 2px solid var(--ashell-primary,#478fee); outline-offset: -2px; }
+@container (max-width: 850px) { .bar .wide { display: none; } }
+.compact { display: none; }
+@container (max-width: 670px) {
+  .bar .secondary { display: none; }
+  .compact { display: block; }
+  .bar .more { order: -1; }
+  .bar .confirm-copy, .bar .confirm-copy + button { order: -2; }
+}
 .center { flex: 1; overflow: auto; display: flex; padding: 1rem; }
 .card, aside { background: var(--ashell-panel-bg,#202127); padding: 1rem; overflow-wrap: anywhere; user-select: text; }
 .card { margin: auto; border: 1px solid var(--ashell-border,#8885); border-radius: 10px; width: min(100%, 430px); }
@@ -1645,7 +2041,7 @@ textarea { min-height: 7em; }
 .diagnostics { display: grid; grid-template-columns: minmax(0, 35%) minmax(0, 1fr); gap: .45em .8em; }
 .diagnostics dd { margin: 0; font-variant-numeric: tabular-nums; }
 .boundary { font-size: .92em; line-height: 1.45; }
-aside { scroll-padding-top: 4rem; position: absolute; inset: 0 0 0 auto; overflow: auto; width: min(420px, 100%); box-sizing: border-box; box-shadow: -4px 0 22px #0005; }
+aside { z-index: 2; scroll-padding-top: 4rem; position: absolute; inset: 0 0 0 auto; overflow: auto; width: min(420px, 100%); box-sizing: border-box; box-shadow: -4px 0 22px #0005; }
 .panel-head { position: sticky; top: -1rem; z-index: 2; display: flex; align-items: center;
   justify-content: space-between; gap: .5em; margin: -1rem -1rem .75rem; padding: .5rem 1rem;
   background: var(--ashell-panel-bg,#202127); border-bottom: 1px solid var(--ashell-border,#8885); }

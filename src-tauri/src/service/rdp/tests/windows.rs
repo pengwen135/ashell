@@ -5,7 +5,7 @@ use tokio::time::timeout;
 
 struct Login {
     session: Arc<Session>,
-    commands: mpsc::Receiver<Value>,
+    commands: crate::service::rdp::commands::Receiver,
     ticket: String,
     token: String,
     dir: tempfile::TempDir,
@@ -35,7 +35,7 @@ impl Login {
         let ticket = grant.token.clone();
         let authority = Authority::default();
         let token = authority.token.clone();
-        let (commands, rx) = mpsc::channel(64);
+        let (commands, rx) = crate::service::rdp::commands::channel(64);
         let session = Arc::new(Session {
             drive: Some(Arc::new(files::Drive::new(&sid, &db_path).unwrap())),
             sharing,
@@ -149,6 +149,11 @@ async fn stale_authority_and_queued_frames_cannot_cross_the_switch() {
     let upload = control
         .with_drive(|d| d.begin_upload(id.clone(), Body::from("abc")))
         .unwrap();
+    login
+        .session
+        .emit(&login.session.lock(), "clipboard", json!({"text":"old"}));
+    let stale = json_event(&mut owner, "clipboard");
+    assert!(login.session.event_current(&home, &stale));
     let (guest, mut target) = login.guest();
     let session = &login.session;
     assert_eq!(json_event(&mut target, "ready")["payload"]["preview"], true);
@@ -177,11 +182,11 @@ async fn stale_authority_and_queued_frames_cannot_cross_the_switch() {
         .await
         .unwrap();
     assert!(!session.canvas_pending(&guest, 2));
-    session.emit(&session.lock(), "clipboard", json!({"text":"old"}));
     assert!(matches!(owner.try_recv(), Ok(Output::Frame(_))));
     assert!(matches!(owner.try_recv(), Ok(Output::Frame(_))));
-    let stale = json_event(&mut owner, "clipboard");
-    assert!(session.event_current(&home, &stale));
+    // The old owner can still render, but queued clipboard data freezes at ticket issuance.
+    assert!(!session.event_current(&home, &stale));
+    assert!(!session.event_current(&guest, &stale));
     assert!(matches!(target.try_recv(), Ok(Output::Frame(_))));
     session.delivered(&guest, 1);
     assert!(login
@@ -859,6 +864,119 @@ const GUEST_WINDOW: native::WindowKey = native::WindowKey {
     owner: 12,
     serial: 2,
 };
+
+#[tokio::test]
+async fn preview_and_return_never_restore_a_paste_grant() {
+    let mut login = Login::new().await;
+    let (home, mut owner) = login.home();
+    let s = &login.session;
+    for (kind, payload) in [
+        (
+            "ready",
+            json!({"width":200,"height":200,"textPasteV1":ipc::PASTE_V1}),
+        ),
+        ("capabilities", json!({"textClipboard":true})),
+    ] {
+        let mut wire = vec![];
+        ipc::write(&mut wire, json!({"type":kind,"payload":payload}))
+            .await
+            .unwrap();
+        s.receive(ipc::read(&mut wire.as_slice()).await.unwrap())
+            .await
+            .unwrap();
+    }
+    login.full(1, 1).await;
+    s.delivered(&home, 1);
+    login
+        .send(&home, "home", 1, "ack", json!({"seq":1}))
+        .unwrap();
+    while owner.try_recv().is_ok() {}
+    login
+        .send(
+            &home,
+            "home",
+            1,
+            "textPaste",
+            json!({"id":1,"text":"a","confirm":true}),
+        )
+        .unwrap();
+    assert_eq!(login.commands.try_recv().unwrap()["type"], "ack");
+    let queued = login.commands.try_recv().unwrap();
+    assert!(s.paste_write_allowed(&queued));
+    let (guest, mut target) = login.guest();
+    assert_eq!(login.commands.try_recv().unwrap()["type"], "textReset");
+    assert!(!s.paste_write_allowed(&queued));
+    for kind in ["textPasteCommit", "textPasteCancel"] {
+        assert!(login
+            .send(&guest, "guest", 1, kind, json!({"id":1}))
+            .is_err());
+    }
+    login.full(2, 2).await;
+    while target.try_recv().is_ok() {}
+    s.delivered(&guest, 2);
+    login
+        .send(&guest, "guest", 1, "ack", json!({"seq":2}))
+        .unwrap();
+    assert!(login
+        .send(&home, "home", 2, "textPasteCommit", json!({"id":1}))
+        .is_err());
+    login.send(&home, "home", 2, "reclaim", json!({})).unwrap();
+    login.full(3, 3).await;
+    while owner.try_recv().is_ok() {}
+    s.delivered(&home, 3);
+    login
+        .send(&home, "home", 2, "ack", json!({"seq":3}))
+        .unwrap();
+    assert!(!s.paste_write_allowed(&queued));
+    login
+        .send(&home, "home", 3, "textPasteCommit", json!({"id":1}))
+        .unwrap();
+    while let Ok(c) = login.commands.try_recv() {
+        assert_ne!(c["type"], "textPasteCommit");
+    }
+}
+
+#[tokio::test]
+async fn geometry_keeps_binding_and_detach_requests_one_canvas_frame() {
+    let mut login = Login::new().await;
+    let (home, mut owner) = login.home();
+    let s = &login.session;
+    let (frames, rx) = mpsc::channel(1);
+    {
+        let mut state = s.lock();
+        state.native = Some(native::Binding {
+            window: MAIN_WINDOW,
+            id: 71,
+            frames,
+        });
+        for revision in 1..=3 {
+            assert!(state.reserve(MAIN_WINDOW, "main", "home", 1, revision));
+            state.layout_pending = None;
+            assert!(state.bound(71));
+        }
+        assert!(login.commands.try_recv().is_err());
+        assert_eq!(s.detach_surface(&mut state).unwrap(), Some(71));
+        assert_eq!(s.detach_surface(&mut state).unwrap(), None);
+    }
+    assert!(rx.is_closed());
+    assert_eq!(login.commands.try_recv().unwrap()["type"], "releaseAll");
+    assert_eq!(login.commands.try_recv().unwrap()["type"], "refresh");
+    assert!(login.commands.try_recv().is_err());
+    login.full(2, 1).await;
+    assert!(matches!(owner.try_recv(),Ok(Output::Frame(f)) if f.full));
+    assert!(s.canvas_pending(&home, 1));
+    let (frames, rx) = mpsc::channel(1);
+    s.lock().native = Some(native::Binding {
+        window: MAIN_WINDOW,
+        id: 72,
+        frames,
+    });
+    drop(SupervisorGuard(s.clone()));
+    assert!(rx.is_closed());
+    assert!(!SESSIONS.lock().unwrap().contains_key(&s.sid));
+    assert!(!s.canvas_pending(&home, 1));
+    assert!(s.lock().native.is_none());
+}
 
 #[tokio::test]
 async fn native_guest_only_after_preview_ack_and_until_return() {

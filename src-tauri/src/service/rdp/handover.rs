@@ -83,6 +83,7 @@ impl Control {
             {
                 return Err(denied());
             }
+            self.session.finish_paste(&mut state, false);
             // Fence outstanding native layout callbacks even before attach.
             #[cfg(feature = "desktop")]
             state.saves.retire();
@@ -246,6 +247,7 @@ impl Session {
             self.emit(state, "handoverFailed", json!({}));
             return Err(denied());
         };
+        self.finish_paste(state, false);
         self.begin_preview(state, home, Instant::now())
     }
 
@@ -359,6 +361,7 @@ impl Session {
         state.mapping.ownership(&mut ownership);
         slot.send(self.event(generation, &target, "ownership", ownership));
         state.view = Some(target);
+        self.reset_text(state)?;
         self.reset_files(state);
         // Preview notifications still queued at the ACK carry the retiring
         // generation. Replay the latest snapshot under the new authority.
@@ -394,6 +397,7 @@ impl Session {
             }
             self.stop_native(&mut state);
             state.view = None;
+            self.finish_paste(&mut state, false);
             state.detached = Some(Instant::now());
             self.reset_files(&mut state);
             let _ = self.command("releaseAll", json!({}));
@@ -416,7 +420,10 @@ impl Session {
         if state.closed {
             // Allow a queued ownership transition through before closed:
             // the frontend checks that closed uses its current generation.
-            return matches!(kind, "closed" | "error" | "ownership");
+            return matches!(kind, "closed" | "error" | "ownership")
+                || (kind == "textPasteResult"
+                    && !state.revoked
+                    && Self::terminal_paste(&state, key, event));
         }
         if kind == "ownership" && event["payload"]["active"] == false {
             return true; // final message on the retiring guest's own queue
@@ -450,7 +457,9 @@ impl Session {
                     )
                 )))]
                 "nativeCursor" => false,
-                "clipboard" => !state.text_denied(),
+                "clipboard" => !state.revoked && !state.moving() && !state.text_denied(),
+                "textPasteReady" => self.paste_ready_current(&state, &event["payload"]),
+                "textPasteResult" => !state.revoked && !state.moving(),
                 // The socket, view and control generation were checked above.
                 // A terminal receipt outlives the capability it retires.
                 "fileClipboardEnded" => !state.revoked,

@@ -14,6 +14,22 @@ test("native geometry rejects clipping, hidden and non-finite rectangles", () =>
     assert.equal(fits({ ...rect, ...change }, rect), false)
 })
 
+test("a docked sidebar at fractional DPI leaves the entire split picture hittable", t=>{
+  const box={x:262.4,y:94.4,left:262.4,top:94.4,width:524.8,height:656,right:787.2,bottom:750.4}
+  const viewport={getBoundingClientRect:()=>box,clientWidth:525,offsetWidth:525,clientHeight:656,offsetHeight:656}
+  const picture={getBoundingClientRect:()=>box,contains:item=>item===picture}
+  let edge=box.left
+  const drawer={contains:()=>false,getBoundingClientRect:()=>({left:0,right:edge,width:edge,top:0,bottom:784,height:784})}
+  const document={querySelectorAll:()=>[drawer],elementFromPoint:(x)=>x<edge?drawer:picture}
+  Object.assign(globalThis,{document,innerWidth:1328,innerHeight:784,getComputedStyle:()=>({visibility:"visible"})})
+  t.after(()=>{for(const k of ["document","innerWidth","innerHeight","getComputedStyle"])delete globalThis[k]})
+  assert.ok(nativeRect(picture,viewport))
+  edge+=2
+  assert.equal(nativeRect(picture,viewport),null)
+  edge=0
+  assert.ok(nativeRect(picture,viewport))
+})
+
 test("split at 125% DPI tolerates edge rounding but rejects a layout unit of clipping", () => {
   const clip = { x: 395.6, y: 82.35, width: 464.4, height: 456.725 }
   const picture = { x: 395.612518310546875, y: 93.025, width: 464.38751220703125, height: 435.3625 }
@@ -45,6 +61,11 @@ test("native fit keeps fractional CSS edges but rejects clipping and scrollbars"
   assert.deepEqual(nativeRect(picture, viewport), clip)
   box.width += 0.125
   assert.equal(nativeRect(picture, viewport), undefined)
+  const hit = document.elementFromPoint
+  document.elementFromPoint = () => ({})
+  assert.equal(nativeRect(picture, viewport), null)
+  document.elementFromPoint = hit
+  assert.equal(nativeRect(picture, viewport), undefined)
   box.width = clip.width
   viewport.clientHeight -= 16
   assert.equal(nativeRect(picture, viewport), undefined)
@@ -68,7 +89,7 @@ test("only latest native revision wins and DPI does not scale CSS coordinates tw
   assert.deepEqual(layouts, [{ ...binding, ...rect, visible: true, revision: 2 }])
   await surface.place(binding, rect, 1.25)
   assert.equal(layouts.at(-1).revision, 3)
-  assert.deepEqual(modes, ["switch", "native", "switch", "native"])
+  assert.deepEqual(modes, ["switch", "native"])
   assert.equal(surface.active, true)
   await surface.detach()
   assert.equal(surface.reserved, false)

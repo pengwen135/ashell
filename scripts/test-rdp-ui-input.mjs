@@ -1,11 +1,24 @@
 // Synthetic page events only. This does not exercise OS IME candidates,
 // native pointer capture or physical devices. Assertions use peer receipts.
 import assert from "node:assert/strict"
+import {isDeepStrictEqual} from "node:util"
 
 async function page(step, remote) {
   const field = document.querySelector(".screen .keyboard")
   const picture = document.querySelector(".screen .picture")
-  const tools = document.querySelector(".screen .tools")
+  const press = (expr,root=document)=> {
+    const b=[...root.querySelectorAll("button")].find(el=>expr.test(el.innerText.trim()))
+    if(!b) throw Error("toolbar button absent: "+expr)
+    b.click()
+  }
+  const more=()=>press(/^(More|更多)$/,document.querySelector(".rdp-view .bar"))
+  const drawer=()=>document.querySelector(".rdp-view aside")
+  const toggle=async()=>{
+    more(); await frame()
+    drawer().querySelector("input[type=checkbox]").click()
+    drawer().querySelector(".dismiss").click()
+    await frame()
+  }
   const frame = () => new Promise(resolve => requestAnimationFrame(() => resolve()))
   const focus = () => {
     field.focus({preventScroll:true})
@@ -57,16 +70,15 @@ async function page(step, remote) {
     input("a")
     key("keyup","KeyA","a")
   } else if (step === "physical") {
-    const toggle = tools.querySelector("input")
     begin()
-    toggle.click()
+    await toggle()
     focus()
     late()
     key("keydown","KeyA","a")
     input("a")
     key("keyup","KeyA","a")
     begin()
-    toggle.click()
+    await toggle()
     focus()
     late()
     key("keydown","ControlLeft","Control",{ctrlKey:true})
@@ -74,16 +86,19 @@ async function page(step, remote) {
     key("keyup","KeyC","c",{ctrlKey:true})
     key("keyup","ControlLeft","Control")
     key("keydown","ArrowLeft","ArrowLeft")
-    tools.querySelector("button").click()
+    press(/^Ctrl\+Alt\+Del$/,document.querySelector(".rdp-view .bar"))
     key("keyup","ArrowLeft","ArrowLeft")
     key("keydown","AltLeft","Alt",{altKey:true})
     field.blur()
     focus()
     key("keyup","AltLeft","Alt")
-    tools.querySelectorAll("button")[1].click()
+    more(); await frame()
+    press(/Release|释放/,drawer())
+    drawer().querySelector(".dismiss").click()
+    await frame()
   } else if (step === "cover") {
     begin()
-    document.querySelectorAll(".rdp-view .bar button")[2].click()
+    more()
     await frame()
     const close = document.querySelector(".rdp-view aside .dismiss")
     if (!close.getClientRects().length) throw Error("display drawer did not open")
@@ -101,6 +116,23 @@ async function page(step, remote) {
     late()
     begin()
     end("新")
+  } else if (step === "chord") {
+    const r=picture.getBoundingClientRect()
+    const clientX=Math.floor(r.left+r.width/2), clientY=Math.floor(r.top+r.height/2)
+    if(document.elementFromPoint(clientX,clientY)!==picture) throw Error("chord hit")
+    const point=(type,button,buttons)=>picture.dispatchEvent(new PointerEvent(type,{
+      pointerType:"mouse",pointerId:18,button,buttons,clientX,clientY,bubbles:true,cancelable:true,
+    }))
+    picture.setPointerCapture=()=>{}
+    try {
+      point("pointerdown",0,1)
+      point("pointermove",2,3)
+      point("pointermove",1,7)
+      point("pointermove",0,6)
+      point("pointermove",2,4)
+      point("pointerup",1,0)
+    } finally {delete picture.setPointerCapture}
+    return {x:Math.floor((clientX-r.left)/r.width*remote.width),y:Math.floor((clientY-r.top)/r.height*remote.height)}
   } else if (step === "drag") {
     const viewport = picture.parentElement
     let r, box, previous
@@ -116,13 +148,15 @@ async function page(step, remote) {
       if (i===119) throw Error("unstable letterbox or wrong fit "+geometry)
       previous = geometry
     }
+    focus()
     const x = Math.floor(r.left+r.width/2), y = Math.ceil(r.top+10)
     const barY = Math.floor((box.top+r.top)/2)
     const bar = document.elementFromPoint(x,barY)
     if (bar !== viewport || getComputedStyle(bar).backgroundColor !== "rgb(8, 9, 11)" ||
         document.elementFromPoint(x,y) !== picture) throw Error("missing upper black bar or picture hit")
     const point = (node,type,clientX,clientY) => node.dispatchEvent(new PointerEvent(type,{
-      pointerType:"mouse",pointerId:17,button:0,clientX,clientY,bubbles:true,cancelable:true,
+      pointerType:"mouse",pointerId:17,button:0,buttons:type==="pointerup"?0:1,
+      clientX,clientY,bubbles:true,cancelable:true,
     }))
     // Untrusted pointer IDs cannot acquire UA capture. Route the captured
     // events to the same picture and check the resulting wire coordinates.
@@ -141,107 +175,34 @@ async function page(step, remote) {
       point(picture,"pointerup",x,y)
       await frame()
     } finally { delete picture.setPointerCapture }
-    return {x:(x-r.left)/r.width,y:(y-r.top)/r.height}
+    return {x:(x-r.left)/r.width,y:(y-r.top)/r.height,
+      lastX:(x+5-r.left)/r.width,lastY:(y+5-r.top)/r.height}
   }
-}
-
-// The shared WSS fixture only accepts outbound text. After it closes, use
-// an independent page-only inbound session, with no wire or file access.
-function inboundOnly() {
-  const xhr = window.XMLHttpRequest, socket = window.WebSocket
-  const sid = "inbound-fixture"
-  const probe = window.inboundProbe = {copies:0,unexpected:0}
-  document.execCommand = command => {
-    if (command === "copy") probe.copies++
-    else probe.unexpected++
-    return false
-  }
-  window.XMLHttpRequest = class {
-    onloadend = null
-    status = 200
-    open(method,url) {
-      if (method !== "POST" || new URL(url,location.href).pathname !== "/api/rdp/sessions")
-        throw Error("unexpected fixture request")
-    }
-    setRequestHeader() {}
-    getAllResponseHeaders() { return "content-type: application/json" }
-    send(body) {
-      const {sharing:s} = JSON.parse(body)
-      if (s.drive !== false || s.fileClipboard !== false || s.textClipboard !== true ||
-          s.textToRemote !== false || s.textFromRemote !== true) throw Error("expected inbound only")
-      this.responseText = JSON.stringify({code:0,data:{sid,controlToken:"fixture",ticket:"fixture"}})
-      window.XMLHttpRequest = xhr
-      queueMicrotask(()=>this.onloadend())
-    }
-  }
-  window.WebSocket = class {
-    static OPEN = 1
-    readyState = 1
-    constructor() { queueMicrotask(()=>this.onopen()) }
-    close() { this.readyState = 3 }
-    send(raw) {
-      const message = JSON.parse(raw)
-      if (message.type === "attach") {
-        const event = (type,payload) => this.onmessage({data:JSON.stringify({
-          version:1,type,payload,sid,viewId:message.viewId,generation:1,requestId:1,
-        })})
-        probe.finish = () => {
-          event("closed",{})
-          window.XMLHttpRequest = xhr
-          window.WebSocket = socket
-        }
-        queueMicrotask(()=>{
-          event("ready",{width:256,height:240})
-          event("capabilities",{textClipboard:true})
-          const frame = new Uint32Array(12+256*240)
-          frame.set([1,1,1,0,1,1,0,0,256,240,0,256*240*4])
-          this.onmessage({data:frame.buffer})
-        })
-        return
-      }
-      if (message.type === "ack" && !probe.ack) {
-        probe.ack = true
-        this.onmessage({data:JSON.stringify({version:1,type:"clipboard",sid,viewId:message.viewId,
-          generation:1,requestId:2,payload:{text:"sample"}})})
-      } else if (message.type==="clipboard") probe.unexpected++
-    }
-  }
-}
-
-// The driver has already disabled clipboard on the original navigator.
-// Supply only rejecting methods for the synchronous button invocation.
-function denyClick(label) {
-  const saved = Object.getOwnPropertyDescriptor(window,"navigator")
-  if (!saved?.configurable || navigator.clipboard!==undefined) throw Error("clipboard guard missing")
-  const calls = []
-  const deny = async name => { calls.push(name); throw new DOMException("fixture","NotAllowedError") }
-  const clipboard = {readText:()=>deny("read"),writeText:()=>deny("write")}
-  const button = [...document.querySelectorAll(".rdp-view aside button")].find(b=>b.innerText.trim()===label)
-  Object.defineProperty(window,"navigator",{configurable:true,value:{clipboard}})
-  try { button.click() } finally { Object.defineProperty(window,"navigator",saved) }
-  return calls
 }
 
 async function manualClipboard({en,wait,click,find,evaluate,state},session) {
-  // The driver shadows navigator.clipboard before navigation. Never call a
-  // clipboard method or the legacy fallback unless both are intercepted.
-  assert.ok(await evaluate(`Object.getOwnPropertyDescriptor(navigator,"clipboard")?.value===undefined &&
-    Object.hasOwn(navigator,"clipboard") && navigator.clipboard===undefined &&
+  assert.ok(await evaluate(`!!window.clip && Object.hasOwn(navigator,"clipboard") &&
     Object.hasOwn(document,"execCommand")`))
-  await evaluate("document.execCommand=()=>false; true")
   const bar = async () => {
-    await click(".rdp-view .bar button",en?"Clipboard":"剪贴板")
+    const label=en?"Clipboard":"剪贴板"
+    if(await evaluate("!!("+find(".rdp-view .bar button",label)+")")) await click(".rdp-view .bar button",label)
+    else {
+      await click(".rdp-view .bar button",en?"More":"更多")
+      await click(".rdp-view aside button",label)
+    }
     await wait(()=>evaluate("!!("+find(".rdp-view aside textarea")+")"),"visible text field")
   }
   const button = label => click(".rdp-view aside button",label)
-  const deny = label => evaluate("("+denyClick.toString()+")("+JSON.stringify(label)+")")
   const manual = () => wait(()=>evaluate("!!("+find(".rdp-view .note",en?"Copy or paste manually":"手动复制或粘贴")+")"),"manual fallback")
   const editable = ".rdp-view aside textarea:not([readonly])"
   const sent = () => state.inputs.filter(m=>m.type==="clipboard")
   await bar()
   assert.equal(await evaluate("document.querySelectorAll('.rdp-view aside textarea[readonly]').length"),0)
-  assert.deepEqual(await deny(en?"Read local text":"读取本地文本"),["read"])
+  await evaluate("clip.denied=true")
+  await button(en?"Read local text":"读取本地文本")
   await manual()
+  assert.equal(await evaluate("clip.reads"),1)
+  await click(".rdp-view .note button")
   await evaluate(`(()=>{
     const field=document.querySelector("${editable}")
     field.value="manual"
@@ -266,31 +227,39 @@ async function manualClipboard({en,wait,click,find,evaluate,state},session) {
   await wait(()=>sent().length>0,"explicit clipboard send")
   assert.ok(await evaluate(`document.querySelector("${editable}").value===""`))
   await click(".rdp-view aside .dismiss")
-  session.owner.event("closed",{})
+  session.end()
   await click(".rdp-view .center button",en?"Reconnect":"重新连接")
   await wait(()=>evaluate("!!document.querySelector('.rdp-view form')"),"fresh clipboard session")
-  await click(".rdp-view form input[type=checkbox]","",2)
-  await evaluate("("+inboundOnly.toString()+")()")
+  await click(".rdp-view form button[aria-expanded]")
+  const checkbox=i=>find(".rdp-view form input[type=checkbox]","",i)
+  for(const [i,wanted] of [[0,false],[1,false],[2,true]])
+    if(await evaluate(checkbox(i)+".checked")!==wanted) await click(".rdp-view form input[type=checkbox]","",i)
+  await fill(".rdp-view form input[type=password]","fixture")
   await click(".rdp-view form button.primary")
-  await wait(()=>evaluate("!!window.inboundProbe.ack"),"inbound fixture desktop")
+  await click(".card button",en?"Trust once":"仅本次信任")
+  const inbound=await wait(()=>state.sessions[1],"second local session")
+  await wait(()=>state.acks.some(a=>a[0]===inbound.sid),"inbound fixture desktop")
+  assert.deepEqual(inbound.sharing,{drive:false,textClipboard:true,textToRemote:false,textFromRemote:true,fileClipboard:false})
+  const sample="返回第一行\n第二行😀"
+  inbound.owner.event("clipboard",{text:sample})
   await bar()
   const selectable = `(()=>{
     const field=document.querySelector(".rdp-view aside textarea[readonly]")
-    return !!field?.getClientRects().length && !field.disabled && field.value==="sample" &&
+    return !!field?.getClientRects().length && !field.disabled && field.value===${JSON.stringify(sample)} &&
       !document.querySelector("${editable}")
   })()`
   await wait(()=>evaluate(selectable),"received text available for manual copy")
-  assert.equal(await evaluate("inboundProbe.copies"),0)
+  assert.equal(await evaluate("clip.writes.length"),0)
   assert.equal(await evaluate("!!document.querySelector('.rdp-view .note')"),false)
-  assert.deepEqual(await deny(en?"Copy":"复制"),["write"])
-  await manual()
-  assert.ok(await evaluate(selectable))
-  await click(".rdp-view .note button")
   await button(en?"Copy":"复制")
   await manual()
   assert.ok(await evaluate(selectable))
-  assert.deepEqual(await evaluate("[inboundProbe.copies,inboundProbe.unexpected]"),[1,0])
-  await evaluate("inboundProbe.finish()")
+  await click(".rdp-view .note button")
+  await evaluate("clip.denied=false")
+  await button(en?"Copy":"复制")
+  await wait(()=>evaluate("clip.writes.length===1 && clip.writes[0]==="+JSON.stringify(sample)),"exact explicit copy")
+  assert.ok(await evaluate(selectable))
+  inbound.end()
   await wait(()=>evaluate("!document.querySelector('.rdp-view aside textarea')"),"clipboard panel retired")
   assert.equal(sent().length,1)
   assert.ok(sent()[0].generation===1 && sent()[0].payload.text==="manual")
@@ -298,10 +267,13 @@ async function manualClipboard({en,wait,click,find,evaluate,state},session) {
 
 export async function flow({en,wait,click,fill,find,size,evaluate,state}) {
   await fill(".rdp-view form input[type=password]","fixture")
-  for (const i of [0,1]) await click(".rdp-view form input[type=checkbox]","",i)
+  await click(".rdp-view form button[aria-expanded]")
+  for (const i of [0,2]) await click(".rdp-view form input[type=checkbox]","",i)
   await click(".rdp-view form button.primary")
   await click(".card button",en?"Trust once":"仅本次信任")
   await wait(()=>state.acks.length===1,"initial desktop",20000)
+  await wait(()=>evaluate(`document.hasFocus() && !!document.querySelector(".rdp-view .bar .status") &&
+    !!document.querySelector(".rdp-view .picture canvas")`),"active input surface")
   const session = state.sessions[0]
   const run = name => evaluate("("+page.toString()+")("+JSON.stringify(name)+","+JSON.stringify(session.size)+")")
   const expected = []
@@ -312,8 +284,15 @@ export async function flow({en,wait,click,fill,find,size,evaluate,state}) {
   const mouse = (flags,x,y) => push("mouse",{flags,x,y})
   async function check(label) {
     await wait(()=>state.inputs.length>=expected.length,label)
-    assert.deepEqual(state.inputs,expected,label)
+    assert.equal(state.inputs.length,expected.length,label)
+    for(const [index,entry] of expected.entries()){
+      const actual=state.inputs[index]
+      assert.ok(isDeepStrictEqual(actual,entry),label+" at event "+index)
+    }
   }
+  const chord=await run("chord")
+  for(const flag of [0x9000,0xa000,0xc000,0x1000,0x2000,0x4000]) mouse(flag,chord.x,chord.y)
+  await check("multi-button drag preserves each press and release")
   await run("fallback")
   text("中")
   await check("compositionend alone, no subsequent keystroke")
@@ -350,8 +329,9 @@ export async function flow({en,wait,click,fill,find,size,evaluate,state}) {
   mouse(0x800,width-1,0)
   mouse(0x1000,0,height-1)
   mouse(0x9000,x,y)
+  mouse(0x0800,Math.floor(point.lastX*width),Math.floor(point.lastY*height))
   release()
-  await check("black bar, clamped drag, canceled move and single blur release")
+  await check("black bar, clamped drag, pending move before single blur release")
   await run("refresh")
   await wait(()=>state.acks.length===2,"replacement desktop",15000)
   await run("resume")

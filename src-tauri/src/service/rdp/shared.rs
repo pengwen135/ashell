@@ -43,6 +43,7 @@ pub(super) struct Link {
     #[cfg(unix)]
     last_binding: u64,
     pub(super) negotiated: bool,
+    pipeline: bool,
     active: Option<Arc<Slot>>,
     // A descriptor may already be queued while its pipe command is pending.
     // Never queue another object until the helper consumes the first one.
@@ -54,6 +55,7 @@ pub(super) struct Link {
 
 impl Link {
     pub(super) fn negotiate(&mut self, ready: &Value) {
+        self.pipeline = ready["sharedPipeline"].as_u64() == Some(1);
         #[cfg(windows)]
         {
             self.negotiated = ready["sharedFrames"] == 1;
@@ -200,6 +202,8 @@ struct Notice {
     bytes: u32,
     crc32: u32,
     copy_micros: u64,
+    merged: Option<u64>,
+    queue_micros: Option<u64>,
     parts: Vec<[u32; 6]>,
 }
 
@@ -209,6 +213,10 @@ impl Notice {
             || self.slot != 0
             || self.epoch == 0
             || self.seq == 0
+            || self
+                .queue_micros
+                .is_some_and(|us| self.merged.is_none() || us > (1 << 53) - 1)
+            || self.merged.is_some_and(|n| n > (1 << 53) - 1)
             || self.bytes == 0
             || self.bytes > width * height * 4
             || self.parts.is_empty()
@@ -237,15 +245,18 @@ impl Notice {
                 || y >= height
                 || x % 128 != 0
                 || y % 128 != 0
-                || w != 128.min(width - x)
+                || w == 0
+                || w > width - x
+                || (w % 128 != 0 && w != width - x)
+                || (self.merged.is_none() && w != 128.min(width - x))
                 || h != 128.min(height - y)
                 || stride != w * 4
                 || offset != used
-                || last.is_some_and(|p| p >= (y, x))
+                || last.is_some_and(|end| end > (y, x))
             {
                 return Err(bad());
             }
-            last = Some((y, x));
+            last = Some((y, x + w));
             used = used.checked_add(stride * h).ok_or_else(bad)?;
         }
         if used != self.bytes {
@@ -460,7 +471,8 @@ impl Session {
             }
             return Ok(());
         };
-        let (epoch, seq) = (notice.epoch, notice.seq);
+        let (epoch, seq, merged) = (notice.epoch, notice.seq, notice.merged);
+        let wait = notice.queue_micros.unwrap_or_default();
         // A delayed notification still owns its slot. Windows can skip an
         // obsolete copy. Unix verifies the snapshot even across refresh.
         let release = || {
@@ -507,8 +519,21 @@ impl Session {
             self.fallback(&mut state, "shared_epoch");
             return Ok(());
         }
-        #[cfg(unix)]
+        if state.shared.pipeline != merged.is_some() {
+            self.fallback(&mut state, "shared_metadata");
+            return Ok(());
+        }
         if state.flow.epoch() == Some(epoch) {
+            if state.shared.pipeline && state.flow.pending(frame.base) {
+                // Slot::copy has returned owned Bytes. Release only the slot,
+                // never the predecessor's presentation receipt.
+                if !state.flow.stage(frame, merged) {
+                    self.fallback(&mut state, "shared_base");
+                    return Ok(());
+                }
+                state.flow.helper_wait(seq, wait);
+                return release();
+            }
             let valid_base = if frame.full {
                 state.flow.waiting_for_full()
             } else {
@@ -523,6 +548,8 @@ impl Session {
         // refresh. This is NOT a presentation ACK and cannot enable input.
         release()?;
         if state.flow.offer(&frame) {
+            state.flow.set_merged(merged);
+            state.flow.helper_wait(seq, wait);
             use super::frame::FrameConsumer;
             if state
                 .native
@@ -556,11 +583,24 @@ mod tests {
             full: false,
             bytes: 128 * 128 * 4 + 73 * 4,
             copy_micros: 0,
+            merged: None,
+            queue_micros: None,
             crc32: 0,
             parts: vec![[0, 0, 128, 128, 0, 512], [256, 128, 1, 73, 65536, 4]],
         };
         assert!(n.validate(5, size).is_ok());
         assert!(n.validate(4, size).is_err());
+        let mut run = Notice {
+            bytes: 257 * 128 * 4,
+            parts: vec![[0, 0, 257, 128, 0, 1028]],
+            ..n.clone()
+        };
+        assert!(run.validate(5, size).is_err());
+        run.merged = Some(0);
+        assert!(run.validate(5, size).is_ok());
+        run.parts.push([128, 0, 128, 128, run.bytes, 512]);
+        run.bytes += 128 * 128 * 4;
+        assert!(run.validate(5, size).is_err());
         for bad in [
             Notice {
                 slot: 1,

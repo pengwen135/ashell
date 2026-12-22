@@ -11,6 +11,8 @@ fn malformed() -> io::Error {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Envelope {
+    #[serde(skip, default = "std::time::Instant::now")]
+    received: std::time::Instant,
     version: u8,
     sid: String,
     view_id: String,
@@ -18,7 +20,36 @@ pub struct Envelope {
     request_id: Value,
     #[serde(rename = "type")]
     kind: String,
+    #[serde(deserialize_with = "unique_payload")]
     payload: Value,
+}
+
+impl Envelope {
+    pub(crate) fn paste_decision(&self) -> bool {
+        matches!(self.kind.as_str(), "textPasteCancel" | "textPasteCommit")
+    }
+}
+
+// Value normally keeps the last duplicate. A repeated id or confirm must
+// never turn a malformed request into a valid grant.
+fn unique_payload<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
+    struct Payload;
+    impl<'de> serde::de::Visitor<'de> for Payload {
+        type Value = Value;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an input payload with unique fields")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
+            let mut fields = serde_json::Map::new();
+            while let Some((key, value)) = map.next_entry::<String, Value>()? {
+                if fields.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom("duplicate input field"));
+                }
+            }
+            Ok(Value::Object(fields))
+        }
+    }
+    d.deserialize_map(Payload)
 }
 
 fn number(payload: &Value, key: &str) -> Option<u32> {
@@ -93,7 +124,223 @@ fn allowed(kind: &str, p: &Value, screen: (u32, u32), clipboard: bool) -> bool {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Paste {
+    supported: bool,
+    reset: u64,
+    resetting: bool,
+    last: u32,
+    pending: Option<Pending>,
+    terminal: Option<(String, u32)>,
+}
+struct Pending {
+    id: u32,
+    key: String,
+    generation: u64,
+    epoch: Option<u32>,
+    started: std::time::Instant,
+    confirm: bool,
+    phase: Phase,
+}
+#[derive(PartialEq, Eq)]
+enum Phase {
+    Queued,
+    Preparing,
+    ReadyQueued,
+    AwaitingConfirmation,
+    CommitQueued,
+    Committed,
+    Cancelling,
+}
+impl Pending {
+    fn expired(&self) -> bool {
+        self.started.elapsed() >= std::time::Duration::from_secs(3)
+    }
+
+    fn sent(&self) -> bool {
+        matches!(self.phase, Phase::Committed | Phase::Cancelling)
+    }
+}
 impl Session {
+    #[cfg(test)]
+    pub(super) fn age_paste(&self) {
+        self.lock().paste.pending.as_mut().unwrap().started -= std::time::Duration::from_secs(4);
+    }
+    // Drain the previous owner's queued clipboard messages and outstanding
+    // anonymous format-data response before accepting data for this view.
+    pub(super) fn reset_text(&self, state: &mut super::State) -> AppResult<()> {
+        if !state.paste.pending.as_ref().is_some_and(Pending::sent) {
+            state.paste.pending = None;
+        }
+        if !state.paste.supported {
+            return Ok(());
+        }
+        state.paste.reset = state.paste.reset.checked_add(1).ok_or_else(invalid)?;
+        state.paste.resetting = true;
+        self.command("textReset", json!({"id":state.paste.reset}))
+    }
+    fn can_paste(&self, state: &super::State) -> bool {
+        state.paste.supported
+            && !state.paste.resetting
+            && state.text_allowed()
+            && self.sharing.for_view(state.guest).text_to_remote
+            && !state.closed
+            && !state.revoked
+            && state.detached.is_none()
+            && !state.moving()
+            && state.certificate.is_none()
+            && state.size.is_some()
+            && state.flow.interactive()
+            && !*self.stop.borrow()
+    }
+    fn paste_current(&self, state: &super::State, id: u32) -> bool {
+        self.can_paste(state)
+            && state.paste.pending.as_ref().is_some_and(|p| {
+                p.id == id
+                    && p.generation == state.authority.generation
+                    && p.epoch == state.flow.epoch()
+                    && state
+                        .view
+                        .as_ref()
+                        .is_some_and(|v| v.key == p.key && !v.tx.is_closed())
+                    && !p.expired()
+            })
+    }
+    pub(super) fn paste_ready_current(&self, state: &super::State, payload: &Value) -> bool {
+        state.paste.pending.as_ref().is_some_and(|p| {
+            p.phase == Phase::ReadyQueued
+                && number(payload, "id") == Some(p.id)
+                && self.paste_current(state, p.id)
+        })
+    }
+
+    pub(crate) fn paste_ready_sent(&self, key: &str, payload: &Value) {
+        let mut state = self.lock();
+        if self.paste_ready_current(&state, payload) {
+            let pending = state.paste.pending.as_mut().unwrap();
+            if pending.key == key {
+                pending.phase = Phase::AwaitingConfirmation;
+            }
+        }
+    }
+
+    fn commit_paste(&self, state: &mut super::State, id: u32) -> AppResult<()> {
+        self.command("textPasteCommit", json!({"id":id}))?;
+        state.paste.pending.as_mut().unwrap().phase = Phase::CommitQueued;
+        Ok(())
+    }
+
+    // Local retirement must invalidate queued IPC and notify even a v1 helper.
+    // Its textReset fences the pump without consuming the anonymous format ACK.
+    pub(super) fn finish_paste(&self, state: &mut super::State, ok: bool) {
+        let Some(p) = state.paste.pending.as_mut() else {
+            return;
+        };
+        if p.phase == Phase::Cancelling {
+            return;
+        }
+        let reset = p.confirm || p.sent();
+        if p.sent() {
+            // The writer may already have handed bytes to the pipe. Reset is
+            // best effort. Only the helper can say which operation won.
+            p.phase = Phase::Cancelling;
+        } else {
+            self.paste_result(state, Some(ok));
+        }
+        if reset && self.reset_text(state).is_err() {
+            self.stop.send_replace(true);
+        }
+    }
+
+    pub(super) fn paste_pipe_closed(&self, state: &mut super::State) {
+        if state.paste.pending.as_ref().is_some_and(Pending::sent) {
+            self.paste_result(state, None);
+        } else {
+            state.paste.pending = None;
+        }
+    }
+
+    pub(super) fn terminal_paste(state: &super::State, key: &str, event: &Value) -> bool {
+        state
+            .paste
+            .terminal
+            .as_ref()
+            .is_some_and(|(owner, id)| owner == key && number(&event["payload"], "id") == Some(*id))
+    }
+
+    fn paste_result(&self, state: &mut super::State, ok: Option<bool>) {
+        if let Some(p) = state.paste.pending.take() {
+            if state.view.as_ref().is_some_and(|v| v.key == p.key)
+                && state.authority.generation == p.generation
+                && !state.closed
+                && !state.revoked
+            {
+                let result = match ok {
+                    Some(ok) => json!({"id":p.id,"ok":ok}),
+                    None => json!({"id":p.id,"unknown":true,"retryable":false}),
+                };
+                state.paste.terminal = Some((p.key, p.id));
+                self.emit(state, "textPasteResult", result);
+            }
+        }
+    }
+    // The drive audit can stall independently of the IPC deadline.
+    pub(super) async fn paste_timer(&self) {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            self.expire_paste();
+        }
+    }
+
+    pub(super) fn expire_paste(&self) {
+        let mut state = self.lock();
+        if state
+            .paste
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.sent() && p.expired())
+        {
+            self.finish_paste(&mut state, false);
+            self.paste_result(&mut state, None);
+            return;
+        }
+        if state
+            .paste
+            .pending
+            .as_ref()
+            .is_some_and(|p| !self.paste_current(&state, p.id))
+        {
+            self.finish_paste(&mut state, false);
+        }
+    }
+    pub(super) fn paste_write_allowed(&self, command: &Value) -> bool {
+        if !matches!(
+            command["type"].as_str(),
+            Some("textPaste" | "textPasteCommit")
+        ) {
+            return true;
+        }
+        let Some(id) = number(&command["payload"], "id") else {
+            return false;
+        };
+        let mut state = self.lock();
+        if !self.paste_current(&state, id) {
+            return false;
+        }
+        let pending = state.paste.pending.as_mut().unwrap();
+        match pending.phase {
+            Phase::Queued if command["type"] == "textPaste" => {
+                pending.phase = Phase::Preparing;
+                true
+            }
+            Phase::CommitQueued if command["type"] == "textPasteCommit" => {
+                pending.phase = Phase::Committed;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn input(&self, key: &str, event: Envelope) -> AppResult<()> {
         let mut state = self.lock();
         self.expire_preview(&mut state);
@@ -136,7 +383,57 @@ impl Session {
                 }
                 Ok(())
             }
-            "releaseAll" if fields == 0 => self.command(kind, p),
+            "releaseAll" if fields == 0 => {
+                self.finish_paste(&mut state, false);
+                self.command(kind, p)
+            }
+            "textPaste" => {
+                let id = number(&p, "id")
+                    .filter(|id| *id > state.paste.last)
+                    .ok_or_else(invalid)?;
+                let confirm = p["confirm"] == true;
+                if !((fields == 2 && p.get("confirm").is_none()) || (fields == 3 && confirm))
+                    || !p["text"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty() && s.len() <= 131072 && !s.contains('\0'))
+                    || !self.can_paste(&state)
+                    || event.received.elapsed() >= std::time::Duration::from_secs(3)
+                    || state.paste.pending.is_some()
+                {
+                    self.emit(&state, "textPasteResult", json!({"id":id,"ok":false}));
+                    return Ok(());
+                }
+                state.paste.last = id;
+                state.paste.pending = Some(Pending {
+                    id,
+                    key: key.to_owned(),
+                    generation: state.authority.generation,
+                    epoch: state.flow.epoch(),
+                    started: event.received,
+                    confirm,
+                    phase: Phase::Queued,
+                });
+                self.command(kind, json!({"id":id,"text":p["text"]}))
+            }
+            "textPasteCommit" | "textPasteCancel" => {
+                let id = number(&p, "id")
+                    .filter(|id| *id != 0 && fields == 1)
+                    .ok_or_else(invalid)?;
+                let Some(pending) = state
+                    .paste
+                    .pending
+                    .as_ref()
+                    .filter(|a| a.confirm && a.id == id)
+                else {
+                    return Ok(());
+                };
+                if kind == "textPasteCancel" || !self.paste_current(&state, id) {
+                    self.finish_paste(&mut state, false);
+                } else if pending.phase == Phase::AwaitingConfirmation {
+                    self.commit_paste(&mut state, id)?;
+                }
+                Ok(())
+            }
             "refresh" if fields == 0 && state.size.is_some() && state.certificate.is_none() => {
                 // Rebase pixels only. Replay current evidence under the same
                 // owner without retiring Explorer's outstanding paste.
@@ -173,6 +470,12 @@ impl Session {
                     )
                 {
                     return Err(denied());
+                }
+                if matches!(kind, "clipboard" | "resize" | "text")
+                    || (kind == "key" && p["down"] == true && p["scanCode"] != 29)
+                    || (kind == "mouse" && p["flags"] != 2048)
+                {
+                    self.finish_paste(&mut state, false);
                 }
                 self.command(kind, p)
             }
@@ -363,6 +666,7 @@ impl Session {
                 }
                 let mut state = self.lock();
                 if kind == "ready" {
+                    state.paste.supported = p["textPasteV1"] == super::ipc::PASTE_V1;
                     self.files_ready(&mut state, &p)?;
                 }
                 #[cfg(any(
@@ -391,6 +695,7 @@ impl Session {
                         self.fail_preview(&mut state);
                     }
                 }
+                self.finish_paste(&mut state, false);
                 state.reset_flow(kind == "resize");
                 if kind == "ready" {
                     state.flow.cursor = (p["cursor"].as_u64() == Some(1)).then(Default::default);
@@ -410,6 +715,9 @@ impl Session {
             "capabilities" => {
                 let mut state = self.lock();
                 if let Some(caps) = state.update_caps(&p)? {
+                    if !state.text_allowed() {
+                        self.finish_paste(&mut state, false);
+                    }
                     self.emit(&state, kind, self.owner_caps(&state));
                     if let Some(preview) = &state.preview {
                         self.notify(
@@ -421,9 +729,56 @@ impl Session {
                     }
                 }
             }
+            "textResetDone" => {
+                if p.as_object().map(|o| o.len()) != Some(1)
+                    || !p["id"].as_u64().is_some_and(|id| id > 0)
+                {
+                    return Err(malformed());
+                }
+                let mut state = self.lock();
+                if state.paste.resetting && p["id"].as_u64() == Some(state.paste.reset) {
+                    state.paste.resetting = false;
+                }
+            }
+            "textPasteReady" | "textPasteResult" => {
+                let id = number(&p, "id")
+                    .filter(|id| *id != 0)
+                    .ok_or_else(malformed)?;
+                let ready = kind == "textPasteReady";
+                if p.as_object().map(|o| o.len()) != Some(if ready { 1 } else { 2 })
+                    || (!ready && !p["ok"].is_boolean())
+                {
+                    return Err(malformed());
+                }
+                let mut state = self.lock();
+                let Some(pending) = state.paste.pending.as_ref().filter(|a| a.id == id) else {
+                    return Ok(());
+                };
+                let current = self.paste_current(&state, id);
+                if pending.sent() && pending.expired() {
+                    self.finish_paste(&mut state, false);
+                    self.paste_result(&mut state, None);
+                } else if !ready {
+                    let ok = pending.sent() && p["ok"] == true;
+                    self.paste_result(&mut state, Some(ok));
+                } else if !current {
+                    self.finish_paste(&mut state, false);
+                } else if pending.phase == Phase::Preparing {
+                    if pending.confirm {
+                        state.paste.pending.as_mut().unwrap().phase = Phase::ReadyQueued;
+                        self.emit(&state, "textPasteReady", json!({"id":id}));
+                    } else {
+                        self.commit_paste(&mut state, id).map_err(|_| malformed())?;
+                    }
+                }
+            }
             "clipboard" => {
                 let state = self.lock();
-                if !state.text_denied()
+                if !state.closed
+                    && !state.revoked
+                    && !state.moving()
+                    && !state.paste.resetting
+                    && !state.text_denied()
                     && self.sharing.for_view(state.guest).text_from_remote
                     && allowed(kind, &p, (0, 0), true)
                 {

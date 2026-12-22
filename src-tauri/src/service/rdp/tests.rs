@@ -202,7 +202,7 @@ async fn rdp_ticket_control_replay_and_input_gate() {
     let mut expired = Ticket::new(None, 1);
     expired.issued -= TICKET_TTL;
     assert!(!expired.valid(&expired.token, "primary"));
-    let (commands, mut rx) = mpsc::channel(16);
+    let (commands, mut rx) = crate::service::rdp::commands::channel(16);
     let session = Arc::new(Session {
         sid: secret(),
         host: "example.test".into(),
@@ -545,7 +545,7 @@ async fn rdp_native_exclusive_delivery_and_fallback() {
     let db = models::init_pool(&dir.path().join("render.db"))
         .await
         .unwrap();
-    let (commands, mut helper) = mpsc::channel(16);
+    let (commands, mut helper) = crate::service::rdp::commands::channel(16);
     let (tx, mut ws) = mpsc::channel(16);
     let (frames, mut native_frames) = mpsc::channel(1);
     let session = Session {
@@ -719,3 +719,47 @@ mod placement;
 ))]
 mod unix;
 mod windows;
+
+#[test]
+fn expected_host_requires_every_original_string_and_rejects_null() {
+    let mut request = json!({"hostId":1,"width":800,"height":600});
+    assert!(serde_json::from_value::<Create>(request.clone())
+        .unwrap()
+        .expected_host
+        .is_none());
+    for invalid in [
+        Value::Null,
+        json!({"addr":"example.invalid","port":3389,"username":"u","domain":""}),
+        json!({"addr":"example.invalid","port":"3389","username":"u"}),
+    ] {
+        request["expectedHost"] = invalid;
+        assert!(serde_json::from_value::<Create>(request.clone()).is_err());
+    }
+    request["expectedHost"] =
+        json!({"addr":"example.invalid","port":"03389","username":"User","domain":""});
+    let h = serde_json::from_value::<Create>(request)
+        .unwrap()
+        .expected_host
+        .unwrap();
+    assert!(h.matches("example.invalid", "03389", "User", ""));
+    for (a, p, u, d) in [
+        ("EXAMPLE.invalid", "03389", "User", ""),
+        ("example.invalid", "3389", "User", ""),
+        ("example.invalid", "03389", "user", ""),
+        ("example.invalid", "03389", "User", "domain"),
+    ] {
+        assert!(!h.matches(a, p, u, d))
+    }
+}
+
+#[test]
+fn paste_feature_marker_handles_legacy_and_chunk_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture");
+    let mut data = vec![0; 65532];
+    std::fs::write(&path, &data).unwrap();
+    assert!(!ipc::supports_paste(&path));
+    data.extend_from_slice(ipc::PASTE_V1.as_bytes());
+    std::fs::write(&path, &data).unwrap();
+    assert!(ipc::supports_paste(&path));
+}

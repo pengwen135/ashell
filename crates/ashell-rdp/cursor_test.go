@@ -117,3 +117,28 @@ func TestCursorWireThrottleAndReplay(t *testing.T) {
 	c.publish(s, f, now.Add(2*time.Second))
 	check(`{"payload":{"epoch":3,"position":null,"shape":{"kind":"default"}},"type":"cursor"}`)
 }
+
+func TestSharedCursorSamplesBetweenFrames(t *testing.T) {
+	s := newSession(connect{})
+	defer s.cancel()
+	s.screen.reset(200, 200)
+	s.screen.pipeline = true
+	s.screen.shared = &surface{id: 1}
+	f := &syntheticCursor{shape: payload{"kind": "default"}}
+	c := cursorStream{enabled: true}
+	now := time.Now()
+	c.publish(s, f, now)
+	if len(s.out) != 1 {
+		t.Fatal("initial cursor")
+	}
+	<-s.out
+	f.state.revision++
+	c.publish(s, f, now.Add(7*time.Millisecond))
+	if len(s.out) != 0 {
+		t.Fatal("early cursor")
+	}
+	c.publish(s, f, now.Add(8*time.Millisecond))
+	if len(s.out) != 1 {
+		t.Fatal("missed cursor")
+	}
+}

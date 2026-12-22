@@ -1,11 +1,33 @@
 import assert from "node:assert/strict"
 import {test} from "node:test"
-import {parseCursor} from "../rdpCursor.ts"
+import {CursorOverlay,parseCursor} from "../rdpCursor.ts"
 import {rdpEnvelope,readEvent} from "../rdp.ts"
 
 const shape={kind:"rgba",width:1,height:1,hotX:0,hotY:0,pixels:"/wCAgA=="}
 const message={epoch:7,position:{x:639,y:359},shape}
 const parse=value=>parseCursor(value,7,640,360)
+
+test("remote hint survives layout until movement or a null hint",t=>{
+  const box={left:10,top:20,width:320,height:180,right:330,bottom:200}
+  const picture={getBoundingClientRect:()=>box,hasAttribute:()=>false,setAttribute(){},removeAttribute(){},append(){}}
+  const layer={style:{},setAttribute(){},addEventListener(){},getContext:()=>({putImageData(){}})}
+  const globals={document:{elementFromPoint:()=>picture,createElement:()=>layer},ImageData:class {}}
+  for(const [name,value] of Object.entries(globals)){
+    const prior=Object.getOwnPropertyDescriptor(globalThis,name)
+    Object.defineProperty(globalThis,name,{value,configurable:true})
+    t.after(()=>{if(prior)Object.defineProperty(globalThis,name,prior);else delete globalThis[name]})
+  }
+  const overlay=new CursorOverlay(picture)
+  overlay.move(30,40)
+  overlay.update(message,7,640,360)
+  overlay.layout()
+  assert.equal(layer.style.transform,"translate3d(319.5px,179.5px,0)")
+  overlay.move(31,41)
+  assert.equal(layer.style.transform,"translate3d(21px,21px,0)")
+  overlay.update(message,7,640,360)
+  overlay.update({...message,position:null},7,640,360)
+  assert.equal(layer.style.transform,"translate3d(21px,21px,0)")
+})
 
 test("cursor accepts straight RGBA, maximum size, null position and both system states",()=>{
   assert.deepEqual([...parse(message).shape.pixels],[255,0,128,128])

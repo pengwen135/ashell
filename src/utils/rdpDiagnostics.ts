@@ -28,6 +28,78 @@ export function nativeReason(value: unknown) {
   }
 }
 
+const perfFields = ["drawMs", "queueMs", "merged", "rttMs"] as const
+type Perf = Partial<Record<typeof perfFields[number], number>>
+export function nativePerf(value: unknown) {
+  const result: Perf = {}
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    for (const key of perfFields) {
+      const n = (value as Record<string, unknown>)[key]
+      if (typeof n === "number" && Number.isFinite(n) && n >= 0) result[key] = n
+    }
+  }
+  return result
+}
+
+function samples() {
+  const values: number[] = []
+  let count = 0
+  return {
+    add(ms: number) {
+      if (Number.isFinite(ms) && ms >= 0) values[count++ % 512] = ms
+    },
+    snapshot() {
+      const sorted = values.slice().sort((a, b) => a - b)
+      return { count, samples: sorted.length, p95Ms: sorted[Math.ceil(sorted.length * .95) - 1] }
+    },
+  }
+}
+export type Cover = "panel" | "overlay" | "hidden" | "clipped" | "clear"
+export function presentationStats() {
+  const input = samples(), userDispatch = samples(), canvas = samples()
+  const moveWait = samples(), moveDispatch = samples()
+  let perf: Perf = {}
+  let cover: Cover = "clear", lastCover: Cover = "clear", recoveries = 0
+  let recoveredFrom: Cover | undefined
+  let recoveredBy: "native" | "canvas" | undefined
+  let pending = false
+  return {
+    input(ms: number, trusted = false) {
+      input.add(ms)
+      if (trusted) userDispatch.add(ms)
+    },
+    canvas: canvas.add,
+    move(wait: number, dispatch: number) {
+      moveWait.add(wait)
+      moveDispatch.add(dispatch)
+    },
+    native(value: unknown) { perf = nativePerf(value) },
+    cover(next: Cover) {
+      if (next === cover) return
+      cover = next
+      if (next !== "clear" && next !== "clipped") { lastCover = next; pending = true }
+    },
+    presented(path: "native" | "canvas") {
+      if (pending && (cover === "clear" || cover === "clipped")) {
+        pending = false
+        recoveredFrom = lastCover
+        recoveredBy = path
+        recoveries++
+      }
+    },
+    snapshot(fps?: number) {
+      const { rttMs, ...native } = perf
+      return {
+        local: { input: input.snapshot(), userDispatch: userDispatch.snapshot(), canvas: canvas.snapshot(), native,
+          moveWait: moveWait.snapshot(), moveDispatch: moveDispatch.snapshot(),
+          fps: typeof fps === "number" && Number.isFinite(fps) && fps >= 0 ? fps : undefined },
+        remote: { rttMs },
+        visibility: { cover, lastCover, recoveries, recoveredFrom, recoveredBy },
+      }
+    },
+  }
+}
+
 export function capabilityReason(value: unknown) {
   switch (value) {
     case "RDP_RUNTIME_UNAVAILABLE": return "runtimeUnavailable"

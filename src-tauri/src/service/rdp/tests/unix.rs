@@ -6,8 +6,12 @@ use tokio::{
     time::timeout,
 };
 
-fn fixture() -> (Arc<Session>, mpsc::Receiver<Value>, mpsc::Receiver<Output>) {
-    let (commands, helper) = mpsc::channel(16);
+fn fixture() -> (
+    Arc<Session>,
+    crate::service::rdp::commands::Receiver,
+    mpsc::Receiver<Output>,
+) {
+    let (commands, helper) = crate::service::rdp::commands::channel(16);
     let (tx, ws) = mpsc::channel(16);
     let session = Arc::new(Session {
         sid: secret(),
@@ -463,7 +467,11 @@ async fn unix_worker_drop_releases_idle_binding_and_fences_old_notices() {
     assert!(commands.try_recv().is_err() && ws.try_recv().is_err());
 }
 
-async fn flush(commands: &mut mpsc::Receiver<Value>, input: &mut ChildStdin, kinds: &[&str]) {
+async fn flush(
+    commands: &mut crate::service::rdp::commands::Receiver,
+    input: &mut ChildStdin,
+    kinds: &[&str],
+) {
     for kind in kinds {
         let cmd = commands.try_recv().unwrap();
         assert_eq!(cmd["type"], *kind);

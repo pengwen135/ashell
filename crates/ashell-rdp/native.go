@@ -45,7 +45,12 @@ func (d device) text(text string) int {
 func (d device) clipboard(data []byte) bool {
 	return C.ash_clipboard(d.p, (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(data))), C.size_t(len(data))) != 0
 }
-func (d device) resize(w, h int) bool { return C.ash_layout(d.p, C.int(w), C.int(h)) != 0 }
+func (d device) resetText() { C.ash_reset_text(d.p) }
+func (d device) pasteBegin(data []byte) bool {
+	return C.ash_paste_begin(d.p, (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(data))), C.size_t(len(data))) != 0
+}
+func (d device) pasteStatus(action int) int { return int(C.ash_paste_status(d.p, C.int(action))) }
+func (d device) resize(w, h int) bool       { return C.ash_layout(d.p, C.int(w), C.int(h)) != 0 }
 
 // The SDK pump owns this memory. Copy pixel bytes only for a new shape
 // or epoch, before the next dispatch can replace the cache entry.
@@ -118,8 +123,8 @@ func goDesktop(token C.uintptr_t, width, height C.uint32_t, initial C.int) C.int
 }
 
 //export goDirty
-func goDirty(token C.uintptr_t, x, y, w, h C.int) {
-	callback(token).screen.mark(int(x), int(y), int(w), int(h))
+func goDirty(token C.uintptr_t, x, y, w, h, first C.int) {
+	callback(token).screen.paint(int(x), int(y), int(w), int(h), first != 0)
 }
 
 //export goFileRevision
@@ -133,12 +138,12 @@ func goFileRevision(token C.uintptr_t, revision C.uint32_t) {
 
 //export goClipboard
 func goClipboard(token C.uintptr_t, data *C.uint8_t, n C.uint32_t) {
-	callback(token).remoteClipboard(unsafe.Slice((*byte)(unsafe.Pointer(data)), int(n)))
+	callback(token).queueClipboard(unsafe.Slice((*byte)(unsafe.Pointer(data)), int(n)))
 }
 
 func (d device) publish(s *session) bool {
 	screen := &s.screen
-	if screen.paused || screen.pending != 0 || !screen.painted || s.busy.Load() || (screen.shared != nil && screen.shared.seq != 0) {
+	if !screen.canCapture() || s.busy.Load() {
 		return true
 	}
 	var stride C.uint32_t
@@ -316,6 +321,16 @@ func runNative(s *session, c *connect) string {
 	}
 	cursor := cursorStream{enabled: os.Getenv("ASHELL_RDP_CURSOR") == "1"}
 	ready := cursor.ready(&s.screen)
+	if s.textToRemote || s.textFromRemote {
+		ready["textPasteV1"] = "ashell-cliprdr-paste-v1"
+	}
+	s.setWake(func() { C.ash_wake(dev.p) })
+	defer s.setWake(nil)
+	if os.Getenv("ASHELL_RDP_PIPELINE") == "1" && (sharedSupported || s.channel != nil) {
+		s.screen.pipeline = true
+		s.screen.queueMetrics = os.Getenv("ASHELL_RDP_QUEUE_METRICS") == "1"
+		ready["sharedPipeline"] = 1
+	}
 	if s.mapping != nil {
 		ready["directoryMapping"] = s.mapping.grant
 		s.mapping.enabled.Store(true)
@@ -343,13 +358,22 @@ func runNative(s *session, c *connect) string {
 			}
 			previous = current
 		}
-		if !s.drain(dev) {
+		if !s.drain(dev) || !s.pollPaste(dev, time.Now(), 0) {
 			return "RDP_INPUT_FAILED"
+		}
+		s.drainClipboard()
+		// The optional cursor only uses an empty FIFO. Sample it before a
+		// continuous stream of shared descriptors can monopolize that slot.
+		earlyCursor := s.screen.pipeline && s.screen.shared != nil
+		if earlyCursor {
+			cursor.publish(s, dev, time.Now())
 		}
 		if !dev.publish(s) {
 			return "RDP_FRAME_FAILED"
 		}
-		cursor.publish(s, dev, time.Now())
+		if !earlyCursor {
+			cursor.publish(s, dev, time.Now())
+		}
 		if s.files != nil && s.ctx.Err() == nil {
 			s.files.pump(dev, time.Now())
 		}

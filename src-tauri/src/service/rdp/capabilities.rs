@@ -145,6 +145,9 @@ impl State {
         self.capabilities.is_some_and(|c| c.drive == Status::Denied)
     }
 
+    pub(super) fn text_allowed(&self) -> bool {
+        self.capabilities.is_some_and(|c| c.text == Status::Allowed)
+    }
     pub(super) fn text_denied(&self) -> bool {
         self.capabilities.is_some_and(|c| c.text == Status::Denied)
     }

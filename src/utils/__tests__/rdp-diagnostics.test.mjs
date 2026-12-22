@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { capabilityReason, nativeReason, presentationRate } from "../rdpDiagnostics.ts"
+import { presentationStats, nativePerf, capabilityReason, nativeReason, presentationRate } from "../rdpDiagnostics.ts"
 import zh from "../../locales/zh-CN/rdp.ts"
 import en from "../../locales/en-US/rdp.ts"
 
@@ -21,6 +21,29 @@ test("FPS is presentations per elapsed second, including idle windows and partia
   meter.frame()
   now=4900
   assert.equal(meter.sample(),0.8)
+})
+
+test("bounded local samples and optional native telemetry export only statistics",()=>{
+  for(const bad of [null,undefined,[],true,{drawMs:"2",merged:NaN,queueMs:Infinity,rttMs:-1}])
+    assert.deepEqual(nativePerf(bad),{})
+  const stats=presentationStats()
+  for(let i=0;i<1024;i++)stats.input(i)
+  stats.canvas(4)
+  stats.canvas(NaN)
+  stats.native({queueMs:2,drawMs:0,merged:4,rttMs:9,host:"private",input:"private",clipboard:"private"})
+  stats.cover("overlay")
+  stats.cover("clear")
+  stats.presented("native")
+  stats.presented("native")
+  const report=stats.snapshot(59.5)
+  assert.deepEqual(report.local,{userDispatch:{count:0,samples:0,p95Ms:undefined},input:{count:1024,samples:512,p95Ms:998},canvas:{count:1,samples:1,p95Ms:4},
+    moveWait:{count:0,samples:0,p95Ms:undefined},moveDispatch:{count:0,samples:0,p95Ms:undefined},
+    native:{queueMs:2,drawMs:0,merged:4},fps:59.5})
+  assert.deepEqual(report.remote,{rttMs:9})
+  assert.deepEqual(report.visibility,{cover:"clear",lastCover:"overlay",recoveries:1,recoveredFrom:"overlay",recoveredBy:"native"})
+  assert.doesNotMatch(JSON.stringify(report),/private/)
+  stats.native(undefined)
+  assert.deepEqual(JSON.parse(JSON.stringify(stats.snapshot())).remote,{})
 })
 
 test("reset, delayed timer, first post-sleep frame and clock discontinuity discard earlier windows",()=>{
@@ -80,4 +103,24 @@ test("current and legacy helper messages stay actionable without forwarding back
     assert.ok(locale.relayConnected.includes(locale.online))
     assert.match(locale.linkScope,/0 FPS/)
   }
+})
+
+test("clipping alone is not recovery and trusted dispatch retains slow events",()=>{
+  const stats=presentationStats()
+  stats.cover("clipped")
+  stats.presented("canvas")
+  stats.cover("clear")
+  stats.presented("native")
+  assert.equal(stats.snapshot().visibility.recoveries,0)
+  stats.cover("overlay")
+  stats.cover("clipped")
+  stats.presented("canvas")
+  stats.presented("canvas")
+  const visibility=stats.snapshot().visibility
+  assert.equal(visibility.recoveries,1)
+  assert.equal(visibility.recoveredFrom,"overlay")
+  stats.input(50)
+  stats.input(32,true)
+  assert.equal(stats.snapshot().local.input.p95Ms,50)
+  assert.equal(stats.snapshot().local.userDispatch.p95Ms,32)
 })

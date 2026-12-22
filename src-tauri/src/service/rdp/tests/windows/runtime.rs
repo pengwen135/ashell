@@ -320,7 +320,10 @@ async fn rdp_runtime_product_loopback() {
                 .unwrap();
         }
         let (key, mut ws) = login.home();
-        let rx = std::mem::replace(&mut login.commands, mpsc::channel(1).1);
+        let rx = std::mem::replace(
+            &mut login.commands,
+            crate::service::rdp::commands::channel(1).1,
+        );
         let db_path = dir.join("test.db");
         let proc = ipc::spawn(
             helper.clone(),

@@ -1,4 +1,27 @@
-//! One in-flight frame per session across all renderers.
+//! One presentable frame. Negotiated native bindings may additionally hold
+//! one owned successor, invisible to ACK and input until its base commits.
+#[cfg(any(test, feature = "desktop"))]
+use super::frame::Frame;
+#[cfg(any(test, feature = "desktop"))]
+use std::time::Instant;
+
+#[cfg(any(test, feature = "desktop"))]
+struct Successor {
+    frame: Frame,
+    queued: Instant,
+    merged: Option<u64>,
+    helper_wait: std::time::Duration,
+}
+
+#[cfg(any(test, feature = "desktop"))]
+#[derive(Default)]
+struct Timing {
+    queued: Option<Instant>,
+    started: Option<Instant>,
+    merged: Option<u64>,
+    helper_wait: std::time::Duration,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Header {
     pub epoch: u32,
@@ -13,6 +36,10 @@ pub(crate) struct Flow {
     epoch: Option<u32>,
     last: Option<u32>,
     pending: Option<u32>,
+    #[cfg(any(test, feature = "desktop"))]
+    successor: Option<Successor>,
+    #[cfg(any(test, feature = "desktop"))]
+    timing: Timing,
     delivered: bool,
     highest: u32,
     refresh: bool,
@@ -34,6 +61,11 @@ impl Flow {
             self.epoch = Some(self.epoch.unwrap_or(1).saturating_add(1));
         }
         self.pending = None;
+        #[cfg(any(test, feature = "desktop"))]
+        {
+            self.successor = None;
+            self.timing = Timing::default();
+        }
         self.last = None;
         self.refresh = false;
     }
@@ -81,10 +113,92 @@ impl Flow {
         self.epoch = Some(frame.epoch);
         self.highest = frame.seq;
         self.pending = Some(frame.seq);
+        #[cfg(any(test, feature = "desktop"))]
+        {
+            self.timing = Timing {
+                queued: Some(Instant::now()),
+                ..Timing::default()
+            };
+        }
         self.delivered = false;
         true
     }
+}
 
+#[cfg(any(test, feature = "desktop"))]
+impl Flow {
+    pub(super) fn discard_successor(&mut self) {
+        self.successor = None;
+    }
+
+    pub(super) fn stage(&mut self, frame: Frame, merged: Option<u64>) -> bool {
+        if self.successor.is_some()
+            || self.refresh
+            || frame.full
+            || self.epoch != Some(frame.epoch)
+            || self.pending != Some(frame.base)
+            || frame.base.checked_add(1) != Some(frame.seq)
+        {
+            return false;
+        }
+        self.successor = Some(Successor {
+            frame,
+            queued: Instant::now(),
+            merged,
+            helper_wait: Default::default(),
+        });
+        true
+    }
+
+    pub(super) fn promote(&mut self) -> Option<Frame> {
+        let next = self.successor.as_ref()?;
+        if !self.caught_up(next.frame.base) {
+            return None;
+        }
+        let next = self.successor.take()?;
+        if !self.offer_header(next.frame.header()) {
+            self.refresh = true;
+            return None;
+        }
+        self.timing.queued = Some(next.queued);
+        self.timing.merged = next.merged;
+        self.timing.helper_wait = next.helper_wait;
+        Some(next.frame)
+    }
+
+    pub(super) fn helper_wait(&mut self, seq: u32, micros: u64) {
+        let wait = std::time::Duration::from_micros(micros);
+        if self.pending(seq) {
+            self.timing.helper_wait = wait;
+        } else if let Some(next) = self.successor.as_mut().filter(|n| n.frame.seq == seq) {
+            next.helper_wait = wait;
+        }
+    }
+    pub(super) fn set_merged(&mut self, merged: Option<u64>) {
+        self.timing.merged = merged;
+    }
+
+    pub(super) fn start_draw(&mut self, seq: u32) {
+        if self.pending(seq) {
+            self.timing.started = Some(Instant::now());
+        }
+    }
+
+    pub(super) fn perf(&self) -> Option<serde_json::Value> {
+        let started = self.timing.started?;
+        let queued = self.timing.queued?;
+        let mut perf = serde_json::json!({
+            "queueMs": started.saturating_duration_since(queued).saturating_add(self.timing.helper_wait).as_secs_f64() * 1000.0,
+            "drawMs": started.elapsed().as_secs_f64() * 1000.0,
+        });
+        if let Some(count) = self.timing.merged {
+            perf["merged"] = count.into();
+        }
+        Some(perf)
+    }
+}
+
+impl Flow {
     pub fn needs_refresh(&mut self) -> bool {
         self.pending.is_none() && std::mem::take(&mut self.refresh)
     }

@@ -42,6 +42,10 @@ pub(in super::super) struct UnixFrames {
 }
 
 impl UnixFrames {
+    pub(in super::super) fn discard_queued(&mut self) {
+        self.pending = None;
+        super::super::native::discard_queued(&mut self.rx);
+    }
     pub(in super::super) async fn next(&mut self) -> Option<Frame> {
         while let Some(frame) = self.rx.recv().await {
             let session = self.session.upgrade()?;

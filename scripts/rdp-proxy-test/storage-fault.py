@@ -3,8 +3,10 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, redirect_stdout
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import sys
 import tempfile
@@ -218,6 +220,8 @@ def scenario(work, kind, fault):
 def main():
     check(len(sys.argv) == 4 and sys.argv[1] in ("control", "fault"),
           "control|fault build-name trusted-fixture-sha256")
+    wasm = runpy.run_path(str(Path(__file__).resolve().parents[1]/"rdp-acceptance/wasm.py"))
+    wasm["inputs"](os.environ)
     mode = sys.argv[1]
     work = Path(tempfile.mkdtemp(dir=BASE, prefix="ops-storage-"+mode+"-"))
     print("Evidence", work/"storage.log", flush=True)

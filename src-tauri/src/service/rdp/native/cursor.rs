@@ -23,6 +23,7 @@ pub(crate) struct Link {
     position: Option<(u32, u32)>,
     changed: watch::Sender<u64>,
     shown: Option<(u64, bool)>,
+    feedback_after: u64,
 }
 
 impl Link {
@@ -41,6 +42,7 @@ impl Link {
             position: None,
             changed,
             shown: None,
+            feedback_after: 0,
         });
         Some(rx)
     }
@@ -72,12 +74,20 @@ impl Link {
     }
 
     pub(crate) fn confirmed(&self, hide: bool) -> bool {
-        self.shown == Some((*self.changed.borrow(), hide))
+        self.shown
+            .is_some_and(|(serial, value)| serial >= self.feedback_after && value == hide)
     }
 
     fn signal(&self) {
         self.changed
             .send_modify(|serial| *serial = serial.wrapping_add(1));
+    }
+
+    // Only remote movement may overtake a fence without changing whether
+    // the local cursor should be hidden. Shape, layout and focus are barriers.
+    pub(crate) fn invalidate_feedback(&mut self) {
+        self.feedback_after = self.changed.borrow().saturating_add(1);
+        self.shown = None;
     }
 
     pub(crate) fn wake(&self) {
@@ -98,7 +108,7 @@ impl Link {
             return;
         }
         self.position = None;
-        self.shown = None;
+        self.invalidate_feedback();
         self.signal();
     }
 
@@ -166,7 +176,7 @@ impl State {
                     && self.size.is_some_and(|(w, h)| p.x < w && p.y < h)
             })
             .map(|p| (p.x, p.y));
-        link.shown = None;
+        link.invalidate_feedback();
         link.signal();
         self.clear_cursor_notice();
     }
@@ -178,6 +188,15 @@ impl State {
             link.leave();
             self.clear_cursor_notice();
         }
+    }
+
+    pub(crate) fn feedback_draw(&self, window: WindowKey, id: u64, serial: u64) -> Option<Draw> {
+        let link = self.native_cursor.as_ref()?;
+        let latest = *link.changed.borrow();
+        if serial < link.feedback_after || serial > latest {
+            return None;
+        }
+        self.cursor_draw(window, id, latest)
     }
 
     // Recheck identity on the STA, immediately before accessing the pane.
@@ -223,7 +242,7 @@ impl Session {
         let Some(Draw::Present {
             epoch: current,
             cursor,
-        }) = state.cursor_draw(window, id, serial)
+        }) = state.feedback_draw(window, id, serial)
         else {
             return;
         };

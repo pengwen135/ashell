@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import {toolbar} from "./test-rdp-ui-toolbar.mjs"
 
 export async function configure(call,state,args){
   state.backend=args.includes("--2d")?"Canvas 2D":args.includes("--gl")?"WebGL2":"WebGPU"
@@ -12,7 +13,12 @@ export async function configure(call,state,args){
 
 export async function flow({en,wait,find,click,fill,shot,size,evaluate,call,state,sleep,select,home}){
   const visible=(selector,text)=>wait(()=>evaluate("!!("+find(selector,text)+")"),selector+" "+text,15000)
-  const bar=text=>click(".rdp-view .bar button",text)
+  const {action:bar,diagnostics}=toolbar({en,evaluate,find,click})
+  const renderer=async expected=>{
+    await diagnostics()
+    await visible(".rdp-view aside dl",expected)
+    await click(".rdp-view aside .dismiss")
+  }
   const box=selector=>evaluate(find(selector)+".getBoundingClientRect().toJSON()")
   const move=(x,y)=>call("Input.dispatchMouseEvent",{type:"mouseMoved",x,y})
   const status=()=>evaluate(`(()=>{
@@ -27,12 +33,11 @@ export async function flow({en,wait,find,click,fill,shot,size,evaluate,call,stat
   }
   const pixel=(image,x,y)=>image.data.readUIntBE(4*(image.width*Math.floor(y)+Math.floor(x)),3)
   await fill(".rdp-view form input[type=password]","fixture")
-  for(const i of [0,1]) await click(".rdp-view form input[type=checkbox]","",i)
   await click(".rdp-view form button.primary")
   await visible(".card","CN=rdp.invalid")
   await click(".card button",en?"Trust once":"仅本次信任")
   await wait(()=>state.acks.length===1,"first ACK",20000)
-  await visible(".tools",state.backend)
+  await renderer(state.backend)
   const session=state.sessions[0]
   const report=()=>console.log(state.backend,"desktop",session.seq,"ACK",state.acks.length)
   report()
@@ -59,6 +64,13 @@ export async function flow({en,wait,find,click,fill,shot,size,evaluate,call,stat
   assert.equal(pixel(first,overlay.x+overlay.width/2,overlay.y+1),0x0c5688)
   assert.ok(await evaluate(`document.elementFromPoint(${local}).classList.contains("picture")`))
   send(shape("00ff00ff"),{x:420,y:220})
+  await wait(()=>evaluate(`(()=>{
+    const canvas=document.querySelector(".remote-cursor canvas,canvas.remote-cursor")
+    const rgba=canvas?.getContext("2d")?.getImageData(8,12,1,1).data
+    const box=canvas?.getBoundingClientRect()
+    return rgba?.[0]===0 && rgba[1]===255 && rgba[2]===0 && !!box &&
+      Math.abs(box.x+8*${scale}-${remote[0]})<2 && Math.abs(box.y+12*${scale}-${remote[1]})<2
+  })()`),"server hint positions only the cursor layer")
   const second=await shot("cursor-hint")
   assert.equal(pixel(second,...remote),0x00ff00)
   assert.equal(pixel(second,...local),0x0c5688)
@@ -89,7 +101,7 @@ export async function flow({en,wait,find,click,fill,shot,size,evaluate,call,stat
   await check(false,false)
   await move(local[0]+1,local[1])
   await check(true,true)
-  await bar(en?"Display":"显示")
+  await diagnostics()
   await move(...local)
   await check(false,false)
   await click(".rdp-view aside .dismiss")
@@ -121,7 +133,7 @@ export async function flow({en,wait,find,click,fill,shot,size,evaluate,call,stat
   await check(false,false)
   const guest=(await call("Target.getTargets")).targetInfos.find(t=>t.url.includes("kind=rdp"))
   await select((await call("Target.attachToTarget",{targetId:guest.targetId,flatten:true})).sessionId)
-  await visible(".tools",en?"Connected":"已连接")
+  await visible(".rdp-view .bar .status",en?"Connected":"已连接")
   const guestBox=await box(".picture")
   await move(guestBox.left+40,guestBox.top+40)
   await check(false,false)
@@ -130,7 +142,7 @@ export async function flow({en,wait,find,click,fill,shot,size,evaluate,call,stat
   await bar(en?"Return to tab":"收回到标签页")
   await wait(()=>state.owners.includes(3),"reclaim",15000)
   await select(home)
-  await visible(".tools",state.backend)
+  await renderer(state.backend)
   const back=await box(".viewport")
   await move(back.left+110,back.top+160)
   await check(false,false)
@@ -148,7 +160,7 @@ export async function flow({en,wait,find,click,fill,shot,size,evaluate,call,stat
       const before=session.seq
       await evaluate(`document.querySelector(".picture canvas:first-child").dispatchEvent(new Event("contextlost"))`)
       await wait(()=>state.acks.length===before+1,"rebuilt desktop ACK",15000)
-      await visible(".tools",backend)
+      await renderer(backend)
       await check(false,false)
       send(shape(),null,before)
       await sleep(100)

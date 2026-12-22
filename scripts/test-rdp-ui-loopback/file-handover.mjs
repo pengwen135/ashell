@@ -2,6 +2,7 @@
 // is gated. Never keep HTTP headers, tickets or control tokens in the trace.
 import assert from "node:assert/strict"
 import {parseFrame} from "../../src/utils/rdpFrame.ts"
+import {toolbar} from "../test-rdp-ui-toolbar.mjs"
 
 const size=8388731
 const stops=[1,2,3].map(i=>Math.floor(size*i/4))
@@ -141,9 +142,9 @@ function splitPicker(){
   },{capture:true,once:true})
 }
 
-export async function handover({en,stage,wait,visible,click,shot,evaluate,call,state,home,select,paths,choose,complete}){
+export async function handover({en,stage,wait,visible,find,click,shot,evaluate,call,state,home,select,paths,choose,complete}){
   const probe=state.fileProbe
-  const bar=label=>click(".rdp-view .bar button",label)
+  const {action:bar}=toolbar({en,evaluate,find,click})
   const files=en?"Files":"文件传输"
   const dismiss=()=>click(".rdp-view aside .dismiss")
   const refresh=()=>click(".retrieval button",en?"Refresh":"刷新")
@@ -236,11 +237,8 @@ export async function handover({en,stage,wait,visible,click,shot,evaluate,call,s
     const guest=(await call("Target.attachToTarget",{targetId:popup.targetId,flatten:true})).sessionId
     await call("Network.enable",{maxPostDataSize:0},guest)
     await wait(()=>probe.pendingUpgrade,"guest upgrade")
-    const guard=await call("Runtime.evaluate",{expression:`(()=>{
-      Object.defineProperty(navigator,"clipboard",{value:undefined})
-      document.execCommand=()=>false
-      return navigator.clipboard===undefined && Object.hasOwn(document,"execCommand")
-    })()`},guest)
+    const guard=await call("Runtime.evaluate",{expression:`navigator.clipboard===undefined &&
+      Object.hasOwn(navigator,"clipboard") && Object.hasOwn(document,"execCommand")`},guest)
     assert.equal(guard.result.value,true)
     probe.pendingUpgrade()
     probe.pendingUpgrade=undefined
@@ -248,7 +246,7 @@ export async function handover({en,stage,wait,visible,click,shot,evaluate,call,s
     await activate(guest,home,2)
     await wait(()=>evaluate("!document.querySelector('.rdp-view .exchange') && !document.querySelector('.rdp-view .picture').getClientRects().length"),"home retired")
     await select(guest)
-    await visible(".rdp-view .tools",en?"Connected":"已连接")
+    await visible(".rdp-view .bar .status",en?"Connected":"已连接")
     await bar(files)
     await checkpoint(guest,2,stops[0])
     gate.resume()
@@ -260,7 +258,7 @@ export async function handover({en,stage,wait,visible,click,shot,evaluate,call,s
     await bar(en?"Return to tab":"收回到标签页")
     await activate(home,guest,3)
     await wait(async()=>!(await targets()).length,"retired guest closed")
-    await visible(".rdp-view .tools",en?"Connected":"已连接")
+    await visible(".rdp-view .bar .status",en?"Connected":"已连接")
     await bar(files)
     await checkpoint(home,3,stops[1])
     gate.resume()

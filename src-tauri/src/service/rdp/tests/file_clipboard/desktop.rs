@@ -4,13 +4,13 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,
 };
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use worker::{Item, Platform};
 
 struct Harness {
     session: Arc<Session>,
     window: Window,
-    commands: mpsc::Receiver<Value>,
+    commands: crate::service::rdp::commands::Receiver,
     ws: mpsc::Receiver<Output>,
 }
 
@@ -167,7 +167,7 @@ async fn expired_commit_cannot_leave_the_private_writer() {
 
 impl Harness {
     fn new() -> Self {
-        let (sender, commands) = mpsc::channel(4);
+        let (sender, commands) = crate::service::rdp::commands::channel(4);
         let (tx, ws) = mpsc::channel(16);
         let window = Window::mock("main", 1);
         let session = Arc::new(Session {

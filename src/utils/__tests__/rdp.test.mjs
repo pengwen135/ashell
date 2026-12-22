@@ -5,7 +5,7 @@ import { defaultProfile, hostProtocol, parseAccount, position, scan, validSize, 
 import { parseFrame, canvasRenderer } from "../rdpFrame.ts"
 import zh from "../../locales/zh-CN/rdp.ts"
 import en from "../../locales/en-US/rdp.ts"
-import { sharingRequest } from "../rdp.ts"
+import { preferenceKey, readPreferences, savePreferences, sharingDefaults, validPaste, expectedHost, sameHost, sharingRequest } from "../rdp.ts"
 
 test("file clipboard grants are independent of text and drive and omit both fields when off",()=>{
   for(const drive of [true,false]) for(const directional of [true,false])
@@ -28,7 +28,7 @@ test("file clipboard grants are independent of text and drive and omit both fiel
 })
 
 test("default, old hosts, explicit unknown protocols and RDP", () => {
-  assert.deepEqual(defaultProfile(), { domain: "", width: 1280, height: 720, scale: "fit", dynamic_resolution: false })
+  assert.deepEqual(defaultProfile(), { domain: "", width: 1280, height: 720, scale: "fit", dynamic_resolution: true })
   assert.equal(hostProtocol(undefined), "ssh")
   assert.equal(hostProtocol(""), undefined)
   assert.equal(hostProtocol("vnc"), undefined)
@@ -111,6 +111,48 @@ test("PNG decode failure never publishes a partial batch", async () => {
     await renderer.render(frame,()=>true)
     assert.equal(commits,1)
   } finally { delete globalThis.createImageBitmap; delete globalThis.document }
+})
+
+test("sharing persists only direction booleans, isolated by host, address, port and account", async t => {
+  const saved = new Map()
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage")
+  Object.defineProperty(globalThis, "localStorage", { configurable:true, value:{
+    getItem:key=>saved.get(key) ?? null, setItem:(key,value)=>saved.set(key,value),
+  }})
+  t.after(()=>{if(previous) Object.defineProperty(globalThis,"localStorage",previous); else delete globalThis.localStorage})
+  const host={protocol:"rdp",id:12,addr:"server.invalid",port:"3389",username:"example-user",rdp_profile:{domain:"EXAMPLE"}}
+  const key=await preferenceKey(host)
+  assert.ok(key)
+  assert.deepEqual(readPreferences(key),sharingDefaults())
+  assert.equal(savePreferences(key,{toRemote:false,fileFromRemote:false,path:"private",ticket:"private"}),true)
+  assert.equal(savePreferences(key,{fromRemote:false}),true)
+  assert.deepEqual(readPreferences(key),{toRemote:false,fromRemote:false,fileToRemote:true,fileFromRemote:false})
+  assert.doesNotMatch(JSON.stringify([...saved]),/example-user|server\.invalid|EXAMPLE|private|ticket|path/)
+  for(const patch of [{id:13},{port:"3391"},{addr:"other.invalid"},{username:"second"},{rdp_profile:{domain:"OTHER"}}])
+    assert.deepEqual(readPreferences(await preferenceKey({...host,...patch})),sharingDefaults())
+  saved.set(key,'{"toRemote":"true","fromRemote":1}')
+  assert.deepEqual(readPreferences(key),sharingDefaults(false))
+  saved.set(key,"invalid")
+  assert.deepEqual(readPreferences(key),sharingDefaults(false))
+  saved.delete(key)
+  localStorage.setItem=()=>{throw Error("denied")}
+  assert.equal(savePreferences(key,{toRemote:false}),false)
+  assert.deepEqual(readPreferences(key),sharingDefaults(false))
+})
+
+test("a paste preserves Chinese text and surrogate pairs within the WS Unicode limit",()=>{
+  const value=("文".repeat(1023)+"🌐\r\n").repeat(32)
+  assert.ok(validPaste(value))
+  assert.ok(validPaste("🌐".repeat(32768)))
+  for(const value of ["","a\0b","a".repeat(131073),"文".repeat(50000)])assert.equal(validPaste(value),false)
+})
+
+test("create identity preserves raw strings and only defaults a missing domain",()=>{
+  const host={id:1,protocol:"rdp",addr:"Guest.Example",port:"03389",username:"Alice"}
+  assert.deepEqual(expectedHost(host),{addr:host.addr,port:host.port,username:host.username,domain:""})
+  assert.ok(sameHost(host,{...host,rdp_profile:{domain:""}}))
+  for(const changed of [{id:2},{protocol:"ssh"},{addr:"guest.example"},{port:"3389"},{username:"alice"},{rdp_profile:{domain:" "}}])
+    assert.equal(sameHost(host,{...host,...changed}),false)
 })
 
 test("one-time attach and stale or foreign control events", () => {

@@ -14,6 +14,7 @@ struct ash_session {
     rdpContext context; /* freerdp_context_new allocates the whole structure */
     uintptr_t token;
     BOOL connected, certificate_accepted;
+    HANDLE input_event;
     int failure;
     CRITICAL_SECTION lock;
     pSendChannelData send_channel;
@@ -34,6 +35,8 @@ struct ash_session {
     ash_files files;
     BOOL to_remote, from_remote;
     BOOL clip_ready, requesting, superseded, request_again;
+    /* Anonymous format-list receipts are shared with file publications. */
+    int paste_status; /* 0 idle, 1 waiting, 2 accepted, -1 refused */
     BYTE* text;
     UINT32 text_size;
     ash_cursor cursor;

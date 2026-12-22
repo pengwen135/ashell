@@ -187,6 +187,7 @@ pub async fn stream(ws: WebSocketUpgrade) -> Response {
             let mut start = Instant::now();
             let mut count = 0;
             let mut bytes = 0;
+            let mut queued = None;
             loop {
                 tokio::select! {
                     output = rx.recv() => {
@@ -194,6 +195,13 @@ pub async fn stream(ws: WebSocketUpgrade) -> Response {
                             Some(Output::Frame(frame)) if !binding.0.canvas_pending(&binding.1, frame.seq) => continue,
                             Some(Output::Frame(frame)) => (Message::Binary(frame.bytes), Some(frame.seq)),
                             Some(Output::Json(event)) if !binding.0.event_current(&binding.1, &event) => continue,
+                            Some(Output::Json(event)) if event["type"] == "textPasteReady" => {
+                                if !send(&mut ws, Message::Text(event.to_string().into())).await {
+                                    break;
+                                }
+                                binding.0.paste_ready_sent(&binding.1, &event["payload"]);
+                                continue;
+                            }
                             Some(Output::Json(event)) => (Message::Text(event.to_string().into()), None),
                             None => break,
                         };
@@ -204,7 +212,10 @@ pub async fn stream(ws: WebSocketUpgrade) -> Response {
                             binding.0.delivered(&binding.1, seq);
                         }
                     }
-                    message = ws.recv() => {
+                    _ = binding.0.input_ready(), if queued.is_some() => {
+                        let _ = binding.0.input(&binding.1, queued.take().unwrap());
+                    }
+                    message = ws.recv(), if queued.is_none() => {
                         if start.elapsed() >= Duration::from_secs(1) {
                             start = Instant::now();
                             count = 0;
@@ -221,9 +232,12 @@ pub async fn stream(ws: WebSocketUpgrade) -> Response {
                                     break;
                                 }
                                 let Ok(event) = serde_json::from_str::<Envelope>(&text) else { break };
-                                // Never relay the caller's JSON directly into the helper.
-                                if binding.0.input(&binding.1, event).is_err() {
-                                    continue;
+                                // Evaluate paste decisions at receipt. An early commit
+                                // cannot wait for Ready, and cancellation has reserved room.
+                                if event.paste_decision() {
+                                    let _ = binding.0.input(&binding.1, event);
+                                } else {
+                                    queued = Some(event);
                                 }
                             }
                             Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}

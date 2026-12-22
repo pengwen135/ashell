@@ -35,8 +35,7 @@ func (c *cursorStream) ready(d *desktop) payload {
 	return p
 }
 
-// Called after input and frame publication. Sample the latest state at
-// most once per 20ms. Keep at most one optional event in the FIFO and
+// Sample after input. Keep at most one optional event in the FIFO and
 // retry from current state on pressure, without cancelling the session.
 func (c *cursorStream) publish(s *session, source cursorSource, now time.Time) {
 	d := &s.screen
@@ -61,7 +60,11 @@ func (c *cursorStream) publish(s *session, source cursorSource, now time.Time) {
 	}
 	select {
 	case s.out <- output{event: b}:
-		c.last, c.epoch, c.next = state, d.epoch, now.Add(20*time.Millisecond)
+		interval := 20 * time.Millisecond
+		if d.pipeline && d.shared != nil {
+			interval = 8 * time.Millisecond
+		}
+		c.last, c.epoch, c.next = state, d.epoch, now.Add(interval)
 	default:
 	}
 }

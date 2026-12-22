@@ -4,11 +4,12 @@ import {join} from "node:path"
 import {createHash} from "node:crypto"
 import zh from "../src/locales/zh-CN/rdp.ts"
 import enUS from "../src/locales/en-US/rdp.ts"
+import {toolbar} from "./test-rdp-ui-toolbar.mjs"
 
 export async function flow({en,wait,find,click,fill,shot,size,evaluate,call,state,home,downloads,select}){
   const locale=en?enUS:zh
   const visible=(selector,text="")=>wait(()=>evaluate("!!("+find(selector,text)+")"),selector+" "+text)
-  const bar=text=>click(".rdp-view .bar button",text)
+  const {action:bar}=toolbar({en,evaluate,find,click})
   const files=async()=>{
     await bar(en?"Files":"文件传输")
     await visible('[data-drive="allowed"]')
@@ -23,10 +24,8 @@ export async function flow({en,wait,find,click,fill,shot,size,evaluate,call,stat
   }))`)
   async function intercept(){
     await evaluate(`(()=>{
-      window.copies=[]
-      Object.defineProperty(navigator,"clipboard",{value:Object.freeze({
-        writeText:async text=>{window.copies.push(text)}
-      })})
+      if(!window.clip || !Object.hasOwn(navigator,"clipboard")) throw Error("Missing isolated clipboard")
+      window.copies=clip.writes
       document.execCommand=()=>{throw Error("Legacy clipboard disabled")}
     })()`)
   }
@@ -60,7 +59,8 @@ export async function flow({en,wait,find,click,fill,shot,size,evaluate,call,stat
   }
   await intercept()
   await fill(".rdp-view form input[type=password]","fixture")
-  for(const i of [0,1]) await click(".rdp-view form input[type=checkbox]","",i)
+  await click(".rdp-view form button[aria-expanded]")
+  for(const i of [0,2]) await click(".rdp-view form input[type=checkbox]","",i)
   await state.login.submit({drive:true})
   await visible(".rdp-view .card","CN=rdp.invalid")
   await visible(".rdp-view .card","2020-01-02T03:04:05Z / 2099-01-02T03:04:05Z")
@@ -68,7 +68,7 @@ export async function flow({en,wait,find,click,fill,shot,size,evaluate,call,stat
   assert.ok(cert.fingerprint==="CD".repeat(32) && cert.pinEligible===true &&
     cert.remembered===false && cert.changed===false)
   await click(".card button",en?"Trust once":"仅本次信任")
-  await visible(".rdp-view .tools",en?"Connected":"已连接")
+  await visible(".rdp-view .bar .status",en?"Connected":"已连接")
   assert.deepEqual(state.decisions,[{accept:true,remember:false}])
   assert.equal((state.events().match(/decision true/g)||[]).length,1)
   state.channel(1)
@@ -123,7 +123,7 @@ export async function flow({en,wait,find,click,fill,shot,size,evaluate,call,stat
   const guest=await wait(async()=>(await call("Target.getTargets")).targetInfos.find(t=>t.url.includes("kind=rdp")),"guest")
   await select((await call("Target.attachToTarget",{targetId:guest.targetId,flatten:true})).sessionId)
   await wait(()=>state.owners.includes(2),"ownership",15000)
-  await visible(".rdp-view .tools",en?"Connected":"已连接")
+  await visible(".rdp-view .bar .status",en?"Connected":"已连接")
   await intercept()
   await files()
   await visible(".exchange [role=status]",locale.fileNameConflict)

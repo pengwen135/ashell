@@ -17,6 +17,7 @@ FILES = """
 .cargo/config.toml index.html ai-harness.html env.d.ts vite.config.ts eslint.config.js
 package.json package-lock.json tsconfig.json tsconfig.app.json tsconfig.node.json
 public/icon.png public/icon-nobg.png public/icon.ico public/tauri.svg public/vite.svg
+docs/rdp-experience.md
 skills/ashell-cli/SKILL.md
 src-tauri/build.rs src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json
 src-tauri/tauri.windows.conf.json src-tauri/capabilities/default.json
@@ -37,25 +38,31 @@ TREES = {
     "crates/ashell-rdp": "go c h",
     "crates/rdp-renderer/src": "rs wgsl",
     "crates/rdp-web/src": "rs wgsl",
-    "scripts/rdp-acceptance": "py md",
+    "scripts/rdp-acceptance": "py md ps1",
     "scripts/rdp-bench": "py h",
     "scripts/rdp-loopback": "py c h cmake mjs",
     "scripts/rdp-proxy-test": "py mjs ps1",
     "scripts/test-rdp-tauri": "py mjs rs html md",
-    "scripts/test-rdp-ui-loopback": "py mjs",
+    "scripts/test-rdp-ui-loopback": "py mjs h",
 }
 # Detect an incomplete checkout even before comparing it with an earlier inventory.
 REQUIRED = """
 src/components/RdpView.vue src/components/RdpScreen.vue src/utils/rdpNativeCursor.ts
 src-tauri/src/service/rdp/native/cursor.rs src-tauri/src/service/rdp/files/snapshot.rs
 src-tauri/src/service/rdp/files.rs src-tauri/src/service/rdp/storage.rs
+src-tauri/src/service/rdp/commands.rs crates/ashell-rdp/paste.go crates/ashell-rdp/paste_test.go
 crates/rdp-renderer/src/cursor.wgsl crates/rdp-web/src/lib.rs crates/ashell-rdp/cursor.go
 scripts/rdp-acceptance/freeze.py scripts/test-rdp-ui.mjs scripts/test-rdp-ui-rust.mjs
 scripts/test-rdp-ui-pipe.mjs scripts/test-rdp-ui-login.mjs scripts/test-rdp-ui-login-test.mjs
 scripts/rdp-acceptance/test_freeze.py scripts/rdp-acceptance/README.md
 scripts/rdp-acceptance/wasm.py scripts/rdp-acceptance/test_wasm.py scripts/rdp-loopback/resize-ui.py
 scripts/test-rdp-ui-cursor.mjs scripts/test-rdp-ui-fixture.mjs scripts/test-rdp-ui-input.mjs
+scripts/test-rdp-ui-contract.mjs scripts/test-rdp-ui-contract-test.mjs scripts/test-rdp-ui-shortcuts.mjs
+scripts/test-rdp-ui-experience.mjs scripts/test-rdp-ui-cleanup.mjs scripts/test-rdp-ui-reuse.mjs
+scripts/test-rdp-ui-toolbar.mjs scripts/test-rdp-tauri/presentation.mjs
+scripts/rdp-acceptance/windows-regression.ps1
 scripts/rdp-loopback/peer.c scripts/rdp-loopback/channels.h scripts/rdp-loopback/files-peer.h
+scripts/rdp-loopback/repaint-peer.h
 scripts/test-rdp-tauri/run.mjs scripts/test-rdp-tauri/verify.mjs scripts/test-rdp-tauri/replay.mjs
 scripts/test-rdp-tauri/cursor-page.mjs scripts/test-rdp-tauri/cursor-replay.mjs
 scripts/rdp-proxy-test/build.mjs scripts/rdp-proxy-test/run.py
@@ -87,6 +94,7 @@ scripts/rdp-acceptance/unix-peer.py scripts/rdp-acceptance/test_unix_peer.py
 scripts/test-rdp-ui-flow.mjs scripts/test-rdp-ui-session.mjs scripts/test-rdp-ui-proxy.mjs
 scripts/test-rdp-ui-loopback/file-handover.mjs scripts/test-rdp-ui-loopback/files.mjs
 scripts/test-rdp-ui-loopback/files.py scripts/test-rdp-ui-loopback/flow.mjs scripts/test-rdp-ui-loopback/peer.mjs
+scripts/test-rdp-ui-loopback/paste.mjs scripts/test-rdp-ui-loopback/paste-peer.h
 scripts/rdp-loopback/files.py scripts/rdp-loopback/build.py scripts/rdp-loopback/run.py
 scripts/rdp-loopback/cursor-peer.h scripts/rdp-loopback/cursor-handover.mjs scripts/rdp-loopback/cursor-ui.mjs
 scripts/rdp-loopback/resize-peer.h scripts/rdp-loopback/resize-ui.mjs
@@ -189,12 +197,20 @@ def component(name):
             and not (os.name == "nt" and os.path.isreserved(name)), "noncanonical path")
 
 
-def info(path):
+LINKED_TOOLS = {
+    f"ashell-rdp-build/{toolchain}/bin/{program}.exe"
+    for toolchain in ("loopback/ucrt64", "ucrt64")
+    for program in ("gcc", "pkg-config")
+}
+
+
+def info(path, allow_hardlink=False):
     entry = path.lstat()
     reparse = getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
     require(not stat.S_ISLNK(entry.st_mode) and not reparse, "link or reparse point")
     if not stat.S_ISDIR(entry.st_mode):
-        require(stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1, "special or hard-linked file")
+        require(stat.S_ISREG(entry.st_mode) and (allow_hardlink or entry.st_nlink == 1),
+                "special or hard-linked file")
     return entry
 
 
@@ -209,12 +225,12 @@ def directory(path):
     return path
 
 
-def file_at(root, name):
+def file_at(root, name, allow_hardlink=False):
     for part in name.split("/"):
         component(part)
     path = root/name
     directory(path.parent)
-    require(stat.S_ISREG(info(path).st_mode), "expected file")
+    require(stat.S_ISREG(info(path, allow_hardlink).st_mode), "expected file")
     return path
 
 
@@ -313,14 +329,34 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def inventory(root, names, copy_to=None):
+def identity(entry):
+    return (stable_identity(entry), entry.st_ctime_ns)
+
+
+def stable_identity(entry):
+    return (entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtime_ns, entry.st_nlink,
+            getattr(entry, "st_birthtime_ns", None))
+
+
+def inventory(root, names, copy_to=None, *, offline_resources=False):
+    require(not offline_resources or copy_to is None, "tool inventory is read-only")
     rows = {}
     created = set()
     for name in names:
-        source = file_at(root, name)
+        linked_tool = offline_resources and name in LINKED_TOOLS
+        source = file_at(root, name, linked_tool)
+        before = identity(info(source, linked_tool)) if linked_tool else None
         with source.open("rb") as stream:
             if copy_to is None:
+                if linked_tool:
+                    handle = identity(os.fstat(stream.fileno()))
+                    # Windows reports different ctime semantics for path and handle stats.
+                    require((handle[0] == before[0] if os.name == "nt" else handle == before),
+                            "tool changed before read")
                 rows[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+                if linked_tool:
+                    require(identity(os.fstat(stream.fileno())) == handle and
+                            identity(info(source, True)) == before, "tool changed during read")
                 continue
             parent = directory(copy_to)
             for part in name.split("/")[:-1]:
@@ -375,7 +411,7 @@ def verify(dest, trusted, repo=None, tools=None):
         if repo is not None and group == "node_modules":
             compare(rows, inventory(repo/"node_modules", dependencies(repo)), "live dependencies")
         if tools is not None and group == "resources":
-            compare(rows, inventory(tools, resources(tools)), "offline resources")
+            compare(rows, inventory(tools, resources(tools), offline_resources=True), "offline resources")
 
 
 def publish(dest, name, data):
@@ -395,11 +431,11 @@ def create(repo, tools, dest):
     snapshots = {
         "source": inventory(repo, sources(repo), dest/"source"),
         "node_modules": inventory(repo/"node_modules", dependencies(repo), dest/"node_modules"),
-        "resources": inventory(tools, resources(tools)),
+        "resources": inventory(tools, resources(tools), offline_resources=True),
     }
     # Re-enumerate the live allowlist as well as hashing all frozen bytes.
     compare(snapshots["node_modules"], inventory(repo/"node_modules", dependencies(repo)), "live dependencies")
-    compare(snapshots["resources"], inventory(tools, resources(tools)), "offline resources")
+    compare(snapshots["resources"], inventory(tools, resources(tools), offline_resources=True), "offline resources")
     compare(snapshots["source"], inventory(repo, sources(repo)), "live source")
     manifests = {}
     for group, rows in snapshots.items():

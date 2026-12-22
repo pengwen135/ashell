@@ -5,7 +5,7 @@ export { nativePoint } from "./rdpNativeCursor.ts"
 
 export type NativeBinding = RdpControl & { viewId: string }
 export interface PictureRect { x: number; y: number; width: number; height: number }
-export interface NativePresented { seq: number; epoch: number; full: boolean; backend: string; cursorVersion?: unknown }
+export interface NativePresented { seq: number; epoch: number; full: boolean; backend: string; cursorVersion?: unknown; perf?: unknown }
 type Layout = PictureRect & NativeBinding & { revision: number; visible: boolean } & Partial<NativeCursorFields>
 export interface NativeBridge {
   layout(layout: Layout): Promise<boolean>
@@ -44,28 +44,41 @@ export function nativeRect(picture: HTMLElement, viewport: HTMLElement): Picture
   // fractional fit dimensions unless a scrollbar consumes part of that axis.
   const width = viewport.clientWidth === viewport.offsetWidth ? clip.width : viewport.clientWidth
   const height = viewport.clientHeight === viewport.offsetHeight ? clip.height : viewport.clientHeight
-  if (!fits(box, { x: clip.x, y: clip.y, width, height }) ||
-      !fits(box, { x: 0, y: 0, width: innerWidth, height: innerHeight })) return
-  // null means covered (block input), undefined means clipped (allow scrolling).
+  const visible = {
+    left: Math.max(box.left, clip.x, 0), top: Math.max(box.top, clip.y, 0),
+    right: Math.min(box.right, clip.x + width, innerWidth),
+    bottom: Math.min(box.bottom, clip.y + height, innerHeight),
+  }
+  if (visible.right - visible.left < 1 || visible.bottom - visible.top < 1) return
+  // Check only the visible portion, including a scrolled original-size canvas.
   const overlays = document.querySelectorAll(
     '[role="dialog"],[role="menu"],[aria-modal="true"],.n-popover,.n-dropdown-menu,.n-modal-mask,' +
+    '.rdp-view:fullscreen > .bar,.hosts-panel,.local-files-panel,.ai-panel,.hostinfo-panel,.forward-panel,.tmux-panel,.sftp-panel,' +
     '.n-drawer,.n-drawer-mask,.qc-backdrop,.settings-modal,.broadcast-popover,.n-message,.n-notification,.n-tooltip,.n-base-select-menu,.n-dialog,.n-loading-bar-container',
   )
+  let toolbar: Element | undefined
   for (const overlay of overlays) {
     if (overlay.contains(picture)) continue
+    const full = document.fullscreenElement
+    if (full?.contains(picture) && !full.contains(overlay) && !overlay.matches(":modal")) continue
     const r = overlay.getBoundingClientRect()
-    if (r.width && r.height && r.right > box.left && r.left < box.right &&
-        r.bottom > box.top && r.top < box.bottom && getComputedStyle(overlay).visibility !== "hidden") return null
-  }
-  // WebView2 can round the last half pixel to the exclusive window edge.
-  const right = Math.min(innerWidth - 1, box.right - .5)
-  const bottom = Math.min(innerHeight - 1, box.bottom - .5)
-  for (const x of [box.left + .5, box.left + box.width / 2, right]) {
-    for (const y of [box.top + .5, box.top + box.height / 2, bottom]) {
-      const hit = document.elementFromPoint(x, y)
-      if (!hit || !picture.contains(hit)) return null
+    if (r.width && r.height && r.right - visible.left > .001 && visible.right - r.left > .001 &&
+        r.bottom - visible.top > .001 && visible.bottom - r.top > .001 && getComputedStyle(overlay).visibility !== "hidden") {
+      if (full && overlay.matches(".rdp-view:fullscreen > .bar")) toolbar = overlay
+      else return null
     }
   }
+  // WebView2 can round the last half pixel to the exclusive window edge.
+  const right = Math.min(innerWidth - 1, visible.right - .5)
+  const bottom = Math.min(innerHeight - 1, visible.bottom - .5)
+  for (const x of [visible.left + .5, (visible.left + visible.right) / 2, right]) {
+    for (const y of [visible.top + .5, (visible.top + visible.bottom) / 2, bottom]) {
+      const hit = document.elementFromPoint(x, y)
+      if (!hit || (!picture.contains(hit) && !toolbar?.contains(hit))) return null
+    }
+  }
+  if (toolbar || !fits(box, { x: clip.x, y: clip.y, width, height }) ||
+      !fits(box, { x: 0, y: 0, width: innerWidth, height: innerHeight })) return
   return { x: box.x, y: box.y, width: box.width, height: box.height }
 }
 
@@ -82,7 +95,7 @@ export class NativeSurface {
   private attached = false
   private transitioning = false
   private bridge: NativeBridge
-  private changed: (mode: "switch" | "web" | "native" | "failed" | "unsafe") => void
+  private changed: (mode: "switch" | "web" | "native" | "failed" | "unsafe", wasBound?: boolean) => void
 
   constructor(bridge: NativeBridge, changed: NativeSurface["changed"], host?: NativeCursorHost) {
     this.bridge = bridge
@@ -92,6 +105,7 @@ export class NativeSurface {
 
   get reserved() { return this.transitioning || !!this.desired || this.attached }
   get active() { return !this.transitioning && !!this.desired && this.attached }
+  get switching() { return this.transitioning }
 
   matches(binding: NativeBinding) {
     return this.active && binding === this.desired
@@ -146,7 +160,9 @@ export class NativeSurface {
     const signature = [box.x, box.y, box.width, box.height, dpi].join(",")
     if (!force && this.desired === binding && signature === this.signature) return this.operation
     if (this.desired && this.desired !== binding) void this.detach()
-    if (!this.transitioning && (!this.desired || signature !== this.signature)) {
+    // Geometry is not a new stream. Rust may reuse the texture without
+    // producing a full frame or a new epoch for a window move.
+    if (!this.transitioning && !this.desired) {
       this.pointer?.reset()
       this.transitioning = true
       this.changed("switch")
@@ -155,26 +171,30 @@ export class NativeSurface {
     this.box = box
     this.signature = signature
     const revision = ++this.revision
+    const lifetime = this.lifetime
     this.operation = this.operation.then(async () => {
       if (revision !== this.revision) return
       let accepted = false
       try {
         accepted = await this.bridge.layout({ ...binding, ...box, visible: true, revision, ...this.pointer?.begin(revision) }) === true
       } catch { /* a missing or failed native command must fall back */ }
+      // A queued detach still owns a successful in-flight bind.
+      if (accepted && lifetime === this.lifetime) this.attached = true
       if (revision !== this.revision) return
       this.pointer?.complete(revision, accepted)
       if (!accepted) {
         this.pointer?.reset()
         this.transitioning = true
+        this.desired = undefined
         this.changed("switch")
-        if (await this.remove(binding, this.lifetime) && revision === this.revision) {
+        const wasBound = this.attached
+        if (await this.remove(binding, lifetime) && lifetime === this.lifetime) {
           this.attached = false
-          this.desired = undefined
+          if (revision !== this.revision) return
           this.transitioning = false
-          this.changed("failed")
+          this.changed("failed", wasBound)
         }
-      } else if (!this.attached || this.transitioning) {
-        this.attached = true
+      } else if (this.transitioning) {
         this.transitioning = false
         this.changed("native")
       }
@@ -192,9 +212,12 @@ export class NativeSurface {
     this.transitioning = true
     this.changed("switch")
     this.operation = this.operation.then(async () => {
-      if (await this.remove(binding, lifetime) && revision === this.revision) {
-        this.attached = this.transitioning = false
-        this.changed("web")
+      const wasBound = this.attached
+      if (await this.remove(binding, lifetime) && lifetime === this.lifetime) {
+        this.attached = false
+        if (revision !== this.revision) return
+        this.transitioning = false
+        this.changed("web", wasBound)
       }
     })
     return this.operation

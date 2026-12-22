@@ -93,28 +93,29 @@ export class CursorOverlay {
     }
     this.paint()
   }
-  move(x: number, y: number) {
+  move(x: number, y: number, box?: DOMRect) {
     this.client = { x, y }
-    if (this.snapshot) this.snapshot.position = null
-    this.paint()
+    if (!this.snapshot) return
+    this.snapshot.position = null
+    this.paint(box)
   }
   layout() {
-    if (this.client) this.move(this.client.x, this.client.y)
+    if (this.client && this.snapshot) this.paint()
   }
-  private paint() {
+  private paint(bounds?: DOMRect) {
     if (!this.client || !this.snapshot) return this.hide()
     const { x, y } = this.client
-    const box = this.picture.getBoundingClientRect()
+    const box = bounds ?? this.picture.getBoundingClientRect()
     if (!box.width || !box.height || x < box.left || x >= box.right || y < box.top || y >= box.bottom ||
         document.elementFromPoint(x, y) !== this.picture) return this.hide()
-    const { shape, position } = this.snapshot
+    const { shape } = this.snapshot
     if (shape.kind === "rgba" && this.layer) {
-      const px = position?.x ?? Math.floor((x - box.left) * this.width / box.width)
-      const py = position?.y ?? Math.floor((y - box.top) * this.height / box.height)
-      this.layer.style.left = (px - shape.hotX) * 100 / this.width + "%"
-      this.layer.style.top = (py - shape.hotY) * 100 / this.height + "%"
+      const hint = this.snapshot.position
+      const px = (hint ? hint.x * box.width / this.width : x - box.left) - shape.hotX * box.width / this.width
+      const py = (hint ? hint.y * box.height / this.height : y - box.top) - shape.hotY * box.height / this.height
+      this.layer.style.transform = `translate3d(${px}px,${py}px,0)`
       this.layer.hidden = false
     } else if (this.layer) this.layer.hidden = true
-    this.picture.setAttribute("data-remote-pointer", "")
+    if (!this.picture.hasAttribute("data-remote-pointer")) this.picture.setAttribute("data-remote-pointer", "")
   }
 }

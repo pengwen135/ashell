@@ -8,6 +8,7 @@ import { useHostStore } from "@/stores/hosts"
 import { useApiStore } from "@/stores/api"
 import { useHostsPin } from "@/composables/useHostsPin"
 import { useDrawerWidth } from "@/composables/useDrawerWidth"
+import { preferenceKey, savePreferences, type SharingPreferences } from "@/utils/rdp"
 import type { Host, HostCreate, HostNode, HostUpdate } from "@/types"
 
 const props = defineProps<{
@@ -75,16 +76,21 @@ function onEditHost(host: Host) {
   formOpen.value = true
 }
 
-async function onFormSubmit(data: HostCreate | HostUpdate) {
+async function onFormSubmit(data: HostCreate | HostUpdate, sharing?: Partial<SharingPreferences>) {
+  if (formSubmitting.value) return
+  async function persist(saved: Host) {
+    if (sharing && Object.keys(sharing).length && !savePreferences(await preferenceKey(saved), sharing))
+      message.warning(t("rdp.preferencesFailed"))
+  }
   formSubmitting.value = true
   try {
     if (formMode.value === "create") {
-      await store.addHost(data as HostCreate)
+      await store.addHost(data as HostCreate, persist)
       message.success(t("hosts.message.created"))
     } else {
       const target = formInitial.value
       if (!target) return
-      await store.editHost(target.id, data as HostUpdate)
+      await store.editHost(target.id, data as HostUpdate, persist)
       message.success(t("hosts.message.saved"))
     }
     formOpen.value = false
@@ -142,6 +148,7 @@ defineExpose({ onEditHost })
       :class="{ open: props.open, resizing: resizing, pinned: hostsPinned }"
       :style="panelStyle"
       :aria-hidden="!props.open"
+      :inert="!props.open"
     >
       <div class="hosts-body">
         <HostTree
@@ -182,6 +189,8 @@ defineExpose({ onEditHost })
 
 <style scoped>
 .hosts-panel {
+  box-sizing: border-box;
+  overflow: clip;
   position: fixed;
   top: var(--ashell-header-h);
   left: 0;
@@ -218,7 +227,7 @@ defineExpose({ onEditHost })
 .resize-handle {
   position: absolute;
   top: 0;
-  right: -3px;
+  right: 0;
   width: 6px;
   height: 100%;
   cursor: col-resize;

@@ -39,7 +39,7 @@ reject("guest advertised native",r=>replace(r,/^JS 2 64 /,"JS 2 64 1 1"),/native
 reject("native renderer advertised",r=>replace(r,/^JS 1 80 /,"JS 1 80 1 1"),/native capability/)
 for(const line of ["BIND 1 1 1 256 240","NATIVE 1 1 1","C_FENCE 1 1 1 1 1 0","C_FOCUS 2","INPUT 1 0"])
   reject(line,r=>r.lines.push(line),/forbidden native/)
-for(const line of ["JS 1 90 1 1","JS 2 212 1 1","JS 1 98 0 0"])
+for(const line of ["JS 1 89 0 0","JS 2 88 800 600","JS 1 90 1 1","JS 2 212 1 1","JS 1 98 0 0"])
   reject(line,r=>r.lines.push(line),/native feedback/)
 reject("relogin",r=>r.lines.push("LOGIN 2"),/duplicate LOGIN/)
 reject("guest not cloaked",r=>replace(r,/^CLOAK 2$/),/CLOAK 2/)

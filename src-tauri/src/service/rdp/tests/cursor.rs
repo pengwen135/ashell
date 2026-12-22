@@ -4,8 +4,12 @@ use super::super::{
 };
 use super::*;
 
-fn fixture() -> (Arc<Session>, mpsc::Receiver<Value>, mpsc::Receiver<Output>) {
-    let (commands, rx) = mpsc::channel(16);
+fn fixture() -> (
+    Arc<Session>,
+    crate::service::rdp::commands::Receiver,
+    mpsc::Receiver<Output>,
+) {
+    let (commands, rx) = crate::service::rdp::commands::channel(16);
     let (tx, output) = mpsc::channel(16);
     let session = Arc::new(Session {
         sid: secret(),
@@ -782,6 +786,93 @@ mod native_overlay {
     }
 
     #[tokio::test]
+    async fn rebuild_retires_queued_full_and_successor_before_new_epoch() {
+        let (s, mut cmd, _queue) = fixture();
+        s.lock().size = Some((200, 200));
+        let (_changes, mut rx) = bind(&s);
+        let full = |epoch, seq| Frame::parse(batch(epoch, seq, 0, 200, true), 200, 200).unwrap();
+        {
+            let mut state = s.lock();
+            let old = full(2, 1);
+            assert!(state.flow.offer(&old));
+            state.native.as_ref().unwrap().submit(old).unwrap();
+            assert!(state.flow.stage(
+                Frame::parse(batch(2, 2, 1, 20, false), 200, 200).unwrap(),
+                Some(0)
+            ));
+            native::discard_queued(&mut rx);
+            state.reset_flow(true);
+            assert!(state.flow.promote().is_none());
+            let new = full(3, 3);
+            assert!(state.flow.offer(&new));
+            state.native.as_ref().unwrap().submit(new).unwrap();
+        }
+        s.presented(17, 2, 1, true);
+        assert!(cmd.try_recv().is_err());
+        assert_eq!(rx.try_recv().unwrap().seq, 3);
+        s.presented(17, 3, 3, true);
+        assert_eq!(cmd.try_recv().unwrap()["payload"]["seq"], 3);
+        assert!(s.lock().flow.caught_up(3));
+    }
+
+    #[tokio::test]
+    async fn native_successor_waits_for_fence_and_reports_only_local_metrics() {
+        let (s, mut cmd, queue) = fixture();
+        let mut out = canvas(&s, queue);
+        event(&s, "ready", json!({"width":200,"height":200,"cursor":1})).await;
+        next_json(&mut out, "ready").await;
+        let (_changes, mut frames) = bind(&s);
+        let delta = |seq| Frame::parse(batch(2, seq, seq - 1, 20, false), 200, 200).unwrap();
+        {
+            let mut state = s.lock();
+            let full = Frame::parse(batch(2, 1, 0, 200, true), 200, 200).unwrap();
+            assert!(state.flow.offer(&full));
+            state.flow.set_merged(Some(7));
+            state.flow.helper_wait(1, 2500);
+            state.flow.start_draw(1);
+            assert!(!state.flow.stage(delta(3), Some(8)));
+            assert!(state.flow.stage(delta(2), Some(9)));
+            state.flow.helper_wait(2, 4500);
+            assert!(!state.flow.stage(delta(2), Some(10)));
+            assert!(state.flow.promote().is_none());
+        }
+        s.presented(17, 2, 2, false);
+        s.presented(17, 1, 1, true);
+        assert!(cmd.try_recv().is_err() && frames.try_recv().is_err());
+        assert!(!s.lock().flow.interactive());
+        for (seq, merged) in [(1, 7), (2, 9)] {
+            s.presented(17, 2, seq, seq == 1);
+            assert_eq!(
+                cmd.try_recv().unwrap(),
+                json!({"type":"ack","payload":{"seq":seq}})
+            );
+            let receipt = next_json(&mut out, "nativePresented").await;
+            let perf = &receipt["payload"]["perf"];
+            assert_eq!(perf.as_object().unwrap().len(), 3);
+            assert_eq!(perf["merged"], merged);
+            assert!(perf["queueMs"].as_f64().unwrap() >= if seq == 1 { 2.5 } else { 4.5 });
+            for field in ["drawMs", "queueMs"] {
+                assert!(perf[field]
+                    .as_f64()
+                    .is_some_and(|v| v.is_finite() && v >= 0.0));
+            }
+            if seq == 1 {
+                assert_eq!(frames.try_recv().unwrap().seq, 2);
+                let mut state = s.lock();
+                assert!(state.flow.interactive());
+                state.flow.start_draw(2);
+            }
+        }
+        assert!(s.lock().flow.caught_up(2));
+        let mut state = s.lock();
+        assert!(state.flow.offer(&delta(3)));
+        assert!(state.flow.stage(delta(4), Some(12)));
+        state.reset_flow(true);
+        assert!(state.flow.promote().is_none() && state.flow.perf().is_none());
+        assert!(!state.flow.interactive());
+    }
+
+    #[tokio::test]
     async fn native_opt_in_requires_helper_and_layout() {
         for helper in [None, Some(0), Some(2), Some(1)] {
             let (s, mut cmd, queue) = fixture();
@@ -1090,7 +1181,12 @@ mod native_overlay {
             s.cursor_completed(window, id, serial, epoch);
         }
         silent(&mut out).await;
+        for x in 0..150 {
+            s.receive_cursor(json!({"epoch":2,"position":{"x":x,"y":1}}));
+        }
+        event(&s, "cursor", rgba.clone()).await;
         s.cursor_completed(MAIN, 17, first, 2);
+        let _ = *changes.borrow_and_update();
         let status = next_json(&mut out, "nativeCursor").await;
         assert_eq!(
             status["payload"],
@@ -1103,7 +1199,7 @@ mod native_overlay {
         for i in 0..1000 {
             s.receive_cursor(json!({"epoch":2,"position":{"x":i%200,"y":i/200}}));
         }
-        assert!(!s.event_current("owner", &status));
+        assert!(s.event_current("owner", &status));
         changes.changed().await.unwrap();
         let latest = *changes.borrow_and_update();
         assert!(matches!(
@@ -1256,4 +1352,313 @@ mod native_overlay {
         assert!(s.lock().cursor_draw(MAIN, 17, clear).is_none());
         silent(&mut out).await;
     }
+}
+
+#[tokio::test]
+async fn confirmed_paste_requires_matching_live_ready() {
+    let (mut s, mut cmd, mut out) = fixture();
+    Arc::get_mut(&mut s).unwrap().sharing.text_to_remote = true;
+    event(
+        &s,
+        "ready",
+        json!({"width":200,"height":200,"textPasteV1":ipc::PASTE_V1}),
+    )
+    .await;
+    event(&s, "capabilities", json!({"textClipboard":true})).await;
+    frame(&s, "owner", 1, 1).await;
+    while out.try_recv().is_ok() {}
+    assert_eq!(cmd.try_recv().unwrap()["type"], "ack");
+    let send = |key: &str, generation: u64, kind: &str, payload: Value| {
+        s.input(
+            key,
+            serde_json::from_value(json!({
+                "version":1,"sid":s.sid,"viewId":"primary","generation":generation,
+                "requestId":1,"type":kind,"payload":payload
+            }))
+            .unwrap(),
+        )
+    };
+    let start = |id: u32| {
+        send(
+            "owner",
+            1,
+            "textPaste",
+            json!({"id":id,"text":"a","confirm":true}),
+        )
+    };
+    let commit = |id: u32| send("owner", 1, "textPasteCommit", json!({"id":id})).unwrap();
+    let cancel = |id: u32| send("owner", 1, "textPasteCancel", json!({"id":id})).unwrap();
+    let receipt = |out: &mut mpsc::Receiver<Output>, kind: &str, payload: Value| {
+        let Output::Json(v) = out.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(v["type"], kind);
+        assert_eq!(v["payload"], payload);
+        v
+    };
+    for (id, flag) in [(1, json!(false)), (2, json!(1)), (3, Value::Null)] {
+        send(
+            "owner",
+            1,
+            "textPaste",
+            json!({"id":id,"text":"a","confirm":flag}),
+        )
+        .unwrap();
+        receipt(&mut out, "textPasteResult", json!({"id":id,"ok":false}));
+    }
+    start(4).unwrap();
+    event(&s, "textPasteReady", json!({"id":4})).await;
+    assert!(out.try_recv().is_err());
+    let queued = cmd.try_recv().unwrap();
+    assert_eq!(
+        queued,
+        json!({"type":"textPaste","payload":{"id":4,"text":"a"}})
+    );
+    cancel(4);
+    assert!(!s.paste_write_allowed(&queued));
+    receipt(&mut out, "textPasteResult", json!({"id":4,"ok":false}));
+    assert_eq!(
+        cmd.try_recv().unwrap(),
+        json!({"type":"textReset","payload":{"id":1}})
+    );
+    event(&s, "textResetDone", json!({"id":1})).await;
+    start(5).unwrap();
+    assert!(s.paste_write_allowed(&cmd.try_recv().unwrap()));
+    commit(5);
+    event(&s, "textPasteReady", json!({"id":4})).await;
+    assert!(cmd.try_recv().is_err() && out.try_recv().is_err());
+    for _ in 0..2 {
+        event(&s, "textPasteReady", json!({"id":5})).await;
+    }
+    let ready = receipt(&mut out, "textPasteReady", json!({"id":5}));
+    assert!(s.event_current("owner", &ready));
+    assert!(!s.event_current("other", &ready));
+    s.paste_ready_sent("other", &ready["payload"]);
+    commit(5);
+    assert!(cmd.try_recv().is_err());
+    s.paste_ready_sent("owner", &ready["payload"]);
+    for kind in ["textPasteCommit", "textPasteCancel"] {
+        assert!(send("other", 1, kind, json!({"id":5})).is_err());
+        assert!(send("owner", 2, kind, json!({"id":5})).is_err());
+        for p in [
+            json!({"id":0}),
+            json!({"id":"5"}),
+            json!({"id":5,"extra":1}),
+            json!({"id":4294967296u64}),
+        ] {
+            assert!(send("owner", 1, kind, p).is_err());
+        }
+    }
+    cancel(4);
+    commit(4);
+    assert!(cmd.try_recv().is_err() && out.try_recv().is_err());
+    commit(5);
+    commit(5);
+    let grant = cmd.try_recv().unwrap();
+    assert_eq!(grant, json!({"type":"textPasteCommit","payload":{"id":5}}));
+    assert!(cmd.try_recv().is_err());
+    assert!(!s.event_current("owner", &ready));
+    cancel(5);
+    cancel(5);
+    assert!(!s.paste_write_allowed(&grant));
+    receipt(&mut out, "textPasteResult", json!({"id":5,"ok":false}));
+    assert_eq!(cmd.try_recv().unwrap()["type"], "textReset");
+    event(&s, "textResetDone", json!({"id":2})).await;
+    start(6).unwrap();
+    assert!(s.paste_write_allowed(&cmd.try_recv().unwrap()));
+    event(&s, "textPasteResult", json!({"id":5,"ok":true})).await;
+    event(&s, "textPasteReady", json!({"id":6})).await;
+    let ready = receipt(&mut out, "textPasteReady", json!({"id":6}));
+    s.age_paste();
+    assert!(!s.event_current("owner", &ready));
+    commit(6);
+    receipt(&mut out, "textPasteResult", json!({"id":6,"ok":false}));
+    assert_eq!(cmd.try_recv().unwrap()["type"], "textReset");
+    event(&s, "textResetDone", json!({"id":3})).await;
+    start(7).unwrap();
+    assert!(s.paste_write_allowed(&cmd.try_recv().unwrap()));
+    event(&s, "textPasteReady", json!({"id":7})).await;
+    let ready = receipt(&mut out, "textPasteReady", json!({"id":7}));
+    s.paste_ready_sent("owner", &ready["payload"]);
+    commit(7);
+    let grant = cmd.try_recv().unwrap();
+    assert!(s.paste_write_allowed(&grant));
+    assert!(!s.paste_write_allowed(&grant));
+    event(&s, "textPasteResult", json!({"id":7,"ok":true})).await;
+    receipt(&mut out, "textPasteResult", json!({"id":7,"ok":true}));
+    start(8).unwrap();
+    for _ in 0..15 {
+        s.command("ack", json!({"seq":1})).unwrap();
+    }
+    cancel(8);
+    assert!(*s.stop.borrow());
+    assert!(!s.paste_write_allowed(&cmd.try_recv().unwrap()));
+}
+
+#[tokio::test]
+async fn sent_commit_waits_for_helper_or_reports_unknown_once() {
+    for outcome in ["accepted", "cancelled", "timeout", "pipe", "handover"] {
+        let (mut s, mut cmd, mut out) = fixture();
+        Arc::get_mut(&mut s).unwrap().sharing.text_to_remote = true;
+        event(
+            &s,
+            "ready",
+            json!({"width":200,"height":200,"textPasteV1":ipc::PASTE_V1}),
+        )
+        .await;
+        event(&s, "capabilities", json!({"textClipboard":true})).await;
+        frame(&s, "owner", 1, 1).await;
+        while out.try_recv().is_ok() {}
+        assert_eq!(cmd.try_recv().unwrap()["type"], "ack");
+        let send = |kind: &str, payload: Value| {
+            let envelope = json!({
+                "version":1,"sid":s.sid,"viewId":"primary","generation":1,
+                "requestId":1,"type":kind,"payload":payload
+            });
+            s.input("owner", serde_json::from_value(envelope).unwrap())
+        };
+        let request = json!({"id":1,"text":"a","confirm":true});
+        send("textPaste", request.clone()).unwrap();
+        assert!(s.paste_write_allowed(&cmd.try_recv().unwrap()));
+        event(&s, "textPasteReady", json!({"id":1})).await;
+        let Output::Json(ready) = out.try_recv().unwrap() else {
+            panic!()
+        };
+        s.paste_ready_sent("owner", &ready["payload"]);
+        send("textPasteCommit", json!({"id":1})).unwrap();
+        let commit = cmd.try_recv().unwrap();
+        assert!(s.paste_write_allowed(&commit));
+        for _ in 0..2 {
+            send("textPasteCancel", json!({"id":1})).unwrap();
+        }
+        assert_eq!(cmd.try_recv().unwrap()["type"], "textReset");
+        assert!(cmd.try_recv().is_err() && out.try_recv().is_err());
+        assert!(!s.paste_write_allowed(&commit));
+        let unknown = json!({"id":1,"unknown":true,"retryable":false});
+        let expected = match outcome {
+            "pipe" => {
+                s.finish();
+                unknown
+            }
+            "timeout" => {
+                s.age_paste();
+                s.expire_paste();
+                s.expire_paste();
+                unknown
+            }
+            "handover" => {
+                s.lock().authority.generation += 1;
+                s.reset_text(&mut s.lock()).unwrap();
+                event(&s, "textPasteResult", json!({"id":1,"ok":true})).await;
+                assert!(out.try_recv().is_err());
+                continue;
+            }
+            _ => {
+                let result = json!({"id":1,"ok":outcome=="accepted"});
+                event(&s, "textPasteResult", result.clone()).await;
+                result
+            }
+        };
+        let Output::Json(result) = out.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(result["type"], "textPasteResult");
+        assert_eq!(result["payload"], expected);
+        assert!(s.event_current("owner", &result));
+        assert!(!s.event_current("other", &result));
+        assert!(send("textPaste", request).is_err());
+        if outcome != "pipe" {
+            event(&s, "textPasteResult", json!({"id":1,"ok":true})).await;
+            assert!(out.try_recv().is_err() && cmd.try_recv().is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn paste_receipts_require_live_grant_and_exact_request() {
+    let (mut s, mut cmd, mut out) = fixture();
+    Arc::get_mut(&mut s).unwrap().sharing.text_to_remote = true;
+    event(
+        &s,
+        "ready",
+        json!({"width":200,"height":200,"textPasteV1":ipc::PASTE_V1}),
+    )
+    .await;
+    event(&s, "capabilities", json!({"textClipboard":true})).await;
+    frame(&s, "owner", 1, 1).await;
+    while out.try_recv().is_ok() {}
+    assert_eq!(cmd.try_recv().unwrap()["type"], "ack");
+    let send = |id: u64, text: &str| {
+        let event = json!({
+            "version":1, "sid":s.sid, "viewId":"primary", "generation":1, "requestId":id,
+            "type":"textPaste","payload":{"id":id,"text":text}
+        });
+        s.input("owner", serde_json::from_value(event).unwrap())
+    };
+    let result = |out: &mut mpsc::Receiver<Output>, id: u32, ok: bool| {
+        let Output::Json(v) = out.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(v["type"], "textPasteResult");
+        assert_eq!(v["payload"], json!({"id":id,"ok":ok}));
+    };
+    assert!(send(0, "a").is_err() && send(4294967296, "a").is_err());
+    send(1, &"界".repeat(43691)).unwrap();
+    result(&mut out, 1, false);
+    send(2, &"a".repeat(131072)).unwrap();
+    assert!(s.paste_write_allowed(&cmd.try_recv().unwrap()));
+    assert!(send(2, "b").is_err());
+    event(&s, "textPasteReady", json!({"id":1})).await;
+    assert!(cmd.try_recv().is_err());
+    event(&s, "textPasteReady", json!({"id":2})).await;
+    event(&s, "textPasteReady", json!({"id":2})).await;
+    let commit = cmd.try_recv().unwrap();
+    assert!(s.paste_write_allowed(&commit) && cmd.try_recv().is_err());
+    event(&s, "textPasteResult", json!({"id":2,"ok":true})).await;
+    result(&mut out, 2, true);
+    assert!(!s.paste_write_allowed(&commit));
+    send(3, "a").unwrap();
+    assert!(s.paste_write_allowed(&cmd.try_recv().unwrap()));
+    event(&s, "textPasteResult", json!({"id":3,"ok":true})).await;
+    result(&mut out, 3, false);
+    send(4, "a").unwrap();
+    assert!(s.paste_write_allowed(&cmd.try_recv().unwrap()));
+    event(&s, "textPasteReady", json!({"id":4})).await;
+    let old = cmd.try_recv().unwrap();
+    s.lock().revoked = true;
+    assert!(!s.paste_write_allowed(&old));
+    s.lock().revoked = false;
+    s.lock().authority.generation += 1;
+    assert!(!s.paste_write_allowed(&old));
+    event(&s, "textPasteResult", json!({"id":4,"ok":true})).await;
+    assert!(out.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn text_owner_rejects_late_clipboard_until_matching_reset() {
+    let (mut s, mut cmd, mut out) = fixture();
+    Arc::get_mut(&mut s).unwrap().sharing.text_from_remote = true;
+    event(
+        &s,
+        "ready",
+        json!({"width":200,"height":200,"textPasteV1":ipc::PASTE_V1}),
+    )
+    .await;
+    out.try_recv().unwrap();
+    for id in 1..=2 {
+        s.reset_text(&mut s.lock()).unwrap();
+        assert_eq!(
+            cmd.try_recv().unwrap(),
+            json!({"type":"textReset","payload":{"id":id}})
+        );
+    }
+    event(&s, "textResetDone", json!({"id":1})).await;
+    event(&s, "clipboard", json!({"text":"A"})).await;
+    assert!(out.try_recv().is_err());
+    event(&s, "textResetDone", json!({"id":2})).await;
+    event(&s, "clipboard", json!({"text":"B"})).await;
+    let Output::Json(msg) = out.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(msg["payload"], json!({"text":"B"}));
 }

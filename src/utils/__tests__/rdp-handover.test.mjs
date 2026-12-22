@@ -21,9 +21,9 @@ const ready = { ...size, preview:true }
 
 const rendezvousId="d2fdfc01-788a-4633-88e5-91c460acf567"
 const search="?newwin=1&kind=rdp&rendezvous="+rendezvousId
-function setup(standalone = false, handover = true, clipboardDirections, desktop=false, clipboard) {
+function setup(standalone = false, handover = true, clipboardDirections, desktop=false, clipboard, options={}) {
   const calls = [], sockets = [], messages = []
-  const initial = { hostId:1, active:true, visible:true, standalone }
+  const initial = { hostId:1, active:true, visible:true, standalone, restored:options.restored }
   const props = clipboard ? reactive(initial) : initial
   const events = new EventTarget()
   const doc = Object.assign(new EventTarget(), {hidden:false,hasFocus:()=>true,execCommand:()=>false})
@@ -44,6 +44,8 @@ function setup(standalone = false, handover = true, clipboardDirections, desktop
   const bindings = {
     ...diagnosticsHelpers,...protocol,...channels, defineProps:()=>props,defineEmits:()=>()=>{},useI18n:()=>({t:k=>k}),
     ...fileClipboard,
+    readPreferences:()=>options.preferences ?? protocol.sharingDefaults(false),
+    savePreferences:(_,changes)=>{options.saved?.push(changes);return true},
     ...mapping,
     createDirectoryMapping:render=>mapping.createDirectoryMapping(render,clipboard?.mapping ??
       (async()=>{throw Error("No native calls in this fixture")})),
@@ -51,14 +53,14 @@ function setup(standalone = false, handover = true, clipboardDirections, desktop
       clipboard?.files ?? {invoke(){throw Error("No native calls in this fixture")}}),
     useHostStore:()=>({}),ref,shallowRef:ref,computed:f=>({ get value(){ return f() } }),
     watch(){},onMounted(fn){ mounted=fn },onBeforeUnmount(fn){ unmount=fn },defineExpose(){},
-    window:{ confirm:()=>true,close:()=>calls.push("window.close"),setTimeout:()=>0,setInterval:()=>0,
+    window:{ confirm:()=>true,close:()=>calls.push("window.close"),setTimeout:options.setTimeout ?? (()=>0),setInterval:()=>0,
       addEventListener:events.addEventListener.bind(events),removeEventListener:events.removeEventListener.bind(events) },
-    document:doc, navigator:{clipboard:undefined},nextTick:()=>Promise.resolve(),takeOsDrop:event=>event.paths,
+    document:doc, navigator:{clipboard:undefined},nextTick:fn=>fn?Promise.resolve().then(fn):Promise.resolve(),takeOsDrop:event=>event.paths,
     pasteText:()=>clipboard?.read() ?? Promise.reject(Error("disabled")),
-    copyText:()=>clipboard?.write() ?? Promise.reject(Error("disabled")),
+    copyText:value=>clipboard?.write(value) ?? Promise.reject(Error("disabled")),
     isWeb:!desktop,location:{protocol:"https:",search},WebSocket:Socket,
     rdpRendezvous:new Function(pairingCode)().rdpRendezvous,
-    getHost:async()=>({id:1,protocol:"rdp",name:"test"}),streamUrl:async()=>"wss://app/api/rdp/stream",
+    getHost:async()=>({id:1,protocol:"rdp",name:"test",addr:"example.test",port:"3389",username:"user",rdp_profile:{dynamic_resolution:false},...options.host}),streamUrl:async()=>"wss://app/api/rdp/stream",
     openRdpWindow(_,approve,failed,desktopDirect){open={approve,failed,desktopDirect}; return ()=>{}},
     pairRdpWindow:async (id,desktopDirect)=>{target=id; port.desktopDirect=desktopDirect; return port},
     rdp:{
@@ -72,13 +74,13 @@ function setup(standalone = false, handover = true, clipboardDirections, desktop
     },
   }
   if (clipboard) Object.assign(bindings, {
-    ref:vueRef, shallowRef, computed, watch, useHostStore:()=>({findHost:()=>undefined}),
+    ref:vueRef, shallowRef, computed, watch, useHostStore:()=>options.store ?? ({findHost:()=>undefined}),
   })
   const view = new Function(...Object.keys(bindings),code+
     ";const directory={mappingCaps,mappingMode,mappingStage,chooseMapping,resetMapping,boundMode,mappingPeer,mappingRevoker,mappingController,mappingBound,mappingHint};"+
-    ";return {canResume,reopen,canClose,reconnectSharing,link,size,directory,nativeCopyConfirmation,fileStageLabel,fileAction,fileState,fileGrants,filePeer,fileAllowed,fileCanOperate,fileSupportV1,hasFileClip,fileClipHint,sharingState,drop,nativeDrop,fileRevoker,reconnect,clip,toggle,notice,sendText,caps,profile,remote,resizeEnabled,rdp,detail,canRemember,filesRevision,pathAccess,driveStatus,driveBlocked,revokeText,inbound,outbound,login,decision,move,screen,files,control,preview,send,onSynced,phase,moved,interactive,requestReturn,drive,toRemote,fromRemote,pairing,resume,disconnect,pagehide}")(...Object.values(bindings))
+    ";return {toolbar,toolbarKey,full,revealed,panel,copyOffer,manualPaste,confirmCopy,beginCopy,pasteGesture,changeOptions,needPassword,password,canResume,reopen,canClose,reconnectSharing,link,size,directory,nativeCopyConfirmation,fileStageLabel,fileAction,fileState,fileGrants,filePeer,fileAllowed,fileCanOperate,fileSupportV1,hasFileClip,fileClipHint,sharingState,drop,nativeDrop,fileRevoker,reconnect,clip,toggle,notice,sendText,caps,profile,remote,resizeEnabled,rdp,detail,canRemember,filesRevision,pathAccess,driveStatus,driveBlocked,revokeText,inbound,outbound,login,decision,move,screen,files,control,preview,send,onSynced,phase,moved,interactive,requestReturn,drive,toRemote,fromRemote,pairing,resume,disconnect,pagehide}")(...Object.values(bindings))
   view.screen.value = {
-    release(){},reset(...args){calls.push(["reset",...args])},
+    pasteFocused:()=>true,focusInput(){},release(){},snapshot(){},reset(...args){calls.push(["reset",...args])},
     bindNative:async()=>calls.push("detach"),activate:()=>calls.push("activate"),detachNative:async()=>{},
     accept:()=>calls.push("draw"),
   }
@@ -776,9 +778,11 @@ test("create precedes bind, no attach on stale identity, mismatched bind or canc
     assert.equal(ui.commands.filter(c=>c[0]==="rdp_mapping_discard").length,1)
   }
   const created=Promise.withResolvers(),ui=await mappingHome()
-  ui.rdp.create=()=>created.promise
+  const submitted=Promise.withResolvers()
+  ui.rdp.create=()=>{submitted.resolve();return created.promise}
   await ui.chooseMapping()
   const login=ui.login()
+  await submitted.promise
   ui.props.hostId=2
   ui.props.hostId=1
   created.resolve({sid:"sid",controlToken:"old",ticket:"never"})
@@ -956,6 +960,7 @@ async function clipboardHome({desktop=true,features=fileV1,from=true,to=true,dri
   ui.rdp.capabilities=async()=>({...await capabilities(),...features,...(folder?mappingV1:{})})
   await ui.mounted()
   if(folder)await ui.chooseMapping()
+  // Simulate this client having previously turned both directions off.
   assert.deepEqual({...ui.fileGrants.value},{toRemote:false,fromRemote:false})
   ui.loginHint=ui.fileClipHint.value
   ui.writes=writes
@@ -981,6 +986,363 @@ test("Web, older hosts, invalid versions and unchecked grants keep the old reque
     ui.ws.event("capabilities",fileSignals)
     for(const d of fileClipboard.fileDirections)await ui.fileAction("prepare",d)()
     assert.deepEqual(ui.commands,[])
+    ui.unmount()
+  }
+})
+
+test("saved password connects once, restored tabs stay idle and authentication errors prompt only",async()=>{
+  for(const restored of [true,false]){
+    const ui=setup(false,true,true,true,undefined,{
+      restored,host:{has_password:true},preferences:protocol.sharingDefaults(),
+    })
+    ui.rdp.capabilities=async()=>({available:true,handover:true,clipboardDirections:true,textClipboard:true,
+      renderers:["canvas2d"],fileTransfer:true,...fileV1})
+    await ui.mounted()
+    assert.equal(ui.sockets.length,restored?0:1)
+    if(restored)await ui.reopen()
+    assert.deepEqual(ui.calls.find(c=>c?.fileClipboard),protocol.sharingRequest(true,false,true,true,{toRemote:true,fromRemote:true}))
+    assert.equal(ui.profile.value.dynamic_resolution,false)
+    ui.ws.onopen()
+    ui.ws.event("error",{code:"RDP_AUTHENTICATION_FAILED"})
+    assert.equal(ui.phase.value,"credentials")
+    assert.equal(ui.needPassword.value,true)
+    assert.equal(ui.changeOptions.value,false)
+    assert.equal(ui.password.value,"")
+    assert.equal(ui.sockets.length,1)
+    ui.unmount()
+  }
+  const prompt=setup(false,true,true,false,undefined,{host:{has_password:false}})
+  await prompt.mounted()
+  assert.equal(prompt.phase.value,"credentials")
+  assert.equal(prompt.needPassword.value,true)
+  assert.equal(prompt.changeOptions.value,false)
+  assert.equal(prompt.sockets.length,0)
+  prompt.unmount()
+})
+
+test("changing sharing on a saved host waits for confirmation and remembers supported directions only",async()=>{
+  const saved=[]
+  const ui=setup(false,true,true,true,undefined,{host:{has_password:true},preferences:protocol.sharingDefaults(),saved})
+  ui.rdp.capabilities=async()=>({available:true,handover:true,clipboardDirections:true,textClipboard:true,
+    renderers:["canvas2d"],fileTransfer:true,...fileV1,fileClipboardFromRemote:false})
+  await ui.reconnectSharing()
+  assert.equal(ui.sockets.length,0)
+  assert.equal(ui.changeOptions.value,true)
+  ui.fileGrants.value.toRemote=false
+  ui.fromRemote.value=false
+  ui.drive.value=true
+  await ui.login()
+  assert.deepEqual(saved,[{toRemote:true,fromRemote:false,fileToRemote:false}])
+  ui.unmount()
+})
+
+test("clipboard offers cannot claim a gesture or replace any local format without current confirmation",async()=>{
+  const writes=[]
+  let reads=0
+  const ui=setup(false,true,true,false,{read:async()=>{reads++;return ""},write:async text=>writes.push(text)})
+  await ui.start(true)
+  ui.ws.event("capabilities",{textClipboard:true})
+  const remote=text=>ui.ws.event("clipboard",{text})
+  remote("unsolicited")
+  assert.equal(ui.copyOffer.value,undefined)
+  ui.beginCopy()
+  const a=ui.copyOffer.value.serial
+  ui.events.dispatchEvent(new Event("blur"))
+  ui.beginCopy()
+  const b=ui.copyOffer.value.serial
+  remote("late A")
+  await ui.confirmCopy(a)
+  await ui.confirmCopy(b)
+  remote("unrelated")
+  assert.deepEqual(writes,[])
+  assert.equal(reads,0)
+  for(const cancel of [
+    ()=>ui.events.dispatchEvent(new Event("blur")),
+    ()=>{ui.props.active=false;ui.props.active=true},
+    ()=>{ui.toggle("clipboard");ui.toggle("")},
+    ()=>{ui.fromRemote.value=false;ui.fromRemote.value=true},
+    ()=>{ui.props.visible=false;ui.props.visible=true},
+    ()=>{ui.props.obstructed=true;ui.props.obstructed=false},
+  ]){
+    ui.beginCopy()
+    remote("stale")
+    const serial=ui.copyOffer.value.serial
+    cancel()
+    await ui.confirmCopy(serial)
+  }
+  assert.deepEqual(writes,[])
+  remote("中文")
+  for(let i=0;i<2;i++){
+    ui.beginCopy()
+    const serial=ui.copyOffer.value.serial
+    await ui.confirmCopy(serial)
+    await ui.confirmCopy(serial)
+  }
+  assert.deepEqual(writes,["中文","中文"])
+  assert.equal(reads,0)
+  ui.unmount()
+})
+
+test("copy expiry, delayed A after B and paste timeouts cannot replay old clipboard work",async()=>{
+  const timers=[],writes=[]
+  const ui=setup(false,true,true,false,{write:async text=>writes.push(text)},{
+    setTimeout:(callback,ms)=>{timers.push({callback,ms});return 0},
+  })
+  await ui.start(true)
+  ui.ws.event("capabilities",{textClipboard:true})
+  ui.beginCopy()
+  const expireA=timers.at(-1).callback
+  expireA()
+  ui.ws.event("clipboard",{text:"expired"})
+  assert.equal(ui.copyOffer.value,undefined)
+  ui.beginCopy()
+  const stale=ui.copyOffer.value.serial
+  expireA()
+  ui.ws.event("clipboard",{text:"late A"})
+  await ui.confirmCopy(stale)
+  assert.deepEqual(writes,[])
+  ui.caps.value.textPasteV1=true
+  ui.caps.value.textPasteConfirmV1=true
+  ui.manualPaste.value=false
+  const data={types:["text/plain"],files:[],getData:()=>"one"}
+  ui.pasteGesture(data)
+  const timeout=timers.at(-1).callback
+  ui.ws.event("textPasteReady",{id:1})
+  ui.ws.event("textPasteResult",{id:1,ok:true})
+  ui.pasteGesture(data)
+  timeout()
+  assert.equal(ui.panel.value,"")
+  timers.at(-1).callback()
+  assert.deepEqual(ui.ws.sent.at(-1).payload,{id:2})
+  assert.equal(ui.ws.sent.at(-1).type,"textPasteCancel")
+  assert.equal(ui.panel.value,"clipboard")
+  ui.toggle("")
+  ui.ws.event("textPasteResult",{id:2,ok:false})
+  assert.equal(ui.panel.value,"")
+  assert.deepEqual(writes,[])
+  ui.unmount()
+})
+
+test("Alt+F10 reveals fullscreen controls and skips hidden compact buttons",async()=>{
+  const ui=setup()
+  await ui.start()
+  const actions=[]
+  ui.full.value=true
+  ui.toolbar.value={querySelectorAll:selector=>{
+    assert.equal(selector,"button:enabled")
+    return [false,true].map(visible=>({getClientRects:()=>visible?[{}]:[],focus:()=>actions.push(visible)}))
+  }}
+  ui.toolbarKey({altKey:true,code:"F10",preventDefault(){},stopPropagation(){}})
+  await Promise.resolve()
+  assert.equal(ui.revealed.value,true)
+  assert.deepEqual(actions,[true])
+  ui.unmount()
+})
+
+test("textPaste uses one bounded request, exact result and manual fallback without Unicode injection",async()=>{
+  const data={types:["text/plain"],files:[],getData:()=>"新文本🌐".repeat(3000)}
+  for(const [base,confirm] of [[false,true],[true,undefined],[true,"true"],[true,true]]){
+    const ui=setup(false,true,true,false,{})
+    await ui.start(true)
+    ui.caps.value.textPasteV1=base
+    ui.caps.value.textPasteConfirmV1=confirm
+    ui.ws.event("capabilities",{textClipboard:true})
+    ui.pasteGesture(data)
+    if(base && confirm===true){
+      assert.deepEqual(ui.ws.sent.slice(1).map(m=>[m.type,m.payload]),[["textPaste",{id:1,text:data.getData(),confirm:true}]])
+      for(const payload of [{id:2},{id:"1"},{id:1,extra:true},{id:1},{id:1}]) ui.ws.event("textPasteReady",payload)
+      assert.deepEqual(ui.ws.sent.slice(2).map(m=>[m.type,m.payload]),[["textPasteCommit",{id:1}]])
+      ui.ws.event("textPasteResult",{id:2,ok:false})
+      ui.ws.event("textPasteResult",{id:1,ok:"false"})
+      assert.equal(ui.panel.value,"")
+      ui.ws.event("textPasteResult",{id:1,ok:true})
+      ui.pasteGesture(data)
+      assert.equal(ui.ws.sent.at(-1).payload.id,2)
+      ui.ws.event("textPasteResult",{id:1,ok:false})
+      assert.equal(ui.panel.value,"")
+      ui.ws.event("textPasteResult",{id:2,ok:false})
+    }else assert.equal(ui.ws.sent.length,1)
+    assert.equal(ui.panel.value,"clipboard")
+    for(const invalid of [{...data,files:[{}]},null,{...data,getData:()=>"文".repeat(50000)}]){
+      ui.toggle("")
+      ui.pasteGesture(invalid)
+      assert.equal(ui.panel.value,"clipboard")
+    }
+    assert.ok(!ui.ws.sent.some(m=>m.type==="text"))
+    ui.outbound.value="manually offered"
+    ui.sendText()
+    ui.toggle("")
+    assert.equal(ui.manualPaste.value,true)
+    ui.pasteGesture(data)
+    assert.equal(ui.ws.sent.at(-1).type,"clipboard")
+    ui.unmount()
+  }
+})
+
+test("textPaste unknown result or timeout after commit never offers a retry",async()=>{
+  for(const timeout of [false,true]){
+    const timers=[]
+    const ui=setup(false,true,true,false,{},{
+      setTimeout:(fn,ms)=>{if(ms===5000) timers.push(fn);return 0},
+    })
+    await ui.start(true)
+    Object.assign(ui.caps.value,{textPasteV1:true,textPasteConfirmV1:true})
+    ui.ws.event("capabilities",{textClipboard:true})
+    const data={types:["text/plain"],files:[],getData:()=>"A"}
+    const result={id:1,unknown:true,retryable:false}
+    ui.pasteGesture(data)
+    ui.ws.event("textPasteResult",result)
+    ui.ws.event("textPasteReady",{id:1})
+    assert.equal(ui.ws.sent.at(-1).type,"textPasteCommit")
+    for(const invalid of [{...result,id:2},{...result,retryable:true},{...result,extra:true}])
+      ui.ws.event("textPasteResult",invalid)
+    assert.equal(ui.notice.value,"")
+    const expire=timers.at(-1)
+    if(timeout) expire()
+    else ui.ws.event("textPasteResult",result)
+    assert.equal(ui.notice.value,"rdp.pasteUnknown")
+    assert.equal(ui.panel.value,"")
+    assert.deepEqual(ui.ws.sent.slice(1).map(m=>m.type),
+      timeout?["textPaste","textPasteCommit","textPasteCancel"]:["textPaste","textPasteCommit"])
+    ui.notice.value=""
+    ui.pasteGesture(data)
+    assert.equal(ui.ws.sent.at(-1).payload.id,2)
+    expire()
+    ui.ws.event("textPasteResult",result)
+    ui.ws.event("textPasteResult",{id:1,ok:false})
+    assert.equal(ui.notice.value,"")
+    assert.equal(ui.panel.value,"")
+    ui.unmount()
+  }
+})
+
+test("released keys do not keep paste alive after focus, authority or visibility loss",async()=>{
+  for(const stop of [
+    ui=>ui.events.dispatchEvent(new Event("blur")),
+    ui=>{ui.doc.hidden=true;ui.doc.dispatchEvent(new Event("visibilitychange"))},
+    ui=>{ui.props.obstructed=true},ui=>{ui.props.visible=false},ui=>{ui.pairing.value=true},
+    ui=>{ui.props.active=false},ui=>{ui.screen.value.pasteFocused=()=>false},
+  ]){
+    const ui=setup(false,true,true,false,{})
+    await ui.start(true)
+    Object.assign(ui.caps.value,{textPasteV1:true,textPasteConfirmV1:true})
+    ui.ws.event("capabilities",{textClipboard:true})
+    ui.pasteGesture({types:["text/plain"],files:[],getData:()=>"A"})
+    stop(ui)
+    ui.ws.event("textPasteReady",{id:1})
+    ui.ws.event("textPasteReady",{id:1})
+    ui.ws.event("textPasteResult",{id:1,ok:false})
+    assert.deepEqual(ui.ws.sent.slice(1).map(m=>m.type),["textPaste","textPasteCancel"])
+    assert.deepEqual(ui.ws.sent.at(-1).payload,{id:1})
+    assert.equal(ui.panel.value,"")
+    ui.unmount()
+  }
+})
+
+test("reattach forgets pending work without reusing its request id",async()=>{
+  const ui=setup(false,true,true,false,{})
+  await ui.start(true)
+  Object.assign(ui.caps.value,{textPasteV1:true,textPasteConfirmV1:true})
+  const data={types:["text/plain"],files:[],getData:()=>"A"}
+  const old=ui.ws
+  old.event("capabilities",{textClipboard:true})
+  ui.pasteGesture(data)
+  old.close()
+  old.onclose()
+  await ui.resume()
+  ui.ws.onopen()
+  ui.ws.event("ready",size)
+  ui.onSynced(true)
+  ui.ws.event("capabilities",{textClipboard:true})
+  ui.pasteGesture(data)
+  old.event("textPasteReady",{id:1})
+  ui.ws.event("textPasteReady",{id:1})
+  ui.ws.event("textPasteReady",{id:2})
+  assert.deepEqual(ui.ws.sent.slice(1).map(m=>[m.type,m.payload.id]),[["textPaste",2],["textPasteCommit",2]])
+  ui.unmount()
+})
+
+test("unattributed menu copies, identical repeats and late updates keep local A private",async()=>{
+  let reads=0,writes=0
+  const ui=setup(false,true,true,false,{read:async()=>{reads++;return "A"},write:async()=>{writes++}})
+  await ui.start(true)
+  Object.assign(ui.caps.value,{textPasteV1:true,textPasteConfirmV1:true})
+  ui.ws.event("capabilities",{textClipboard:true})
+  const local={types:["text/plain"],files:[],getData:()=>{reads++;return "A"}}
+  for(const text of ["B","B","late","late"]){
+    ui.manualPaste.value=false
+    ui.ws.event("clipboard",{text})
+    assert.equal(ui.manualPaste.value,true)
+    assert.equal(ui.copyOffer.value,undefined)
+    ui.pasteGesture(local)
+  }
+  assert.deepEqual([reads,writes,ui.ws.sent.length],[0,0,1])
+  ui.manualPaste.value=false
+  ui.pasteGesture(local)
+  ui.ws.event("clipboard",{text:"late"})
+  ui.ws.event("clipboard",{text:"late"})
+  ui.ws.event("textPasteReady",{id:1})
+  assert.deepEqual(ui.ws.sent.slice(1).map(m=>m.type),["textPaste","textPasteCancel"])
+  assert.deepEqual([reads,writes],[1,0])
+  ui.unmount()
+})
+
+test("remote copy stays remote across missing, confirmed and delayed announcements",async()=>{
+  const ui=setup(false,true,true,false,{write:async()=>{}})
+  await ui.start(true)
+  Object.assign(ui.caps.value,{textPasteV1:true,textPasteConfirmV1:true})
+  ui.ws.event("capabilities",{textClipboard:true})
+  const paste=()=>ui.pasteGesture({types:["text/plain"],files:[],getData:()=>assert.fail("local A")})
+  ui.beginCopy()
+  paste()
+  ui.beginCopy()
+  ui.ws.event("clipboard",{text:"B"})
+  await ui.confirmCopy(ui.copyOffer.value.serial)
+  paste()
+  ui.ws.event("clipboard",{text:"late B"})
+  paste()
+  assert.equal(ui.manualPaste.value,true)
+  assert.equal(ui.ws.sent.length,1)
+  ui.unmount()
+})
+
+test("host and preference changes stop stale creates, authentication remains mandatory after refresh",async()=>{
+  for(const check of [true,false]){
+    const host={addr:"A.example",username:"User",port:"03389",rdp_profile:{domain:"Work"}}
+    const prefs=protocol.sharingDefaults()
+    const record=vueRef()
+    const store=reactive({savingHost:0,findHost:()=>record.value})
+    const ui=setup(false,true,true,false,{}, {host,preferences:prefs,store})
+    const create=ui.rdp.create,requests=[]
+    ui.rdp.create=body=>{requests.push(body);return create(body)}
+    ui.rdp.capabilities=async()=>({available:true,renderers:["canvas2d"],hostIdentityCheck:check,
+      textClipboard:true,clipboardDirections:true})
+    await ui.mounted()
+    ui.password.value="test"
+    host.addr="B.example"
+    await ui.login()
+    assert.equal(ui.password.value,"")
+    assert.equal(requests.length,0)
+    prefs.toRemote=false
+    await ui.login()
+    assert.equal(ui.toRemote.value,false)
+    assert.equal(requests.length,0)
+    store.savingHost=1
+    await ui.login()
+    assert.equal(requests.length,0)
+    store.savingHost=0
+    ui.password.value="test"
+    await ui.login()
+    assert.equal(requests.length,1)
+    assert.deepEqual(requests[0].expectedHost,check?{addr:host.addr,port:host.port,username:host.username,domain:"Work"}:undefined)
+    assert.equal(requests[0].sharing.textToRemote,false)
+    ui.ws.onopen()
+    ui.ws.event("error",{code:"RDP_AUTHENTICATION_FAILED"})
+    record.value={...host,id:1,protocol:"rdp",has_password:true}
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(ui.needPassword.value,true)
+    await ui.login()
+    assert.equal(requests.length,1)
     ui.unmount()
   }
 })
@@ -2748,4 +3110,43 @@ test("unavailable capabilities never echo arbitrary reasons, identifiers or obje
     assert.equal(ui.detail.value,"rdp.unavailable")
     assert.equal(ui.sockets.length,0)
   }
+})
+
+test("host edits keep only explicit directions and forget the prior account draft",async()=>{
+  const source=readFileSync(new URL("../../components/HostForm.vue",import.meta.url),"utf8").replaceAll("\r","")
+  const body=source.slice(source.indexOf("const sharing ="),source.indexOf("watch(\n",source.indexOf("const sharing =")))
+  const host={id:1,protocol:"rdp",username:"first",port:"3389",addr:"example.test"}
+  const form=reactive({...host,profile:{domain:""}})
+  const bindings={...protocol,watch,ref:vueRef,form,props:{initial:host},preferenceKey:async h=>h.username,
+    readPreferences:key=>protocol.sharingDefaults(key==="first")}
+  const ui=new Function(...Object.keys(bindings),stripTypeScriptTypes(body)+
+    ";return {editSharing,changes:()=>sharingChanges,sharing}")(...Object.values(bindings))
+  await Promise.resolve()
+  ui.editSharing("fileToRemote",false)
+  assert.deepEqual(ui.changes(),{fileToRemote:false})
+  form.username="second"
+  assert.deepEqual(ui.changes(),{})
+  ui.editSharing("toRemote",true)
+  await Promise.resolve()
+  assert.deepEqual(ui.sharing.value,protocol.sharingDefaults(false))
+  assert.deepEqual(ui.changes(),{})
+})
+
+test("the host store waits for sharing persistence before publishing a refresh",async()=>{
+  const store=readFileSync(new URL("../../stores/hosts.ts",import.meta.url),"utf8")
+  const body=store.slice(store.indexOf("  const savingHost ="),store.indexOf("  async function removeHost("))
+  const order=[],pending=Promise.withResolvers()
+  const create=async()=>({id:1})
+  const ui=new Function("ref","createHost","updateHost","refresh",
+    stripTypeScriptTypes(body)+";return {savingHost,addHost,editHost}")(vueRef,create,create,async()=>order.push("publish"))
+  const save=async host=>{assert.equal(host.id,1);order.push("write");await pending.promise}
+  const first=ui.editHost(1,{},save)
+  await Promise.resolve()
+  assert.equal(ui.savingHost.value,1)
+  assert.deepEqual(order,["write"])
+  pending.resolve()
+  await first
+  await ui.addHost({},save)
+  assert.equal(ui.savingHost.value,0)
+  assert.deepEqual(order,["write","publish","write","publish"])
 })

@@ -255,9 +255,7 @@ pub(crate) async fn detach(win: &WebviewWindow, control: &Control, view: &str) -
         if let Some(pane) = &state.unix_pane {
             platform::hide(pane.token);
         }
-        if state.drop_native().is_some() {
-            session.refresh(&mut state).ok()?;
-        }
+        session.detach_surface(&mut state).ok()?;
         Some(())
     })
     .await
@@ -464,6 +462,7 @@ pub fn window_event(label: &str, event: &WindowEvent) {
         if blur {
             state.blur_pointer(key);
             if state.native.as_ref().is_some_and(|n| n.window == key) {
+                s.finish_paste(&mut state, false);
                 let _ = s.command("releaseAll", serde_json::json!({}));
             }
         }

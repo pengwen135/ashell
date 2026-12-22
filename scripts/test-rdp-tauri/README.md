@@ -16,9 +16,11 @@ node scripts/test-rdp-tauri.mjs --fresh --overlap --require-native
 
 默认在 D 盘创建全新的 rdp-tauri-* 目录。建议用 RDP_TAURI_TMP 指定尚不存在、仓库外、无空格的短路径。RDP_UI_WASM 和 RDP_UI_SDK 可指定只读 Wasm 和测试 SDK。把 RDP_TAURI_TMP 设为之前的探针目录后，--rebuild 重打包前端和宿主，--run 直接复用已编译宿主。两者都复用之前的 Rust 快照。首次切换到多窗口后端时要使用新的 Rust 快照，核对窗口注册和观察点。除下文 AT-12 配对外，每轮复用只读的回环 build.py 编译一次产品 Go/cgo helper 和测试 peer，两个 peer 各有独立进程、端口、临时证书和口令。
 
+本批首次运行需要包含新像素记录和 `repaint_probe` 的宿主。上一轮宿主和追踪保留用于复核历史，当前回归先用 `--fresh`，同批、同观察模式的归还轮再用 `--run`。从 [Windows 回归入口](../rdp-acceptance/README.md#windows-x64-回归入口待验) 执行时，先核对共同基线和 Wasm 三项输入，配对及归还共用该批的 `rdp-tauri-cycle`。单独运行时同样核对冻结输入、Wasm 源及实际 `dist/rdp-wasm`。
+
 ## 双会话验收
 
-默认场景在分屏结束后移出第一会话，由独立窗口主动归还。追加 `--overlap` 后，第二会话保持主窗原生绑定，由主窗收回第一会话。主窗在独立窗口取得控制权和销毁后各通过第二个 RdpScreen 的 send 事件请求一次 refresh。两次必须在同一绑定上得到新的完整帧。两个场景分别运行，互不复用会话。
+默认场景在分屏结束后移出第一会话，由独立窗口主动归还。追加 `--overlap` 后，第二会话保持主窗原生绑定，由主窗收回第一会话。独立窗取得控制权和销毁后，第二路测试 peer 各发送一次真实的 32×32 画面变化，验证同一绑定交付完整的 128×128 增量块并收到唯一 Helper ACK。关闭原生的画布对照轮通过 `RdpScreen.refresh()` 请求刷新，由画布 ACK 验证新的完整帧和 epoch。两个场景分别运行，各自新建会话。
 
 ```powershell
 node scripts/test-rdp-tauri.mjs --run --require-native
@@ -95,10 +97,10 @@ if ($LASTEXITCODE) { throw 'Strict return replay failed' }
 
 独立窗口的 `JS 2 84 1 1` 表示 nativeWindow 和 handover 已开启。`JS 2 83 1 1` 表示实际窗口标签、规范 URL 和 attach 的 viewId 一致。只记录匹配结果。事件 60 记录完整预览帧的画布类型与序号，62 是 WebSocket ACK，61 是控制权状态及是否有新令牌。旧后端归档中的 `DENIED 1` 仅用于验证当时的来源限制。
 
-窗口 3 使用合法格式的标签和含多余参数的 URL，无会话。要求 SOURCE_LAYOUT 和 SOURCE_DETACH 后销毁。合法独立窗口用随机会话请求布局应产生 UNAUTHORIZED。取得控制权后，仅替换当前视图 ID，要求 VIEW_LAYOUT、VIEW_DETACH，随后事件 67、68 之间须在同一绑定完成新帧。PANE 记录绑定和 WindowKey 序号，SCENE_GONE 记录销毁时该窗口对应的合成场景已消失。证据 JSON 的 sha256 字段可核对实际宿主、前端入口、插桩后原生源码、Helper 和 peer。
+窗口 3 使用合法格式的标签和含多余参数的 URL，无会话。要求 SOURCE_LAYOUT 和 SOURCE_DETACH 后销毁。合法独立窗口先完成画布预览 ACK，收到授权后再关联新的 DX12 完整帧及 Helper ACK。用随机会话请求布局应产生 UNAUTHORIZED。仅替换当前视图 ID，要求 VIEW_LAYOUT、VIEW_DETACH，随后事件 67、68 之间须在同一绑定通过真实 repaint 验证增量像素和 ACK。PANE 记录绑定和 WindowKey 序号，SCENE_GONE 记录销毁时该窗口对应的合成场景已消失。证据 JSON 的 `sha256` 字段可核对实际宿主、前端入口、插桩后原生源码、Helper 和 peer。
 
-BIND 依次为绑定编号、peer 编号、窗口编号和宽高。Rust 根据 Session 对应的本机测试端口识别 peer，WebView 根据证书事件识别连接。端口不进入记录。LOGIN 核对每个 helper 只登录一次。阶段 20 至 23 依次为移出、接管后刷新、收回、销毁后刷新。事件 63 记录第二会话前后帧号。
+BIND 依次为绑定编号、peer 编号、窗口编号和宽高。Rust 根据 Session 对应的本机测试端口识别 peer，WebView 根据证书事件识别连接。端口不进入记录。LOGIN 核对每个 helper 只登录一次。阶段 20 至 23 依次为移出、接管后更新画面、收回、销毁后更新画面。事件 63 记录第二会话前后帧号。
 
-verify.mjs 核对 SHARED → COMMIT → FENCE → NATIVE、对应管道 ACK 和 WebView 收到的 nativePresented。前三个数字为绑定 ID、代次、序号。COLORS 在 GPU 上传前检查测试图全部 61,440 点的 RGB，不能据此推断屏幕实际可见的像素。ACK 第一列区分主会话和第二会话。BIND、RESIZE 使用物理像素，REMOVE 记录合成树移除。
+verify.mjs 核对 SHARED → COMMIT → FENCE → NATIVE、对应管道 ACK 和 WebView 收到的 nativePresented。前三个数字为绑定 ID、代次、序号。COLORS 在 GPU 上传前检查完整图的 61,440 个像素，PATCH 检查 16,384 个增量像素。屏幕可见像素另验。ACK 第一列区分主会话和第二会话。BIND、RESIZE 使用物理像素，REMOVE 记录合成树移除。第 7、8、16 阶段只调整几何，要求原绑定保留、尺寸稳定、输入门控正确、无新增桌面帧、ACK 或刷新。可选 `nativePresented.payload.perf` 只检查字段和数值有效性。
 
 JS 第一列 1 为主窗口，2 为独立窗口。阶段 6 为首次连接，7 为窗口缩放，8、17、18、16 为分屏和恢复，9、10 为菜单，11、15 为文件抽屉，12 为交接及交回，13、14 为断开及卸载。事件 78、79 为二进制帧，90、96 为原生通知，81 为独立画布上下文和 ACK 序号（1 Canvas 2D，2 WebGL2，3 WebGPU），93、94 为无遮盖和遮盖下的焦点与发送计数，95 为遮挡位及实际输入开关，99 为失败阶段。

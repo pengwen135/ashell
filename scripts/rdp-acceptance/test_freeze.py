@@ -76,6 +76,11 @@ class FreezeTests(unittest.TestCase):
         self.assertEqual(source[self.extra], hashlib.sha256(b"untracked").hexdigest())
         self.assertTrue(set(freeze.REQUIRED) <= source.keys())
         self.assertIn("skills/ashell-cli/SKILL.md", source)
+        self.assertIn("docs/rdp-experience.md", source)
+        for name in ("src-tauri/src/service/rdp/commands.rs", "crates/ashell-rdp/paste.go",
+                     "crates/ashell-rdp/paste_test.go", "scripts/test-rdp-ui-loopback/paste.mjs",
+                     "scripts/test-rdp-ui-loopback/paste-peer.h"):
+            self.assertIn(name, source)
         freeze.canonical(freeze.FILES + freeze.REQUIRED)
         for name in ("source", "node_modules", "resources"):
             rows = json.loads((self.dest/(name+".json")).read_bytes())
@@ -94,6 +99,29 @@ class FreezeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 freeze.create(self.repo, self.tools, root/"nested")
             self.assertFalse((root/"nested").exists())
+
+    def test_missing_command_or_paste_source_cannot_freeze(self):
+        for name in ("src-tauri/src/service/rdp/commands.rs", "crates/ashell-rdp/paste.go",
+                     "crates/ashell-rdp/paste_test.go"):
+            with self.subTest(name=name):
+                path = self.repo/name
+                path.unlink()
+                try:
+                    with self.assertRaises(ValueError) as error:
+                        freeze.sources(self.repo)
+                    self.assertIn("missing required RDP source " + name, str(error.exception))
+                finally:
+                    put(path)
+
+    def test_only_named_external_tool_hardlinks_are_allowed(self):
+        for name in freeze.LINKED_TOOLS:
+            os.link(self.tools/name, (self.tools/name).with_suffix(".alias"))
+        trusted = self.create()
+        freeze.verify(self.dest, trusted, self.repo, self.tools)
+        forbidden = self.tools/"ashell-rdp-build/loopback/ucrt64/bin/openssl.exe"
+        os.link(forbidden, forbidden.with_suffix(".alias"))
+        with self.assertRaisesRegex(ValueError, "hard-linked"):
+            freeze.verify(self.dest, trusted, self.repo, self.tools)
 
     def test_live_and_sealed_changes(self):
         trusted = self.create()
@@ -216,8 +244,8 @@ class FreezeTests(unittest.TestCase):
     def test_change_during_copy(self):
         original = freeze.inventory
 
-        def race(root, names, copy_to=None):
-            rows = original(root, names, copy_to)
+        def race(root, names, copy_to=None, *, offline_resources=False):
+            rows = original(root, names, copy_to, offline_resources=offline_resources)
             if copy_to == self.dest/"source":
                 put(self.repo/"scripts/test-rdp-tauri/feature-future.mjs")
             return rows

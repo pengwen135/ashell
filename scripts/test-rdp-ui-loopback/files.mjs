@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import {existsSync,statSync} from "node:fs"
 import {join} from "node:path"
 
-export async function roundTrip({peer,en,stage,wait,visible,click,shot,evaluate,call,state,downloads,home,select}){
+export async function roundTrip({peer,en,stage,wait,visible,find,click,shot,evaluate,call,state,downloads,home,select}){
   const paths=["from-client.bin","项目/甲/空文件.bin","项目/甲/同名.bin","项目/乙/同名.bin","项目/乙/深层/大文件.bin"]
   const placed=en?"Placed in shared folder":"已放入共享目录"
   const browser=en?"Handed to browser":"已交给浏览器"
@@ -41,7 +41,7 @@ export async function roundTrip({peer,en,stage,wait,visible,click,shot,evaluate,
   stage("AT-07 directory picker")
   if(state.fileProbe){
     const {handover}=await import("./file-handover.mjs")
-    await handover({en,stage,wait,visible,click,shot,evaluate,call,state,home,select,paths,choose,complete})
+    await handover({en,stage,wait,visible,find,click,shot,evaluate,call,state,home,select,paths,choose,complete})
   }else await choose(en?"Choose folder":"选择文件夹","项目")
   await complete(5)
   assert.deepEqual((await statuses()).map(r=>r.name).sort(),[...paths].sort())

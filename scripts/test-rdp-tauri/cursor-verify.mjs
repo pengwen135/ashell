@@ -6,7 +6,7 @@ const positive=n=>Number.isInteger(n) && n>0 && n<=0xffffffff
 // All indices refer to the unmodified host trace. Native IDs and WebView
 // serials are different namespaces. A revision alone identifies neither.
 export function verifyCursor(lines,{bindings,windows,complete,overlap,stage,ownership,released,returned,
-  retired,guestReady,denied}){
+  retired,guestReady,denied,geometryOnly=false}){
   const one=line=>{
     const i=lines.indexOf(line)
     requireEvidence(i>=0 && i===lines.lastIndexOf(line),"missing or duplicate marker")
@@ -47,6 +47,7 @@ export function verifyCursor(lines,{bindings,windows,complete,overlap,stage,owne
   const key=(peer,win,g,r)=>[peer,win,g,r].join("/")
   const frameAt=new Map(complete.map(f=>[f.index,f]))
   const idle=new Map()
+  const geometryStages=[[7,8],[8,17],[16,9]]
   function activity(peer,i,seq){
     const b=idle.get(peer)
     if(!b)return
@@ -74,7 +75,9 @@ export function verifyCursor(lines,{bindings,windows,complete,overlap,stage,owne
     }
     if(["BIND","RESIZE","REMOVE","DETACH","SHARED","COMMIT","FENCE","NATIVE","C_DROP"].includes(kind)){
       requireEvidence(b,"unknown pane")
-      activity(b.peer,i)
+      const geometry=geometryOnly && kind==="RESIZE" && b.peer==="1" && b.win==="1" &&
+        geometryStages.some(([start,end])=>i>stage(start) && i<stage(end)) && !b.begin
+      if(!geometry)activity(b.peer,i)
       if(kind==="C_DROP")requireEvidence(i===b.drop && b.layout,"unobserved binding")
       if(kind==="NATIVE")live(id,i).frame=frameAt.get(i)
       continue
@@ -108,7 +111,7 @@ export function verifyCursor(lines,{bindings,windows,complete,overlap,stage,owne
       else requireEvidence(call.pane===pane,"layout crossed bindings")
       if(version===1)requireEvidence(pane.offer?.epoch===epoch && pane.offer.received<call.i,"layout epoch or order")
       call.used=true
-      pane.layout={r,epoch,version}
+      pane.layout={r,epoch,version,index:i}
       pane.feedback=undefined
       continue
     }
@@ -170,30 +173,35 @@ export function verifyCursor(lines,{bindings,windows,complete,overlap,stage,owne
       requireEvidence(!pane.feedback,"duplicate feedback")
       pane.feedback=i
     }else if(base===300){
-      requireEvidence(pane.feedback && !pane.begin && pane.offer.ack<i && idle.get(peer)===pane,"quiet interval start")
+      requireEvidence(pane.feedback && !pane.begin && pane.offer.ack<i &&
+        (idle.get(peer)===pane || geometryOnly && !idle.has(peer)),"quiet interval start")
+      idle.set(peer,pane)
       pane.begin=i
     }else{
       requireEvidence(base===400 && pane.begin && idle.get(peer)===pane,"quiet interval end")
-      checks.push({peer,win:id,start:pane.begin,end:i,shared:pane.offer.shared})
+      checks.push({peer,win:id,start:pane.begin,end:i,shared:pane.offer.shared,frame:pane.frame,layout:pane.layout.index})
       pane.begin=undefined
       idle.delete(peer)
     }
   }
   requireEvidence(complete.every(f=>f.observed) && [...calls.values()].every(c=>!c.wire || c.used) &&
     !idle.size,"incomplete negotiation")
-  function checkpoint(peer,win,from,to){
-    const matches=checks.filter(c=>c.peer===peer && c.win===win && from<c.shared && c.start>from && c.end<to)
+  function checkpoint(peer,win,from,to,kind="full"){
+    const matches=checks.filter(c=>c.peer===peer && c.win===win && c.start>from && c.end<to &&
+      (kind==="retained"?c.frame?.colors && c.frame.received<from && c.layout>from && c.layout<c.start:
+        kind==="patch"?c.frame?.patch && from<c.frame.shared && c.frame.ack<c.start:from<c.shared))
     requireEvidence(matches.length===1,"missing stable response in stage")
   }
   for(const [from,to] of [[6,7],[7,8],[8,17],[16,9],[10,11],[15,12]])
-    checkpoint("1","1",stage(from),stage(to))
+    checkpoint("1","1",stage(from),stage(to),
+      geometryOnly && geometryStages.some(([start])=>from===start)?"retained":"full")
   checkpoint("1","1",returned,stage(overlap?23:13))
   checkpoint("1","2",ownership,denied)
-  checkpoint("1","2",one("JS 2 67 0 0"),guestReady)
+  checkpoint("1","2",one("JS 2 67 0 0"),guestReady,geometryOnly?"patch":"full")
   checkpoint("2","1",stage(17),stage(overlap?20:18))
   if(overlap){
-    checkpoint("2","1",stage(21),stage(22))
-    checkpoint("2","1",stage(23),stage(18))
+    checkpoint("2","1",stage(21),stage(22),geometryOnly?"patch":"full")
+    checkpoint("2","1",stage(23),stage(18),geometryOnly?"patch":"full")
   }
   requireEvidence(checks.length===(overlap?12:10),"unexpected interval count")
   console.log("Cursor negotiation and quiet intervals",checks.length)

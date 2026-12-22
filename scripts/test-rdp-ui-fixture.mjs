@@ -1,32 +1,46 @@
 // Loopback-only synthetic HTTP + WebSocket peer for test-rdp-ui.mjs.
-// No helper, native sessions or real credentials. Only small unfragmented
-// masked text messages from the browser are accepted by this test peer.
+// No helper, native sessions or real credentials.
 import assert from "node:assert/strict"
 import { createHash, randomUUID } from "node:crypto"
 import { setTimeout as sleep } from "node:timers/promises"
+import { matchesHost, pasteFixture, textLimit } from "./test-rdp-ui-contract.mjs"
 
-function upgrade(req, socket, receive) {
+function upgrade(req, socket, head, receive) {
   const accept = createHash("sha1").update(req.headers["sec-websocket-key"] +
     "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64")
   socket.write(["HTTP/1.1 101 Switching Protocols","Connection: Upgrade","Upgrade: websocket",
     "Sec-WebSocket-Accept: "+accept,"",""].join("\r\n"))
   let data=Buffer.alloc(0)
+  let fragments=[], bytes=0
+  const limit=6*textLimit+4096
   socket.on("error",()=>socket.destroy())
-  socket.on("data",chunk=>{
+  function read(chunk){
     data=Buffer.concat([data,chunk])
     while(data.length>=2){
       if(data[0]===136) return socket.end(Buffer.from([136,0]))
-      if(data[0]!==129 || !(data[1]&128) || (data[1]&127)===127) return socket.destroy()
-      const offset=(data[1]&127)===126?4:2
+      const fin=!!(data[0]&128), opcode=data[0]&15
+      if((data[0]&112) || !(data[1]&128) || opcode!==(fragments.length?0:1)) return socket.destroy()
+      const size=data[1]&127
+      const offset=size===127?10:size===126?4:2
       if(data.length<offset+4) return
-      const length=offset===4?data.readUInt16BE(2):data[1]&127
+      if(offset===10 && data.readUInt32BE(2)!==0) return socket.destroy()
+      const length=offset===10?data.readUInt32BE(6):offset===4?data.readUInt16BE(2):size
+      if(bytes+length>limit || fragments.length>=128) return socket.destroy()
       if(data.length<offset+4+length) return
       const payload=data.subarray(offset+4,offset+4+length)
       for(let i=0;i<length;i++) payload[i]^=data[offset+i%4]
       data=data.subarray(offset+4+length)
-      receive(JSON.parse(payload.toString()))
+      fragments.push(payload)
+      bytes+=length
+      if(fin){
+        receive(Buffer.concat(fragments,bytes))
+        fragments=[]
+        bytes=0
+      }
     }
-  })
+  }
+  socket.on("data",read)
+  if(head.length) queueMicrotask(()=>read(head))
   return value=>{
     const binary=Buffer.isBuffer(value)
     const body=binary?value:Buffer.from(JSON.stringify(value))
@@ -39,9 +53,11 @@ function upgrade(req, socket, receive) {
   }
 }
 
-export function fixture(server,archive){
-  const state={hosts:[],errors:[],sessions:[],acks:[],inputs:[],owners:[],tasks:[],access:[],wasm:0}
+export function fixture(server,archive,{input:inputScenario,shortcuts,old,legacyPaste}={}){
+  const state={hosts:[],errors:[],sessions:[],acks:[],inputs:[],owners:[],tasks:[],access:[],creates:[],shares:[],
+    hostReads:0,rejectedHosts:0,pastes:[],commits:[],pasteCancels:[],remotePastes:0,wasm:0}
   const tickets=new Map()
+  const sockets=new Set()
   function issue(session,viewId){
     const ticket=randomUUID().replaceAll("-","")
     tickets.set(ticket,{session,viewId})
@@ -70,12 +86,17 @@ export function fixture(server,archive){
     capabilities(target)
     frame(s,target)
   }
-  server.on("upgrade",(req,socket)=>{
+  server.on("upgrade",(req,socket,head)=>{
     if(req.url!=="/api/rdp/stream" || req.headers.origin!=="https://"+req.headers.host) return socket.destroy()
     let s
-    const peer={write:upgrade(req,socket,msg=>{
-      try {handle(msg)} catch(e){state.errors.push(e.message);socket.destroy()}
+    sockets.add(socket)
+    const peer={write:upgrade(req,socket,head,body=>{
+      try {handle(JSON.parse(body.toString("utf8")))} catch {state.errors.push("Unexpected fixture WS message");socket.destroy()}
     })}
+    socket.on("close",()=>{
+      sockets.delete(socket)
+      if(s?.owner===peer) s.paste.reset()
+    })
     function handle(msg){
       const {type,viewId,payload}=msg
       if(!s){
@@ -104,6 +125,7 @@ export function fixture(server,archive){
         assert.equal(payload.seq,peer.seq)
         state.acks.push([s.sid,s.generation,peer.seq,"preview"])
         const old=s.owner
+        s.paste.reset()
         s.owner=peer
         s.preview=null
         s.generation++
@@ -124,6 +146,35 @@ export function fixture(server,archive){
       if(type==="return"){assert.ok(peer!==s.home);return ready(s,s.home,true)}
       if(type==="refresh"){capabilities(peer);return frame(s,peer)}
       if(type==="ack") {state.acks.push([s.sid,s.generation,payload.seq,"active"]);return}
+      const reportPaste=event=>{
+        if(!event) return
+        if(event.type==="textPasteResult" && event.payload.ok) state.remotePastes++
+        peer.event(event.type,event.payload)
+      }
+      if(type==="textPaste"){
+        assert.ok(shortcuts && !old && !legacyPaste && s.sharing.textToRemote && payload.confirm===true)
+        const {id,text}=payload
+        assert.ok(text===state.expectedPaste,"unexpected clipboard vector")
+        state.expectedPaste=undefined
+        const accepted=s.paste.begin(payload,peer,s.generation)
+        state.pastes.push({id,bytes:typeof text==="string"?Buffer.byteLength(text):0,accepted})
+        assert.ok(accepted,"invalid confirmed paste request")
+        s.receipt=ok=>{
+          reportPaste(s.paste.receipt(id,ok,s.owner,s.generation,s.sharing.textToRemote))
+        }
+        return
+      }
+      if(type==="textPasteCommit" || type==="textPasteCancel"){
+        assert.ok(shortcuts && !old && !legacyPaste)
+        assert.deepEqual(Object.keys(payload),["id"])
+        const event=type==="textPasteCommit"
+          ? s.paste.commit(payload,peer,s.generation,s.sharing.textToRemote)
+          : s.paste.cancel(payload,peer,s.generation)
+        assert.ok(event,"unexpected paste commit or cancellation")
+        ;(type==="textPasteCommit"?state.commits:state.pasteCancels).push(payload.id)
+        reportPaste(event)
+        return
+      }
       if(type==="clipboard") assert.ok(s.sharing.textToRemote)
       state.inputs.push({generation:s.generation,type,payload})
     }
@@ -133,31 +184,44 @@ export function fixture(server,archive){
     for await(const part of req) parts.push(part)
     const data=Buffer.concat(parts)
     const input=data.length && req.method==="POST"?JSON.parse(data):{}
-    function reply(value){
-      res.writeHead(200,{"content-type":"application/json","cache-control":"no-store"})
-      res.end(JSON.stringify({code:0,message:"",data:value}))
+    function reply(value,status=200,message=""){
+      res.writeHead(status,{"content-type":"application/json","cache-control":"no-store"})
+      res.end(JSON.stringify({code:status===200?0:status,message,data:value}))
     }
     if(path==="/api/auth/login") return reply({token:"local-fixture"})
     if(path==="/api/hosts" && req.method==="POST"){
       assert.equal(input.protocol,"rdp")
       assert.equal(input.port,"3389")
       assert.equal(input.username,"alice")
-      assert.deepEqual(input.rdp_profile,{domain:"LAB",width:1280,height:720,scale:"fit",dynamic_resolution:false})
-      state.hosts.push({...input,id:1})
+      assert.deepEqual(input.rdp_profile,{domain:"LAB",width:1280,height:720,scale:"fit",dynamic_resolution:true})
+      const {password,...saved}=input
+      state.hosts.push({...saved,id:1,has_password:!!password})
       return reply(state.hosts[0])
     }
     if(path==="/api/hosts") return reply(state.hosts)
-    if(path==="/api/hosts/1") return reply(state.hosts[0])
+    if(path==="/api/hosts/1"){state.hostReads++;return reply(state.hosts[0])}
     if(path==="/api/ai-engines") return reply({engines:[]})
     if(!path.startsWith("/api/rdp/")) return reply([])
     if(path==="/api/rdp/capabilities") return reply({available:true,handover:true,renderers:["canvas2d"],
-      textClipboard:true,clipboardDirections:true,fileTransfer:true,directoryDownload:true})
-    if(path==="/api/rdp/sessions"){
+      textClipboard:true,clipboardDirections:true,fileTransfer:true,directoryDownload:true,
+      ...(shortcuts && !old?{hostIdentityCheck:true,textPasteV1:true}:{}),
+      ...(shortcuts && !old && !legacyPaste?{textPasteConfirmV1:true}:{})})
+    if(path==="/api/rdp/sessions" && req.method==="POST"){
       assert.equal(input.hostId,1)
-      assert.equal(input.password,"fixture")
-      assert.deepEqual(input.sharing,{drive:true,textClipboard:true,textToRemote:true,textFromRemote:false,fileClipboard:false})
+      state.beforeCreate?.()
+      if(shortcuts && !old && !matchesHost(state.hosts[0],input.expectedHost)){
+        state.rejectedHosts++
+        return reply(null,409,"RDP_HOST_CHANGED")
+      }
+      if(!shortcuts || old) assert.ok(!Object.hasOwn(input,"expectedHost"))
+      assert.equal(input.password,state.hosts[0].has_password?undefined:"fixture")
+      if(inputScenario && !state.creates.length) assert.deepEqual(input.sharing,
+        {drive:true,textClipboard:true,textToRemote:true,textFromRemote:false,fileClipboard:false})
+      const {expectedHost,password,...summary}=input
+      state.creates.push({...summary,suppliedPassword:password!==undefined,identityChecked:expectedHost!==undefined})
       const s={sid:randomUUID(),controlToken:randomUUID(),generation:1,seq:0,
-        size:{width:input.width,height:input.height},sharing:input.sharing}
+        size:{width:input.width,height:input.height},sharing:input.sharing,paste:pasteFixture()}
+      s.end=()=>{s.paste.reset();s.owner?.event("closed",{})}
       state.sessions.push(s)
       return reply({sid:s.sid,controlToken:s.controlToken,ticket:issue(s).ticket})
     }
@@ -165,6 +229,13 @@ export function fixture(server,archive){
     const s=state.sessions.find(s=>s.sid===sid)
     assert.ok(s && req.headers["x-rdp-control"]===s.controlToken,"invalid or stale control header")
     state.access.push([s.generation,action])
+    if(!action && req.method==="DELETE"){s.paste.reset();return reply({closed:true,cleanupPending:false})}
+    if(action==="sharing"){
+      const patch=JSON.parse(data)
+      state.shares.push(patch)
+      Object.assign(s.sharing,patch)
+      return reply({...s.sharing,requiresReconnect:false,disconnected:false})
+    }
     if(action==="tickets"){
       assert.equal(input.purpose,"handover")
       assert.equal(input.generation,s.generation)
@@ -209,5 +280,5 @@ export function fixture(server,archive){
     }
     return reply(state.tasks.filter(t=>t.sid===sid))
   }
-  return {state,api}
+  return {state,api,close:()=>{for(const socket of sockets) socket.destroy()}}
 }

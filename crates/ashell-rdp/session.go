@@ -24,6 +24,10 @@ type session struct {
 	port                         int
 	textToRemote, textFromRemote bool
 	in                           chan command
+	moveMu                       sync.Mutex
+	tail                         *pointerMove
+	wakeMu                       sync.Mutex
+	wake                         func()
 	out                          chan output
 	writerDone                   chan struct{}
 	busy                         atomic.Bool
@@ -37,8 +41,10 @@ type session struct {
 	mapping                      *directoryMapping
 	channel                      frameChannel
 	sharedReady                  atomic.Bool
-	clipboardMu                  sync.Mutex
-	lastClip                     string
+	paste                        pasteState
+	pasteFence                   atomic.Uint64
+	pasteReady                   atomic.Uint64
+	clipInbox                    chan []byte
 	keys                         [512]bool
 	buttons, mouseX, mouseY      int
 	layout                       command
@@ -47,8 +53,13 @@ type session struct {
 
 func newSession(c connect) *session {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &session{mapping: newMapping(c.Mapping), files: newFileClipboard(c), channel: inheritedFrames(), ctx: ctx, cancel: cancel, host: c.Host, port: c.Port, textToRemote: c.TextToRemote, textFromRemote: c.TextFromRemote,
-		in: make(chan command, 128), out: make(chan output, 16), writerDone: make(chan struct{}), decision: make(chan bool, 1)}
+	s := &session{mapping: newMapping(c.Mapping), files: newFileClipboard(c), channel: inheritedFrames(), ctx: ctx, host: c.Host, port: c.Port, textToRemote: c.TextToRemote, textFromRemote: c.TextFromRemote,
+		clipInbox: make(chan []byte, 4), in: make(chan command, 256), out: make(chan output, 16), writerDone: make(chan struct{}), decision: make(chan bool, 1)}
+	s.cancel = func() {
+		s.pasteFence.Add(1)
+		cancel()
+	}
+	return s
 }
 func (s *session) send(o output) bool {
 	select {
@@ -179,9 +190,7 @@ func (s *session) readLoop(r io.Reader) {
 				s.decision <- cmd.Accept
 			}
 		default:
-			select {
-			case s.in <- cmd:
-			default:
+			if !s.enqueueInput(cmd) {
 				s.badInput.Store(true)
 				return
 			}
@@ -218,6 +227,42 @@ func clipboardBytes(text string) []byte {
 	clear(units)
 	return b
 }
+
+// Called from the SDK under its channel lock. Keep the owned copy bounded.
+// Decode and serialize later, outside that lock and after input releases.
+func (s *session) queueClipboard(data []byte) {
+	if !s.textFromRemote || s.ctx.Err() != nil || len(data) > 4*maxClipboard+2 {
+		return
+	}
+	b := append([]byte(nil), data...)
+	select {
+	case s.clipInbox <- b:
+		return
+	default:
+	}
+	select {
+	case prior := <-s.clipInbox:
+		clear(prior)
+	default:
+	}
+	select {
+	case s.clipInbox <- b:
+	default:
+		clear(b)
+	}
+}
+func (s *session) drainClipboard() {
+	if len(s.out)+2 >= cap(s.out) {
+		return
+	}
+	select {
+	case data := <-s.clipInbox:
+		s.remoteClipboard(data)
+		clear(data)
+	default:
+	}
+}
+
 func (s *session) remoteClipboard(data []byte) {
 	if !s.textFromRemote || s.ctx.Err() != nil || len(data) < 2 || len(data)%2 != 0 || len(data) > 4*maxClipboard+2 {
 		return
@@ -236,12 +281,9 @@ func (s *session) remoteClipboard(data []byte) {
 	if len(text) > maxClipboard {
 		return
 	}
-	s.clipboardMu.Lock()
-	defer s.clipboardMu.Unlock()
-	if text != s.lastClip {
-		s.lastClip = text
-		s.emit("clipboard", payload{"text": text})
-	}
+	// Content equality proves neither origin nor intent. Only an explicit
+	// user confirmation at the receiving UI may update the OS clipboard.
+	s.emit("clipboard", payload{"text": text})
 }
 
 type input interface {
@@ -271,7 +313,30 @@ func (s *session) release(dev input) bool {
 
 func (s *session) apply(dev input, c command) bool {
 	d := &s.screen
+	if c.Type == "textPaste" {
+		return s.startPaste(dev, c, time.Now())
+	}
+	if c.Type == "textPasteCommit" {
+		return s.pollPaste(dev, time.Now(), c.ID)
+	}
+	if s.paste.id != 0 && c.cancelsPaste() && !s.endPaste(dev, false) {
+		return false
+	}
 	switch c.Type {
+	case "textReset":
+		device, ok := dev.(interface{ resetText() })
+		if !ok {
+			return false
+		}
+		device.resetText()
+		for n := len(s.clipInbox); n > 0; n-- {
+			select {
+			case data := <-s.clipInbox:
+				clear(data)
+			default:
+			}
+		}
+		return s.emit("textResetDone", payload{"id": c.ID})
 	case "ack":
 		d.ack(c.Seq)
 		return true
@@ -285,7 +350,7 @@ func (s *session) apply(dev input, c command) bool {
 	case "sharedStop":
 		if d.shared != nil && d.shared.id == c.ID {
 			d.closeShared()
-			d.paused, d.enabled, d.pending = true, false, 0
+			d.paused, d.enabled, d.pending, d.ahead = true, false, 0, 0
 		}
 		return true
 	case "sharedBind", "sharedRefresh":
@@ -367,7 +432,6 @@ func (s *session) apply(dev input, c command) bool {
 		}
 		text := strings.ReplaceAll(c.Text, "\r\n", "\n")
 		// Explicit sends reclaim clipboard ownership even for the same text.
-		// Only remoteClipboard suppresses echoes.
 		buf := clipboardBytes(text)
 		ok := dev.clipboard(buf)
 		clear(buf)
@@ -375,18 +439,85 @@ func (s *session) apply(dev input, c command) bool {
 			s.report("RDP_CLIPBOARD_UNAVAILABLE")
 			return true
 		}
-		s.clipboardMu.Lock()
-		s.lastClip = text
-		s.clipboardMu.Unlock()
 	case "resize":
 		s.layout = c
 	}
 	return true
 }
+
+// Serialize the last pipe-reader wakeup with destruction of the SDK context.
+func (s *session) setWake(wake func()) {
+	s.wakeMu.Lock()
+	s.wake = wake
+	s.wakeMu.Unlock()
+}
+func (s *session) signalInput() {
+	s.wakeMu.Lock()
+	if s.wake != nil {
+		s.wake()
+	}
+	s.wakeMu.Unlock()
+}
+
+type pointerMove struct{ x, y int }
+
+// The pipe has one producer. A command boundary permanently seals the
+// previous position, including when an ACK, key or release follows a move.
+func (s *session) enqueueInput(c command) bool {
+	// A commit received before Ready must not become valid while queued.
+	if c.Type == "textPasteCommit" && (c.ID == 0 || s.pasteReady.Load() != c.ID) {
+		return true
+	}
+	// A release already read from the pipe cancels a not-yet-executed
+	// commit even when the pump has several batches still to consume.
+	if c.Type == "textPaste" {
+		c.fence = s.pasteFence.Load()
+		c.queued = time.Now()
+	}
+	if c.cancelsPaste() {
+		s.pasteFence.Add(1)
+	}
+	s.moveMu.Lock()
+	if c.Type == "mouse" && c.Flags == 0x800 {
+		if s.tail != nil {
+			s.tail.x, s.tail.y = c.X, c.Y
+			s.moveMu.Unlock()
+			return true
+		}
+		c.move = &pointerMove{c.X, c.Y}
+	}
+	s.tail = c.move
+	select {
+	case s.in <- c:
+		s.moveMu.Unlock()
+		s.signalInput()
+		return true
+	default:
+		// Apply pipe backpressure without holding the lock needed by drain.
+		// The sole producer cannot pass this boundary while it waits.
+		s.moveMu.Unlock()
+		select {
+		case s.in <- c:
+			s.signalInput()
+			return true
+		case <-s.ctx.Done():
+			return false
+		}
+	}
+}
+
 func (s *session) drain(dev input) bool {
 	for i := 0; i < 32; i++ {
 		select {
 		case c := <-s.in:
+			if c.move != nil {
+				s.moveMu.Lock()
+				c.X, c.Y = c.move.x, c.move.y
+				if s.tail == c.move {
+					s.tail = nil
+				}
+				s.moveMu.Unlock()
+			}
 			if !s.apply(dev, c) {
 				return false
 			}
@@ -395,6 +526,9 @@ func (s *session) drain(dev input) bool {
 		}
 	}
 layout:
+	if len(s.in) > 0 {
+		s.signalInput()
+	}
 	// Vue already debounces. Coalesce only commands in this pump.
 	if c := s.layout; c.Type == "resize" {
 		s.layout = command{}

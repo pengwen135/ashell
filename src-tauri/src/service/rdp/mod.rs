@@ -1,6 +1,7 @@
 //! One helper, one active controller and at most one preview per login.
 mod capabilities;
 mod cleanup;
+mod commands;
 pub(crate) mod cursor;
 pub use cleanup::recover;
 pub mod file_clipboard;
@@ -82,7 +83,7 @@ pub async fn capabilities(desktop: bool) -> Value {
         renderers.push("canvas2d");
     }
     let mut result = json!({
-        "available":checked.is_ok(), "handover":true,
+        "hostIdentityCheck":true,"available":checked.is_ok(), "handover":true,
         "clipboardDirections":true, "directoryDownload":files::directories_enabled(),
         "renderers":renderers,
         "fileTransfer":checked.is_ok() && files::enabled(),
@@ -90,6 +91,16 @@ pub async fn capabilities(desktop: bool) -> Value {
         "limits":files::limits(),
         "minDimension":200, "maxDimension":8192, "maxPixels":16777216,
     });
+    if let Ok(path) = &checked {
+        let path = path.clone();
+        if tokio::task::spawn_blocking(move || ipc::supports_paste(&path))
+            .await
+            .unwrap_or(false)
+        {
+            result["textPasteV1"] = true.into();
+            result["textPasteConfirmV1"] = true.into();
+        }
+    }
     if renderers.contains(&"native-wgpu") {
         result["nativeWindow"] = true.into();
     }
@@ -218,12 +229,42 @@ impl Sharing {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Create {
+    #[serde(default, deserialize_with = "expected_host")]
+    expected_host: Option<ExpectedHost>,
     host_id: i64,
     width: i64,
     height: i64,
     password: Option<String>,
     #[serde(default)]
     sharing: Sharing,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpectedHost {
+    addr: String,
+    port: String,
+    username: String,
+    domain: String,
+}
+
+fn expected_host<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ExpectedHost>, D::Error> {
+    struct Object;
+    impl<'de> serde::de::Visitor<'de> for Object {
+        type Value = ExpectedHost;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("RDP target object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            ExpectedHost::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    d.deserialize_map(Object).map(Some)
+}
+impl ExpectedHost {
+    fn matches(&self, addr: &str, port: &str, username: &str, domain: &str) -> bool {
+        self.addr == addr && self.port == port && self.username == username && self.domain == domain
+    }
 }
 
 struct Authority {
@@ -289,6 +330,7 @@ impl FrameConsumer for View {
 
 #[derive(Default)]
 struct State {
+    paste: protocol::Paste,
     authority: Authority,
     guest: bool,
     home: Option<View>,
@@ -372,7 +414,7 @@ pub struct Session {
     sharing: Sharing,
     drive: Option<Arc<files::Drive>>,
     state: Mutex<State>,
-    commands: mpsc::Sender<Value>,
+    commands: commands::Sender,
     start: Notify,
     handover_change: Notify,
     stop: watch::Sender<bool>,
@@ -390,11 +432,32 @@ pub async fn create(app: &AppState, req: Create) -> AppResult<Value> {
         return Err(AppError::User("RDP_FILE_CLIPBOARD_UNAVAILABLE".into()));
     }
     host::validate_size(req.width, req.height)?;
-    let mut saved = host::get_by_id(&app.db, req.host_id).await?;
+    // Read credentials and the domain in one SQLite snapshot.
+    let mut tx = app.db.begin().await?;
+    let mut saved =
+        sqlx::query_as::<_, crate::models::Host>("SELECT * FROM hosts WHERE id=? AND is_del=0")
+            .bind(req.host_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| AppError::NotFound("RDP_HOST_REQUIRED".into()))?;
     if saved.protocol != "rdp" {
         return Err(AppError::BadRequest("RDP_HOST_REQUIRED".into()));
     }
-    let profile = saved.rdp_profile.take().unwrap_or_default();
+    let profile = sqlx::query_as::<_, crate::models::RdpProfile>(
+        "SELECT * FROM rdp_profiles WHERE host_id=?",
+    )
+    .bind(req.host_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or_default();
+    tx.commit().await?;
+    if req
+        .expected_host
+        .as_ref()
+        .is_some_and(|h| !h.matches(&saved.addr, &saved.port, &saved.username, &profile.domain))
+    {
+        return Err(AppError::Conflict("RDP_HOST_CHANGED".into()));
+    }
     let (port, username, domain) =
         host::rdp_target(&saved.addr, &saved.port, &saved.username, &profile)?;
     if let Ok(allowed) = std::env::var("ASHELL_RDP_ALLOWED_TARGETS") {
@@ -445,7 +508,7 @@ pub async fn create(app: &AppState, req: Create) -> AppResult<Value> {
     let ticket = Ticket::new(None, 1);
     let authority = Authority::default();
     let response = json!({"sid":sid,"controlToken":authority.token,"ticket":ticket.token});
-    let (commands, rx) = mpsc::channel(64);
+    let (commands, rx) = commands::channel(256);
     #[cfg(feature = "desktop")]
     let mapping = mapping::Link::new(
         app.desktop,
@@ -481,13 +544,30 @@ pub async fn create(app: &AppState, req: Create) -> AppResult<Value> {
         _permit: permit,
     });
     SESSIONS.lock().unwrap().insert(sid, session.clone());
-    tokio::spawn(ipc::supervise(
-        session,
-        child,
-        rx,
-        json!({"type":"connect","payload":payload}),
-    ));
+    // Capture the guard before the first poll. Dropping a cancelled supervisor
+    // also retires the registered session and any native binding.
+    let guard = SupervisorGuard(session.clone());
+    tokio::spawn(async move {
+        let _guard = guard;
+        ipc::supervise(
+            session,
+            child,
+            rx,
+            json!({"type":"connect","payload":payload}),
+        )
+        .await;
+    });
     Ok(response)
+}
+
+struct SupervisorGuard(Arc<Session>);
+
+impl Drop for SupervisorGuard {
+    fn drop(&mut self) {
+        if !self.0.state.is_poisoned() {
+            self.0.finish();
+        }
+    }
 }
 
 // Re-check the generation under the state mutex at the operation boundary.
@@ -574,6 +654,7 @@ pub fn attach(
             state.detached = None;
             if state.started {
                 session.reset_files(&mut state);
+                session.reset_text(&mut state)?;
             }
             if !state.started {
                 state.started = true;
@@ -609,6 +690,10 @@ fn valid_id(id: &str) -> bool {
 impl Session {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap()
+    }
+
+    pub async fn input_ready(&self) {
+        self.commands.ready().await;
     }
 
     fn command(&self, kind: &str, payload: Value) -> AppResult<()> {
@@ -690,6 +775,7 @@ impl Session {
         if state.closed {
             return;
         }
+        self.paste_pipe_closed(&mut state);
         state.closed = true;
         #[cfg(feature = "desktop")]
         state.mapping.close();

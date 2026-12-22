@@ -64,10 +64,12 @@ async function probe(pair){
   const disabled=pair?.phase==="off"
   const feature=pair && {id:pair.id,phase:pair.phase,trace:dir.slice(-6),peerExits:[]}
   if(disabled)Object.assign(options,{requireNative:false,requireCursor:false,nativeOff:true})
+  else options.requireCurrentTrace=true
   console.log("Trace",dir.slice(-6))
   let peer,second,child,done,timeout,exit,kill
   const lines=[]
   const sha256={}
+  let residue
   const digest=file=>createHash("sha256").update(readFileSync(file)).digest("hex")
   try{
     sha256.host=digest(exe)
@@ -115,13 +117,14 @@ async function probe(pair){
       if(feature)feature.peerExits.push(result[0])
       assert.equal(result[0],0,"peer did not exit cleanly")
     }
-    if(pair){
-      assert.deepEqual(pair.snapshot(),sha256,"fixture changed during session")
-      const leases=join(dir,"rdp-leases")
-      feature.resourcesClear=!readdirSync(dir).some(name=>/^ashell-(rdp|helper)-/.test(name)) &&
-        (!existsSync(leases) || !readdirSync(leases).length)
-      assert.ok(feature.resourcesClear,"lease or scratch residue")
-    }
+    if(pair) assert.deepEqual(pair.snapshot(),sha256,"fixture changed during session")
+    const leaks=prefix=>readdirSync(dir).filter(name=>name.startsWith(prefix)).length
+    const leases=join(dir,"rdp-leases")
+    residue=[leaks("ashell-rdp-"),leaks("ashell-helper-"),existsSync(leases)?readdirSync(leases).length:0]
+    if(feature)feature.resourcesClear=residue.every(n=>n===0)
+    assert.ok(residue.every(n=>n===0),"lease or scratch residue")
+    assert.deepEqual(peer.paints,lines.includes("JS 2 84 1 1")?[1]:[],"left peer repaint count")
+    assert.deepEqual(second.paints,options.overlap && !disabled?[1,2]:[],"right peer repaint count")
     if(disabled)pair.verifyOff(lines,peer.events,exit,second.events)
     else verify(lines,peer.events,exit,second.events,options)
     if(feature)feature.checked=true
@@ -135,8 +138,14 @@ async function probe(pair){
     if(child && child.exitCode===null && !child.signalCode)child.kill()
     if(done)await done.catch(()=>{})
     if(kill)process.off("exit",kill)
-    await Promise.all([peer?.close(),second?.close()])
-    const record={options,sha256,exit,lines,cleaned:false,events:[...peer?.events??[]],right:[...second?.events??[]],feature}
+    const stopped=await Promise.allSettled([peer?.close(),second?.close()])
+    const closeFailures=stopped.filter(result=>result.status==="rejected").length
+    if(closeFailures){
+      console.error("FAIL peer shutdown",closeFailures)
+      process.exitCode=1
+    }
+    const record={options,sha256,exit,lines,cleaned:false,events:[...peer?.events??[]],right:[...second?.events??[]],
+      residue,closeFailures,paints:{left:peer?.paints,right:second?.paints},feature}
     // Only this run's freshly created private profile, not the build tree.
     try{
       await cleanSession(dir,created)

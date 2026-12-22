@@ -58,7 +58,7 @@ func (s *session) publishShared(src []byte, stride int) bool {
 			// Recover the pipe watermark before the parent requests a full frame.
 			d.seq--
 			d.closeShared()
-			d.paused, d.enabled, d.pending = true, false, 0
+			d.paused, d.enabled, d.pending, d.ahead = true, false, 0, 0
 			return s.emit("sharedFailed", payload{"id": m.id})
 		}
 		elapsed = time.Since(start).Microseconds()
@@ -66,8 +66,15 @@ func (s *session) publishShared(src []byte, stride int) bool {
 	// Marshal only the descriptor. The channel send orders all writes before
 	// the pipe notification, including on ARM64.
 	m.epoch, m.seq = b.epoch, b.seq
-	return s.emit("sharedFrame", payload{
+	notice := payload{
 		"id": m.id, "slot": 0, "epoch": b.epoch, "seq": b.seq, "base": b.base, "full": b.full,
 		"bytes": used, "crc32": crc32.ChecksumIEEE(m.data[:used]), "parts": ranges, "copyMicros": elapsed,
-	})
+	}
+	if d.pipeline {
+		notice["merged"] = d.merged
+		if d.queueMetrics && !d.queued.IsZero() {
+			notice["queueMicros"] = max(int64(0), start.Sub(d.queued).Microseconds())
+		}
+	}
+	return s.emit("sharedFrame", notice)
 }

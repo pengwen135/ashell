@@ -37,7 +37,12 @@ func TestSharedPipePeer(t *testing.T) {
 		d.mark(0, 0, w, h)
 	}
 	initFrame(1920, 1080)
-	s.emit("ready", payload{"width": d.w, "height": d.h, "sharedFrames": 1})
+	ready := payload{"width": d.w, "height": d.h, "sharedFrames": 1}
+	d.pipeline = os.Getenv("ASHELL_RDP_PIPELINE") == "1"
+	if d.pipeline {
+		ready["sharedPipeline"] = 1
+	}
+	s.emit("ready", ready)
 	for {
 		b, err := packet(os.Stdin)
 		if err == io.EOF {
@@ -59,7 +64,13 @@ func TestSharedPipePeer(t *testing.T) {
 		} else if !s.apply(dev, c) {
 			t.Fatal("apply")
 		}
-		if c.Type == "ack" && d.enabled {
+		// In the negotiated test, paint the first delta on slot release,
+		// before the full frame's GPU receipt. Keep later fixtures unchanged.
+		paint := c.Type == "ack" && d.enabled
+		if d.pipeline && c.Seq == 2 {
+			paint = c.Type == "sharedRelease"
+		}
+		if paint {
 			src[(d.h-1)*stride+(d.w-1)*4] = 66
 			d.mark(d.w-1, d.h-1, 1, 1)
 		}

@@ -28,7 +28,7 @@ import {
 } from "naive-ui"
 
 import { useI18n } from "vue-i18n"
-import { defaultProfile, parseAccount, validSize, hostProtocol } from "@/utils/rdp"
+import { defaultProfile, preferenceKey, readPreferences, sharingDefaults, sharingKeys, type SharingPreferences, parseAccount, validSize, hostProtocol } from "@/utils/rdp"
 import { uploadPrivateKey } from "@/utils/fileInterop"
 import { useHostStore } from "@/stores/hosts"
 import { useIconStore } from "@/stores/icons"
@@ -44,7 +44,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  submit: [data: HostCreate | HostUpdate]
+  submit: [data: HostCreate | HostUpdate, sharing?: Partial<SharingPreferences>]
   cancel: []
 }>()
 
@@ -121,6 +121,34 @@ function makeInitial(): FormState {
 }
 
 const form = reactive<FormState>(makeInitial())
+const sharing = ref(sharingDefaults())
+let sharingChanges: Partial<SharingPreferences> = {}
+function editSharing(key: keyof SharingPreferences, enabled: boolean) {
+  if (loadingSharing.value) return
+  sharing.value[key] = enabled
+  sharingChanges[key] = enabled
+}
+const loadingSharing = ref(false)
+watch(() => [props.initial, form.protocol, form.addr, form.port, form.username, form.profile.domain] as const,
+  async ([host, protocol, addr, port, username, domain], _, cleanup) => {
+    let current = true
+    cleanup(() => { current = false })
+    sharingChanges = {}
+    sharing.value = sharingDefaults(false)
+    loadingSharing.value = false
+    if (!host || host.protocol !== "rdp" || protocol !== "rdp") {
+      sharing.value = sharingDefaults()
+      return
+    }
+    loadingSharing.value = true
+    const account = parseAccount(username, domain)
+    const key = await preferenceKey({ ...host, addr: addr.trim(), port: port.trim(),
+      username: account?.username ?? "", rdp_profile: { ...form.profile, domain: account?.domain ?? "" } })
+    if (current) {
+      sharing.value = readPreferences(key)
+      loadingSharing.value = false
+    }
+  }, { immediate: true, flush: "sync" })
 
 watch(
   () => [props.initial, props.defaultGid, props.mode] as const,
@@ -332,6 +360,7 @@ async function submit() {
   const account = isRdp.value ? parseAccount(form.username, form.profile.domain) : null
   if (isRdp.value && !account) return message.error(t("rdp.conflict"))
   if (isRdp.value && !validSize(form.profile.width, form.profile.height)) return message.error(t("rdp.invalidSize"))
+  if (isRdp.value && loadingSharing.value) return message.warning(t("rdp.loading"))
   const rdp_profile = account ? { ...form.profile, domain: account.domain } : undefined
   if (props.mode === "create") {
     const payload: HostCreate = {
@@ -363,7 +392,7 @@ async function submit() {
       tmux_enabled: isSsh.value && !form.bastion && form.tmux_enabled,
       tmux_session: emptyToNull(form.tmux_session),
     }
-    emit("submit", payload)
+    emit("submit", payload, isRdp.value ? { ...sharing.value } : undefined)
   } else {
     const payload: HostUpdate = {
       gid: form.gid,
@@ -401,7 +430,7 @@ async function submit() {
     payload.private_key_path = emptyToNull(form.private_key_path)
     // passphrase 与密码同语义：留空 = 不修改；有输入 = 更新
     if (form.key_passphrase.length > 0) payload.key_passphrase = form.key_passphrase
-    emit("submit", payload)
+    emit("submit", payload, isRdp.value ? { ...sharingChanges } : undefined)
   }
 }
 
@@ -562,14 +591,6 @@ function onOpPasswordDone() {
 
               <template v-if="isRdp">
                 <NFormItem :label="t('rdp.domain')"><NInput v-model:value="form.profile.domain" /></NFormItem>
-                <NGrid :cols="2" :x-gap="12">
-                  <NGi><NFormItem :label="t('rdp.width')"><NInputNumber v-model:value="form.profile.width" :min="200" :max="8192" /></NFormItem></NGi>
-                  <NGi><NFormItem :label="t('rdp.height')"><NInputNumber v-model:value="form.profile.height" :min="200" :max="8192" /></NFormItem></NGi>
-                </NGrid>
-                <NFormItem :label="t('rdp.scale')">
-                  <NSelect v-model:value="form.profile.scale" :options="[{ label: t('rdp.fit'), value: 'fit' }, { label: t('rdp.original'), value: 'original' }]" />
-                </NFormItem>
-                <NFormItem :label="t('rdp.dynamic')"><NSwitch v-model:value="form.profile.dynamic_resolution" /></NFormItem>
                 <NFormItem :label="t('rdp.ask')"><NSwitch v-model:value="askPassword" /></NFormItem>
               </template>
               <NFormItem v-if="!askPassword" :label="t('hosts.form.password')" path="password">
@@ -731,6 +752,22 @@ function onOpPasswordDone() {
                 </NGi>
               </NGrid>
             </template>
+          </NTabPane>
+
+          <NTabPane v-if="isRdp" :tab="t('hosts.form.tabAdvanced')" name="rdpAdvanced">
+            <NGrid :cols="2" :x-gap="12">
+              <NGi><NFormItem :label="t('rdp.width')"><NInputNumber v-model:value="form.profile.width" :min="200" :max="8192" /></NFormItem></NGi>
+              <NGi><NFormItem :label="t('rdp.height')"><NInputNumber v-model:value="form.profile.height" :min="200" :max="8192" /></NFormItem></NGi>
+            </NGrid>
+            <NFormItem :label="t('rdp.scale')">
+              <NSelect v-model:value="form.profile.scale" :options="[{ label: t('rdp.fit'), value: 'fit' }, { label: t('rdp.original'), value: 'original' }]" />
+            </NFormItem>
+            <NFormItem :label="t('rdp.dynamic')"><NSwitch v-model:value="form.profile.dynamic_resolution" /></NFormItem>
+            <p class="form-field-hint">{{ t("rdp.localSharing") }}</p>
+            <NFormItem v-for="key in sharingKeys" :key="key" :label="t('rdp.' + key)">
+              <NSwitch :value="sharing[key]" @update:value="editSharing(key, $event)" :disabled="loadingSharing" :aria-label="t('rdp.' + key)" />
+            </NFormItem>
+            <p class="form-field-hint">{{ t("rdp.fileClipOnly") }}</p>
           </NTabPane>
 
           <NTabPane v-if="isSsh" :tab="t('hosts.form.tabAdvanced')" name="advanced">

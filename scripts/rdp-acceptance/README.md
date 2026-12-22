@@ -28,7 +28,7 @@ if ($LASTEXITCODE) { throw 'Invalid frozen copy' }
 
 ## 输入边界
 
-各清单为 UTF-8 JSON，键为按 Unicode 顺序排列的 NFC 相对路径，使用 `/` 分隔，值为文件内容的 SHA-256。拒绝非规范名称、路径穿越、大小写冲突、符号链接、目录联接、其他重解析点及硬链接文件。清单不记录绝对用户路径、访问令牌或文件正文。
+各清单为 UTF-8 JSON，键为按 Unicode 顺序排列的 NFC 相对路径，使用 `/` 分隔，值为文件内容的 SHA-256。拒绝非规范名称、路径穿越、大小写冲突、符号链接、目录联接及其他重解析点。只读外部资源清单允许普通和回环 UCRT64 下固定的四个 `gcc.exe`、`pkg-config.exe` 路径为硬链接，读取前后核对文件身份。其他输入拒绝硬链接。清单只保存相对路径和摘要。
 
 | 清单 | 范围 |
 | --- | --- |
@@ -38,6 +38,8 @@ if ($LASTEXITCODE) { throw 'Invalid frozen copy' }
 
 首次创建时，`REQUIRED` 从现有递归和脚本枚举结果核对三平台宿主、渲染、文件模块、Helper、前端适配、用例和交接脚本，缺项列出具体路径。固定输入由 `FILES` 在读取时检查。技能资源仅收项目内 `skills/ashell-cli/SKILL.md`，不遍历技能目录。需要 tauri-build 时在工作副本内原样复制到 `src-tauri/resources/agent/skills/ashell-cli/SKILL.md`，核对源摘要，不取已有暂存件。新要求不追补旧封存清单。
 
+本批必需输入含 `docs/rdp-experience.md`、Rust 的 `src-tauri/src/service/rdp/commands.rs` 和 Go 的 `paste.go`、`paste_test.go`。后两项位于 `crates/ashell-rdp/`，缺项自测逐一检查三个后端文件。
+
 不复制 .git、用户配置、数据库、日志、target、仓库 dist、资源暂存 bin、生成的 public/rdp-wasm 或历史证据。源码目录必须只放可供验收的项目输入。脚本不读取个人配置来寻找工具，不做文件内容脱敏。未覆盖完整工具链、浏览器、Cargo 索引与所有 crate 包、安装包、签名、工作流及其他平台。Cargo.lock 与宿主的离线依赖清单仍须核对。资源摘要只能证明输入是否变化，非 SSPI、哈希钉选与运行隔离检查仍由现有驱动执行。
 
 ## 同基线分发
@@ -46,6 +48,22 @@ if ($LASTEXITCODE) { throw 'Invalid frozen copy' }
 2. 每组单独设置临时目录、合成身份、Cargo 离线缓存及 target、Go 缓存和 npm 缓存。只读使用获准的本机输入。仅在子进程启用 Cargo offline、npm offline 并关闭更新提示，Go 使用本机工具链、禁代理和校验服务。若加载 rdp-env.ps1，须先将其共享输出及缓存设置重定向到专属路径，再调用驱动。
 3. **前端与 Wasm** 使用独立副本的 [build-rdp-web.mjs](../build-rdp-web.mjs)。本批生成的 JS/Wasm 另存摘要，再交给 [Web](../test-rdp-web.mjs)、[浏览器](../test-rdp-ui.mjs)和支持 `RDP_UI_WASM` 的宿主。集中验收必须显式传入本批产物和摘要，见下文。
 4. **Tauri、代理、回环** 使用各自的副本和输出。按[严格探针](../test-rdp-tauri/README.md)复用同版宿主，按[代理记录](../../docs/rdp-web-proxy.md)新建未注入 fixture，不传 `-Previous`。代理验收传该 fixture 自己的外部摘要，注入版另建。按[回环记录](../../docs/rdp-loopback.md)使用专用非 SSPI SDK 和 127.0.0.1 合成 peer。会写入固定共享位置的历史脚本不能直接照抄执行。Rust、Go 和渲染组件分别使用独立输出。以[集中清单](../../docs/rdp-acceptance.md#集中待验清单)划分子项，不混报平台、二进制和历史证据。
+
+## Windows x64 回归入口（待验）
+
+在完成同批校验的独占工作副本根目录，用 PowerShell 7、Node 24+ 和 Python 3.13+ 执行。先准备离线工具和专用非 SSPI `RDP_UI_SDK`。按下文设置 `RDP_UI_WASM`、`RDP_UI_WASM_JS_SHA256`、`RDP_UI_WASM_BG_SHA256`。`-OutputParent` 使用仓库、基线、历史证据和工具目录之外已经存在的实体目录，建议使用无空格短路径。若加载 `rdp-env.ps1`，将 `CARGO_HOME` 指向含离线注册表和 winpty 输入的私有副本，并按前文重定向共享缓存。Tauri 要求输出位于 `CARGO_HOME` 的父目录之外，例如分别使用 `D:/<私有输入根>/cargo` 和 `D:/<本批输出根>`。
+
+```powershell
+./scripts/rdp-acceptance/windows-regression.ps1 -OutputParent 'D:/<本批输出根>' `
+  -Baseline $base -BaselineSha256 $sha -Suite All
+```
+
+- `-Suite Browser` 分跑 Chrome 中文和 Edge 英文。包含 Web 渲染、1328×784 主界面、保存密码直连、输入、光标、新旧快捷键能力、Axum 和真实回环。`-NegativeLoopback` 加入通道静默及拒绝，`-Files` 加入放置与交接。带 `RDP_UI_PEER_BIN` 时，需重编的通道负例及文件回环标为未测。
+- `-Suite Desktop` 运行严格 DX12 的关闭与恢复配对，以及同批宿主的独立窗归还。`-Suite Bench` 运行 20 个 1080p 合成样本，最后一轮加入输入回显、连续滚动和空闲观察。`-Suite All` 涵盖三组。各组都执行契约与冻结自测。前端单测和类型构建、Rust desktop/server、Go/cgo 和独立 C 用例按集中清单另跑。
+- 输出在新建的 `rdp-regression-*`。`results.json` 保存逐项退出码、日志位置和未测原因。浏览器各自的 `ashell-rdp-ui-*` 保存 PNG、`experience.json` 和 `split-timing.json`。`rdp-tauri-cycle/session-*.json` 保存数字链路。`ops-bench-*/trial/` 保存 `sources.json`、`samples.jsonl` 和 `summary.json`。前置校验失败时不启动回归，缺失浏览器或被跳过的选中场景保留未测记录。选中项失败或未测时，入口退出非零。
+- 快捷键在隔离页面模拟可信手势、剪贴板格式和 Helper 格式回执，覆盖无能力、仅 textPasteV1、双能力、远端内部复制粘贴、显式结束远端模式、本机粘贴入口及取消。真实回环保留颜色、ACK、输入、双向文本和文件，独立 pasteLoop 用合成 peer 验证 CLIPRDR 公告回执、Ready/Commit、远端按键、UTF-16 内容、失败及迟到回执。该场景单独构建 peer 和 Helper，不复用显示 peer。120 次拖动保留原统计并记录事件等待、处理至派发及 CDP 往返，属于合成测量。实际远端 RTT、系统剪贴板和 mstsc 对照仍需独立验收。
+
+复用前核对本批源清单、构建输入及独立留存的摘要。`RDP_UI_PEER_BIN` 指向只读显示回环 `bin`，`RDP_UI_PEER_PINS` 指向包含 Helper、peer、运行 DLL 和运行清单的 JSON。`RDP_UI_ROUTER` 指向 `ui-router.exe`，`RDP_UI_ROUTER_PINS` 需要 JSON 中恰有 `ui-router.exe`、`conpty.dll`、`winpty.dll` 三条摘要。`D:/qa-rdp-4b675f85` 的 `real-peer-pins.json`、`real-router-pin.csv`、`reuse-artifacts.json` 仅作上一轮出处参考，其中 router CSV 只有 EXE 摘要。源码变动涉及 Helper、Router 和 Tauri 时，使用本批构建，旧缓存的复用仍按各驱动的离线构建边界执行。
 
 ## Helper 独立 C 用例（集中待验）
 

@@ -15,7 +15,7 @@ struct Fixture {
     root: PathBuf,
     placed: PathBuf,
     _ws: mpsc::Receiver<Output>,
-    _helper: mpsc::Receiver<Value>,
+    _helper: crate::service::rdp::commands::Receiver,
     _temp: tempfile::TempDir,
 }
 
@@ -28,7 +28,7 @@ impl Fixture {
         let sid = secret();
         let drive = Arc::new(Drive::new(&sid, &temp.path().join("db")).unwrap());
         let placed = Path::new(drive.path().unwrap()).join("上传");
-        let (commands, helper) = mpsc::channel(16);
+        let (commands, helper) = crate::service::rdp::commands::channel(16);
         let (tx, ws) = mpsc::channel(16);
         let session = Arc::new(Session {
             sid,

@@ -51,6 +51,7 @@ export interface Host {
   private_key_path?: string | null
   /** 是否已配置私钥 passphrase（后端不回传内容，仅用于表单展示判断可省） */
   key_passphrase?: string | null
+  has_password?: boolean
   rdp_profile?: RdpProfile
   /** 连接协议：ssh（默认）/ telnet / serial / rdp */
   protocol: HostProtocol

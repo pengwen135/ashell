@@ -39,6 +39,7 @@ int ash_layout(ash_session* s, int width, int height)
 
 void ash_clear_text(ash_session* s)
 {
+    s->paste_status = 0;
     volatile BYTE* p = s->text;
     for (UINT32 i = 0; i < s->text_size; i++)
         p[i] = 0;
@@ -57,8 +58,11 @@ static UINT announce(ash_session* s, BOOL initial)
         list.numFormats = 1;
         list.formats = &format;
     }
+    /* Reserve before sending, including for synchronous SDK callbacks. */
+    ash_files_announced(s, initial, CHANNEL_RC_OK);
     UINT rc = s->clip->ClientFormatList(s->clip, &list);
-    ash_files_announced(s, initial, rc);
+    if (rc != CHANNEL_RC_OK)
+        s->files.poison = TRUE;
     return rc;
 }
 
@@ -79,6 +83,7 @@ static UINT monitor_ready(CliprdrClientContext* c, const CLIPRDR_MONITOR_READY* 
         LeaveCriticalSection(&s->lock);
         return CHANNEL_RC_OK;
     }
+    s->paste_status = 0;
     ash_files_changed(s, NULL);
     general.generalFlags |= ash_files_flags(s);
     UINT rc = c->ClientCapabilities(c, &caps);
@@ -91,13 +96,16 @@ static UINT monitor_ready(CliprdrClientContext* c, const CLIPRDR_MONITOR_READY* 
     return rc;
 }
 
-int ash_clipboard(ash_session* s, const uint8_t* data, size_t length)
+static int publish_text(ash_session* s, const uint8_t* data, size_t length, BOOL paste)
 {
     if (!data || length < 2 || length > 524290 || (length & 1))
         return 0;
     int ok = 0;
     EnterCriticalSection(&s->lock);
-    if (s->to_remote && s->clip && s->clip_ready && !goCancelled(s->token))
+    /* No format ACK carries an ID. Never arm B while any A is unaccounted for. */
+    if (s->to_remote && s->clip && s->clip_ready && !goCancelled(s->token) &&
+        (!paste || (!s->files.acks && !s->files.poison && !s->files.renew && !s->files.awaiting &&
+                    !s->paste_status && s->clip->ServerFormatListResponse)))
     {
         BYTE* copy = malloc(length);
         if (copy)
@@ -109,6 +117,7 @@ int ash_clipboard(ash_session* s, const uint8_t* data, size_t length)
             s->superseded = s->requesting;
             s->request_again = FALSE;
             ash_files_changed(s, NULL);
+            s->paste_status = paste ? 1 : 0;
             ok = announce(s, FALSE) == CHANNEL_RC_OK;
             if (!ok)
                 ash_clear_text(s);
@@ -116,6 +125,42 @@ int ash_clipboard(ash_session* s, const uint8_t* data, size_t length)
     }
     LeaveCriticalSection(&s->lock);
     return ok;
+}
+
+int ash_clipboard(ash_session* s, const uint8_t* data, size_t length)
+{
+    return publish_text(s, data, length, FALSE);
+}
+
+void ash_reset_text(ash_session* s)
+{
+    EnterCriticalSection(&s->lock);
+    s->superseded = s->requesting;
+    s->request_again = FALSE;
+    ash_clear_text(s);
+    LeaveCriticalSection(&s->lock);
+}
+
+int ash_paste_begin(ash_session* s, const uint8_t* data, size_t length)
+{
+    return publish_text(s, data, length, TRUE);
+}
+
+/* Pump only. Claim once under the channel lock, then send input outside it.
+ * Cancellation leaves the outstanding anonymous ACK in the drain count. */
+int ash_paste_status(ash_session* s, int action)
+{
+    EnterCriticalSection(&s->lock);
+    int status = s->paste_status;
+    if (!s->clip || !s->clip_ready || !s->to_remote || !s->text ||
+        s->files.poison || goCancelled(s->token))
+        status = -1;
+    if (action < 0 && s->paste_status)
+        ash_clear_text(s);
+    else if (action > 0 && status == 2)
+        s->paste_status = 0;
+    LeaveCriticalSection(&s->lock);
+    return status;
 }
 
 static UINT server_request(CliprdrClientContext* c, const CLIPRDR_FORMAT_DATA_REQUEST* req)

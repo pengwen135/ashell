@@ -374,7 +374,15 @@ pub fn window_event(label: &str, event: &WindowEvent) {
                 .cloned()
                 .collect();
             for session in sessions {
-                session.lock().blur_pointer(key);
+                let mut state = session.lock();
+                state.blur_pointer(key);
+                if state
+                    .native
+                    .as_ref()
+                    .is_some_and(|binding| binding.window == key)
+                {
+                    session.finish_paste(&mut state, false);
+                }
             }
         }
     }
@@ -436,11 +444,7 @@ pub(super) async fn detach(
             if !state.can_detach(window, &label, &view, &request) {
                 return None;
             }
-            let id = state.drop_native();
-            if id.is_some() {
-                let _ = session.refresh(&mut state);
-            }
-            id
+            session.detach_surface(&mut state).ok()?
         };
         if let Some(id) = id {
             return Some(discard(window, id));
@@ -542,8 +546,7 @@ pub(super) async fn layout(
         let Some(rect) = rect else {
             let mut state = ui_session.lock();
             if current(&state) {
-                if let Some(id) = state.drop_native() {
-                    let _ = ui_session.refresh(&mut state);
+                if let Some(id) = ui_session.detach_surface(&mut state).ok()? {
                     drop(state);
                     discard(window, id);
                 }
@@ -651,28 +654,49 @@ struct Worker {
     win: WebviewWindow,
 }
 
+// Poll all three long-lived futures until one closes or reports failure.
+// Dropping the remaining futures invalidates queued on_ui callbacks.
+async fn schedule(
+    frames: impl std::future::Future<Output = Option<&'static str>>,
+    cursors: impl std::future::Future<Output = Option<&'static str>>,
+    health: impl std::future::Future<Output = Option<&'static str>>,
+) -> Option<&'static str> {
+    tokio::select! {
+        reason = frames => reason,
+        reason = cursors => reason,
+        reason = health => reason,
+    }
+}
+
 impl Worker {
-    async fn draw_cursor(&self, serial: u64) -> Option<()> {
+    async fn draw_cursor(&self, changes: &mut watch::Receiver<u64>) -> Option<()> {
+        let mut latest = changes.clone();
         let (id, window, weak) = (self.id, self.window, self.session.clone());
-        let (completion, epoch) = on_ui(&self.win, move |controller| {
+        let (completion, epoch, serial, consumed) = on_ui(&self.win, move |controller| {
             current_window(controller, window)?;
             let session = weak.upgrade()?;
             let view = Viewport::read(controller, window.owner)?;
             if !view.visible() {
                 return None;
             }
-            let draw = session.lock().cursor_draw(window, id, serial);
+            // Sample on the STA. Updates during a busy UI turn coalesce
+            // without continuously invalidating a queued position.
+            let state = session.lock();
+            let serial = *latest.borrow_and_update();
+            let draw = state.cursor_draw(window, id, serial);
+            drop(state);
             let Some(draw) = draw else {
-                return Some((None, None));
+                return Some((None, None, serial, latest));
             };
             let epoch = match &draw {
                 Draw::Clear => None,
                 Draw::Present { epoch, .. } => Some(*epoch),
             };
             let completion = Scene::with(window, view.hwnd, |scene| scene.cursor(id, draw))?;
-            Some((completion, epoch))
+            Some((completion, epoch, serial, latest))
         })
         .await?;
+        *changes = consumed;
         if let Some(completion) = completion {
             tokio::task::spawn_blocking(move || completion.wait())
                 .await
@@ -695,25 +719,31 @@ impl Worker {
     }
 
     async fn draw(&self, frame: Frame, header: Header) -> Option<()> {
-        let tiles = tokio::task::spawn_blocking(move || {
+        // Raw shared parts already own validated Bytes. Only PNG decoding
+        // needs a blocking worker.
+        let raw = frame.parts.iter().all(|part| part.codec == 0);
+        let decode = move || {
             frame
                 .parts
                 .into_iter()
                 .map(|p| Tile::decode(p.x, p.y, p.width, p.height, p.codec, p.data))
                 .collect::<rdp_renderer::Result<Vec<_>>>()
-        })
-        .await
-        .ok()?
-        .ok()?;
+        };
+        let tiles = if raw {
+            decode().ok()?
+        } else {
+            tokio::task::spawn_blocking(decode).await.ok()?.ok()?
+        };
         let (id, window, weak) = (self.id, self.window, self.session.clone());
         let completion = on_ui(&self.win, move |controller| {
             current_window(controller, window)?;
             let session = weak.upgrade()?;
             {
-                let state = session.lock();
+                let mut state = session.lock();
                 if !state.bound(id) || !state.flow.pending(header.seq) {
                     return None;
                 }
+                state.flow.start_draw(header.seq);
             }
             let view = Viewport::read(controller, window.owner)?;
             if !view.visible() {
@@ -728,15 +758,19 @@ impl Worker {
             .ok()
     }
 
-    async fn rebuild(&mut self) -> Option<()> {
+    async fn rebuild(&mut self, rx: &mut mpsc::Receiver<Frame>) -> Option<()> {
         let session = self.session.upgrade()?;
         {
             let mut state = session.lock();
             if !state.bound(self.id) {
                 return None;
             }
-            state.reset_flow(false);
-            session.command("releaseAll", serde_json::json!({})).ok()?;
+            // Advance the epoch before yielding: an already published
+            // successor can now only release its lease, never rebase us.
+            // Producers also hold state. Clear only old jobs, never a newly
+            // published full frame that raced an asynchronous rebuild.
+            super::discard_queued(rx);
+            session.refresh(&mut state).ok()?;
         }
         let (id, source, window) = (self.id, self.source, self.window);
         let rect = on_ui(&self.win, move |controller| {
@@ -767,62 +801,71 @@ impl Worker {
             })
         })
         .await?;
-        let mut state = session.lock();
-        if !state.bound(id) {
-            return None;
+        self.current(None).then_some(())
+    }
+
+    async fn frames(&self, rx: &mut mpsc::Receiver<Frame>) -> Option<&'static str> {
+        while let Some(frame) = rx.recv().await {
+            let header = frame.header();
+            if !self.current(Some(header.seq)) {
+                continue;
+            }
+            let drawn =
+                tokio::time::timeout(Duration::from_secs(5), self.draw(frame, header)).await;
+            if !self.current(Some(header.seq)) {
+                continue;
+            }
+            if !matches!(drawn, Ok(Some(()))) {
+                return Some("present");
+            }
+            let session = self.session.upgrade()?;
+            session.presented(self.id, header.epoch, header.seq, header.full);
         }
-        session.refresh(&mut state).ok()
+        None
+    }
+
+    async fn cursors(&self, changes: &mut watch::Receiver<u64>) -> Option<&'static str> {
+        while changes.changed().await.is_ok() {
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(5), self.draw_cursor(changes)).await,
+                Ok(Some(()))
+            ) {
+                return Some("cursor_present");
+            }
+        }
+        None
+    }
+
+    async fn health(&self) -> Option<&'static str> {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if self.gpu.check().is_err() {
+                return Some("device_lost");
+            }
+        }
     }
 
     async fn run(mut self, mut rx: mpsc::Receiver<Frame>, mut changes: watch::Receiver<u64>) {
-        let mut rebuilt = false;
-        let mut health = tokio::time::interval(Duration::from_secs(1));
+        let mut recovered: Option<std::time::Instant> = None;
         loop {
-            let reason = tokio::select! {
-                biased;
-                frame = rx.recv() => {
-                    let Some(frame) = frame else { break };
-                    let header = frame.header();
-                    if !self.current(Some(header.seq)) {
-                        continue;
-                    }
-                    let drawn = tokio::time::timeout(
-                        Duration::from_secs(5), self.draw(frame, header),
-                    ).await;
-                    if !self.current(Some(header.seq)) {
-                        continue;
-                    }
-                    if matches!(drawn, Ok(Some(()))) {
-                        if let Some(session) = self.session.upgrade() {
-                            session.presented(self.id, header.epoch, header.seq, header.full);
-                        }
-                        rebuilt = false;
-                        continue;
-                    }
-                    "present"
-                }
-                _ = health.tick() => {
-                    if self.gpu.check().is_ok() {
-                        continue;
-                    }
-                    "device_lost"
-                }
-                changed = changes.changed() => {
-                    if changed.is_err() { break; }
-                    let serial = *changes.borrow_and_update();
-                    if let Ok(Some(())) = tokio::time::timeout(
-                        Duration::from_secs(5), self.draw_cursor(serial)
-                    ).await {
-                        continue;
-                    }
-                    "cursor_present"
-                }
-            };
+            // One outstanding job per lane. Only STA submissions serialize.
+            // A pending fence never prevents the other lane from submitting.
+            // Cancel both lanes together on retirement or before rebuilding.
+            let reason = schedule(
+                self.frames(&mut rx),
+                self.cursors(&mut changes),
+                self.health(),
+            )
+            .await;
+            let Some(reason) = reason else { break };
             if !self.current(None) {
                 break;
             }
-            if !rebuilt && self.rebuild().await.is_some() {
-                rebuilt = true;
+            // A single successful frame does not end a device-loss loop.
+            if recovered.is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+                && self.rebuild(&mut rx).await.is_some()
+            {
+                recovered = Some(std::time::Instant::now());
                 continue;
             }
             if let Some(session) = self.session.upgrade() {
@@ -842,6 +885,32 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+    #[tokio::test]
+    async fn frame_and_cursor_can_progress_while_other_fence_is_pending() {
+        let (submitted, wait_frame) = oneshot::channel();
+        let (cursor, wait_cursor) = oneshot::channel();
+        let (commit, wait_commit) = oneshot::channel();
+        let frames = async {
+            submitted.send(()).unwrap();
+            wait_cursor.await.unwrap();
+            commit.send(()).unwrap();
+            std::future::pending().await
+        };
+        let cursors = async {
+            wait_frame.await.unwrap();
+            cursor.send(()).unwrap();
+            wait_commit.await.unwrap();
+            Some("cursor_present")
+        };
+        let reason = tokio::time::timeout(
+            Duration::from_secs(1),
+            schedule(frames, cursors, std::future::pending()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reason, Some("cursor_present"));
+    }
 
     struct Apartment;
     impl Drop for Apartment {

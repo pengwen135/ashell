@@ -808,6 +808,7 @@ if (!isTauri) {
                 class="app-content"
                 :style="{
                   top: 'var(--ashell-header-h)',
+                  '--split-gap': SPLIT_GAP + 'px',
                   left: 'var(--ashell-hosts-width, 0px)',
                   right:
                     'calc(var(--ashell-activity-w, 0px) + var(--ashell-local-files-w, 0px) + var(--ashell-ai-w, 0px))',
@@ -1060,6 +1061,20 @@ if (!isTauri) {
   </NConfigProvider>
 </template>
 
+<style>
+/* Keep teleported drawer hit areas inside the space reserved for each dock. */
+:is(.ai-panel,.local-files-panel,.hostinfo-panel,.forward-panel,.tmux-panel,.sftp-panel) {
+  box-sizing: border-box;
+}
+:is(.ai-panel,.local-files-panel,.hostinfo-panel,.forward-panel,.tmux-panel,.sftp-panel):not(.dock-left) > .resize-handle {
+  left: 0;
+}
+body .sftp-panel[aria-hidden].dock-left > .resize-handle { right: 0; }
+body .sftp-panel[aria-hidden].dock-bottom > .resize-handle { top: 0; }
+:is(.ai-panel,.local-files-panel,.hostinfo-panel,.forward-panel,.tmux-panel,.sftp-panel)[aria-hidden="true"] > .resize-handle {
+  pointer-events: none;
+}
+</style>
 <style scoped>
 .app-root {
   height: 100vh;
@@ -1202,7 +1217,7 @@ if (!isTauri) {
 .split-divider.dir-h {
   top: 0;
   bottom: 0;
-  width: 8px;
+  width: var(--split-gap);
   transform: translateX(-50%);
   cursor: col-resize;
 }
@@ -1210,7 +1225,7 @@ if (!isTauri) {
 .split-divider.dir-v {
   left: 0;
   right: 0;
-  height: 8px;
+  height: var(--split-gap);
   transform: translateY(-50%);
   cursor: row-resize;
 }

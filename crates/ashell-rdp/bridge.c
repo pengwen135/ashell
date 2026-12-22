@@ -12,6 +12,7 @@
 #include <freerdp/settings.h>
 #include <freerdp/update.h>
 #include <winpr/wlog.h>
+#include <winpr/handle.h>
 
 static BOOL load_channels(freerdp* f)
 {
@@ -88,7 +89,7 @@ static BOOL end_paint(rdpContext* ctx)
         const int count = split ? wnd->ninvalid : 1;
         const GDI_RGN* r = split ? wnd->cinvalid : wnd->invalid;
         for (int i = 0; i < count; i++)
-            goDirty(s->token, r[i].x, r[i].y, r[i].w, r[i].h);
+            goDirty(s->token, r[i].x, r[i].y, r[i].w, r[i].h, i == 0);
     }
     wnd->ninvalid = 0;
     wnd->invalid->null = TRUE;
@@ -178,6 +179,8 @@ ash_session* ash_new(uintptr_t token, const char* home, const char* config, cons
     }
     ash_session* s = (ash_session*)f->context;
     s->token = token;
+    /* Optional. Fall back to short polling if the platform cannot create it. */
+    s->input_event = CreateEvent(NULL, TRUE, FALSE, NULL);
     InitializeCriticalSection(&s->lock);
     f->PreConnect = pre_connect;
     f->LoadChannels = load_channels;
@@ -319,6 +322,12 @@ int ash_connect(ash_session* s)
     return s->connected;
 }
 
+void ash_wake(ash_session* s)
+{
+    if (s->input_event)
+        SetEvent(s->input_event);
+}
+
 int ash_poll(ash_session* s)
 {
     HANDLE events[MAXIMUM_WAIT_OBJECTS];
@@ -328,7 +337,16 @@ int ash_poll(ash_session* s)
     DWORD n = freerdp_get_event_handles(ctx, events, MAXIMUM_WAIT_OBJECTS);
     if (!n || n > MAXIMUM_WAIT_OBJECTS)
         return -1;
-    DWORD result = WaitForMultipleObjects(n, events, FALSE, 8);
+    /* Keep transport handles first so continuous input cannot starve GDI. */
+    const BOOL wake = s->input_event && n < MAXIMUM_WAIT_OBJECTS;
+    if (wake)
+        events[n] = s->input_event;
+    DWORD result = WaitForMultipleObjects(n + wake, events, FALSE, wake ? 8 : 2);
+    if (wake && result == WAIT_OBJECT_0 + n)
+    {
+        ResetEvent(s->input_event);
+        return 1;
+    }
     if (result == WAIT_FAILED)
         return -1;
     if (result != WAIT_TIMEOUT && !freerdp_check_event_handles(ctx))
@@ -372,6 +390,8 @@ void ash_destroy(ash_session* s)
     ash_clear_text(s);
     ash_files_close(s);
     ash_cursor_free(s);
+    if (s->input_event)
+        CloseHandle(s->input_event);
     DeleteCriticalSection(&s->lock);
     freerdp_context_free(f);
     freerdp_free(f);

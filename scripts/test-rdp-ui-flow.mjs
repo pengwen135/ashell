@@ -2,13 +2,14 @@ import assert from "node:assert/strict"
 import { existsSync,readFileSync,writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { execFileSync } from "node:child_process"
+import { toolbar } from "./test-rdp-ui-toolbar.mjs"
 
 export async function flow({en,wait,find,click,fill,shot,size,evaluate,call,state,sleep,home,downloads,archive,select}){
   const real=!!state.events
   const tasks=()=>[...state.tasks.values()]
   const shown=(selector,text="",i=0)=>evaluate("!!("+find(selector,text,i)+")")
   const visible=(selector,text="",i=0)=>wait(()=>shown(selector,text,i),selector+" "+text)
-  const bar=text=>click(".rdp-view .bar button",text)
+  const {action:bar,diagnostics}=toolbar({en,evaluate,find,click})
   const channel=async(n,field,value)=>{
     state.channel(n)
     await visible('[data-'+field+'="'+value+'"]')
@@ -21,9 +22,11 @@ export async function flow({en,wait,find,click,fill,shot,size,evaluate,call,stat
     await click(".n-dropdown-option",text)
   }
   async function picture(name){
-    await visible(".rdp-view .tools",en?"Connected":"已连接")
-    const backend=await evaluate(find(".tools")+"?.innerText")
+    await visible(".rdp-view .bar .status",en?"Connected":"已连接")
+    await diagnostics()
+    const backend=await evaluate(find(".rdp-view aside dl")+".innerText")
     assert.match(backend,/WebGPU|WebGL2/)
+    await click(".rdp-view aside .dismiss")
     const [x,y,w,h]=await evaluate("(()=>{const r="+find(".picture canvas")+".getBoundingClientRect();return [r.x,r.y,r.width,r.height]})()")
     const im=await shot(name)
     assert.ok(w>100&&h>50&&Math.abs(w/h-16/9)<0.01)
@@ -42,7 +45,10 @@ export async function flow({en,wait,find,click,fill,shot,size,evaluate,call,stat
       // Omit only the dates on replay, retaining the exact same identity.
       if(remembered) state.omitDates()
       await fill(".rdp-view form input[type=password]","fixture")
-      await click(".rdp-view form input[type=checkbox]","",2)
+      await click(".rdp-view form button[aria-expanded]")
+      for(const [i,wanted] of [[0,false],[1,false],[2,true]])
+        if(await evaluate(find(".rdp-view form input[type=checkbox]","",i)+".checked")!==wanted)
+          await click(".rdp-view form input[type=checkbox]","",i)
       await state.login.submit({incoming:true})
       await visible(".rdp-view .card",remembered?"— / —":"2020-01-02T03:04:05Z / 2099-01-02T03:04:05Z")
       assert.equal(state.certs.at(-1).remembered,remembered)
@@ -55,7 +61,6 @@ export async function flow({en,wait,find,click,fill,shot,size,evaluate,call,stat
       }
       assert.equal(await shown(".card button",en?"Trust and remember":"信任并记住"),!remembered)
       if(remembered) await visible(".card [role=status]",en?"cannot be saved":"只能选择仅本次信任")
-      await shot(remembered?"02-remembered-missing-dates":"02-initial")
       assert.equal(state.decisions.length,Number(remembered))
       assert.equal((state.events().match(/decision true/g)||[]).length,Number(remembered))
       if(remembered){
@@ -77,9 +82,13 @@ export async function flow({en,wait,find,click,fill,shot,size,evaluate,call,stat
     assert.equal(state.closed,undefined,"duplicate DELETE after rejection")
   }
   await size(520,510)
-  await shot("02-login")
   await fill(".rdp-view form input[type=password]","fixture")
-  for(const i of [0,1]) await click(".rdp-view form input[type=checkbox]","",i)
+  if(await evaluate(find(".rdp-view form button[aria-expanded]")+".getAttribute('aria-expanded')==='false'"))
+    await click(".rdp-view form button[aria-expanded]")
+  for(const [i,wanted] of [[0,true],[1,true],[2,false]]){
+    const box=find(".rdp-view form input[type=checkbox]","",i)
+    if(await evaluate(box+".checked")!==wanted) await click(".rdp-view form input[type=checkbox]","",i)
+  }
   if(real) await state.login.submit({drive:true})
   else await click(".rdp-view form button.primary")
   await visible(".rdp-view .card","CN=rdp.invalid")
@@ -91,11 +100,11 @@ export async function flow({en,wait,find,click,fill,shot,size,evaluate,call,stat
     assert.equal(state.certs.at(-1).remembered,false)
     assert.equal((state.events().match(/decision true/g)||[]).length,1)
   }
-  await shot("03-certificate")
   await click(".card button",en?"Trust once":"仅本次信任")
   await picture("04-small")
   assert.ok(state.wasm && (real?state.events().includes("ack"):state.acks.length))
-  assert.ok(await evaluate("[...document.querySelectorAll('.rdp-view .bar,.rdp-view .tools')].every(e=>e.scrollWidth<=e.clientWidth+1 && e.scrollHeight<=e.clientHeight+1)"),"small toolbar clipped")
+  assert.equal(await evaluate("document.querySelectorAll('.rdp-view .tools,.rdp-view footer').length"),0)
+  assert.ok(await evaluate("[...document.querySelectorAll('.rdp-view .bar')].every(e=>e.scrollWidth<=e.clientWidth+1 && e.scrollHeight<=e.clientHeight+1)"),"small toolbar clipped")
   await click(".picture")
   await call("Input.insertText",{text:"中文"})
   await wait(()=>real?state.events().includes("text"):state.inputs.some(m=>m.type==="text"&&m.payload.text==="中文"),"committed text")
@@ -103,7 +112,7 @@ export async function flow({en,wait,find,click,fill,shot,size,evaluate,call,stat
   await picture("05-screen")
   await click(".picture")
   await wait(()=>real?state.events().includes("mouse"):state.inputs.some(m=>m.type==="mouse"&&m.payload.flags===0x9000),"pointer input")
-  await bar(en?"Display":"显示")
+  await diagnostics()
   await visible(".rdp-view aside","WebGPU")
   await shot("06-display")
   if(real){
@@ -123,7 +132,7 @@ export async function flow({en,wait,find,click,fill,shot,size,evaluate,call,stat
     state.channel(2)
     await wait(()=>state.events().includes("resize"),"negotiated DISP")
     assert.equal(state.resizes.length,1)
-    await bar(en?"Display":"显示")
+    await diagnostics()
     await channel(3,"display","denied")
     await click(".rdp-view aside .dismiss")
     await size(1260,830)
@@ -144,7 +153,7 @@ export async function flow({en,wait,find,click,fill,shot,size,evaluate,call,stat
     await sleep(300)
     await click(".rdp-view .card button",en?"Resume session":"接回会话")
     await picture("06-resumed")
-    await bar(en?"Display":"显示")
+    await diagnostics()
     await visible('[data-display="denied"]')
     console.log("Partial IPC, DISP gating, text release and WSS resume PASS")
   }
@@ -159,7 +168,9 @@ export async function flow({en,wait,find,click,fill,shot,size,evaluate,call,stat
   else await duplicate()
   await visible(".tab-item","UI-RDP",1)
   await click(".tab-item","UI-RDP")
-  await visible(".tools","WebGPU")
+  await diagnostics()
+  await visible(".rdp-view aside dl","WebGPU")
+  await click(".rdp-view aside .dismiss")
   await menu(en?"Split Right":"向右分屏")
   await visible(".split-divider")
   await visible(".rdp-view form")

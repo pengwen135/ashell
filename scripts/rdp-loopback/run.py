@@ -302,6 +302,8 @@ def exercise(folder, scenario, processes, mode):
                 send("certificateDecision",accept=scenario != "reject",remember=False)
         elif typ == "ready":
             expected = {"width":256, "height":240}
+            # All direct Helper modes launch the same pinned binary and enable text.
+            expected["textPasteV1"] = "ashell-cliprdr-paste-v1"
             if "sharedFrames" in data:
                 check(type(data["sharedFrames"]) is int and data["sharedFrames"] == 1,
                       "invalid sharedFrames")

@@ -4,10 +4,11 @@
 import { createServer } from "node:http"
 import { browserPipe } from "./test-rdp-ui-pipe.mjs"
 import { once } from "node:events"
-import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs"
+import { mkdtempSync, readFileSync, existsSync, realpathSync } from "node:fs"
+import { privateProfile } from "./test-rdp-ui-cleanup.mjs"
 import { tmpdir } from "node:os"
 import { fileURLToPath } from "node:url"
-import { join, resolve } from "node:path"
+import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { createRequire } from "node:module"
 import { createHash } from "node:crypto"
 import { setTimeout as sleep } from "node:timers/promises"
@@ -53,8 +54,15 @@ assets.set("/rdp-wasm/rdp_web_bg.wasm",["application/wasm",wasm])
 js("/rdp-wasm/rdp_web.js",readFileSync(join(dir,"rdp_web.js")))
 assets.set("/",["text/html",`<!doctype html><meta charset=utf-8>
 <style>body{margin:0} #app{display:flex;width:640px;height:540px} ${style.code}</style>
+<script>Object.defineProperty(navigator,"clipboard",{value:undefined});document.execCommand=()=>false</script>
 <div id="app"></div><script type=importmap>{"imports":{"vue":"/vue","vue-i18n":"/i18n","@/utils/":"/"}}</script>
 <script type=module src="/page"></script>`])
+const outputRoot=realpathSync.native(resolve(process.env.RDP_UI_TMP || tmpdir()))
+const fromRepo=relative(realpathSync.native(root),outputRoot)
+assert.ok(isAbsolute(fromRepo) || fromRepo===".." || fromRepo.startsWith(".."+sep),
+  "Use a temporary root outside the repository")
+const profile=mkdtempSync(join(outputRoot,"ashell-rdp-test-"))
+const removeProfile=privateProfile(profile,{browser})
 const server=createServer((req,res)=>{
   const asset = assets.get(req.url)
   if (!asset) { missingAssets.push(req.url); res.writeHead(404).end(); return }
@@ -64,7 +72,6 @@ const server=createServer((req,res)=>{
 server.listen(0,"127.0.0.1")
 await once(server,"listening")
 const base = "http://127.0.0.1:"+server.address().port
-const profile = mkdtempSync(join(tmpdir(),"ashell-rdp-test-"))
 const flags = ["--headless=new","--no-first-run","--no-default-browser-check","--disable-sync",
   "--disable-background-networking","--disable-component-update","--disable-extensions",
   "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
@@ -195,7 +202,9 @@ async function run(){
 try { await run() }
 finally {
   sessionId=undefined
-  await pipe.close()
-  server.close()
-  rmSync(profile,{recursive:true,force:true,maxRetries:5,retryDelay:200})
+  try { await pipe.close() }
+  finally {
+    server.close()
+    await removeProfile()
+  }
 }

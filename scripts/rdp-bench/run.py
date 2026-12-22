@@ -11,8 +11,9 @@ import subprocess as sp
 import sys
 import tempfile
 import threading
+import traceback
 from time import perf_counter as clock
-from build import build, prepare, check, REPO, sources
+from build import build, prepare, check, REPO, SDK, fixture_pins, sha, sources
 from frames import Frames, REF, echo
 
 
@@ -274,21 +275,62 @@ def session(base, cert, last=False):
 
 
 def measure(base, cert):
-    with (base/"samples.jsonl").open("x") as out:
-        rows = []
-        for i in range(20):
-            row = session(base,cert,i==19)
-            print(json.dumps(row),file=out,flush=True)
-            rows.append(row)
-            print(i+1,round(row["login"]["complete_ms"],2),"ms",flush=True)
-    check(sources(base/"helper")==sources(REPO/"crates/ashell-rdp"),"source changed")
-    print("complete",stats([r["login"]["complete_ms"] for r in rows]))
-    for key in ("pipe_ms","checked_ms"):
-        print(key,stats([x[key] for x in rows[-1]["input"]["timings"]]))
+    def snapshot():
+        return {p.relative_to(base).as_posix(): sha(p) for p in (base/"bin").rglob("*") if p.is_file()}
+
+    # prepare() writes the executable. Pin the binary after that step.
+    pins = snapshot()
+    prepared = json.loads((base/"sources.json").read_bytes())
+    check(pins["bin/bench.exe"] == prepared["peer"] and pins["bin/ashell-rdp.exe"] == prepared["exe"],
+          "prepared binary drift")
+    summary = {"scope": "synthetic Windows x64 FreeRDP to Helper IPC and pixel checker",
+               "resolution": [1920, 1080], "artifacts": pins, "source": prepared,
+               "unmeasured": ["browser or native FPS", "local pointer latency", "local input queue P95",
+                              "remote RTT", "mstsc comparison"], "attempts": 0, "completed": 0, "failed": [],
+               "inputsVerified": False}
+    rows = []
+    try:
+        with (base/"samples.jsonl").open("x", encoding="utf-8") as out:
+            for i in range(1, 21):
+                summary["attempts"] = i
+                try:
+                    row = session(base,cert,i==20)
+                except (RuntimeError, TimeoutError, queue.Empty, sp.SubprocessError) as error:
+                    origin = next((item for item in reversed(traceback.extract_tb(error.__traceback__))
+                                   if Path(item.filename).parent == Path(__file__).parent), None)
+                    result = {"sample": i, "ok": False, "errorType": type(error).__name__,
+                              "at": f"{Path(origin.filename).name}:{origin.lineno}" if origin else None}
+                    summary["failed"].append(result)
+                    print(json.dumps(result),file=out,flush=True)
+                    print(i,"failed",result["errorType"],result["at"],flush=True)
+                    continue
+                rows.append(row)
+                print(json.dumps({"sample": i,"ok": True,**row}),file=out,flush=True)
+                print(i,round(row["login"]["complete_ms"],2),"ms",flush=True)
+        check(pins == snapshot() and prepared["sdk"] == sha(SDK/"manifest.json") and
+              prepared["helper"] == sources(base/"helper") == sources(REPO/"crates/ashell-rdp") and
+              fixture_pins() == prepared["fixture"],"benchmark input changed")
+        summary["inputsVerified"] = True
+    finally:
+        summary["completed"] = len(rows)
+        if rows:
+            summary["completeLogin"] = stats([r["login"]["complete_ms"] for r in rows])
+        long = next((row for row in rows if "scroll" in row),None)
+        if long:
+            summary["echo"] = {key: stats([x[key] for x in long["input"]["timings"]])
+                               for key in ("to_peer_ms","peer_call_ms","return_ms","pipe_ms","checked_ms")}
+            scroll = long["scroll"]
+            summary["scroll"] = dict(scroll, received_ipc_batches_per_s=scroll["batches"]/scroll["wall_s"],
+                                     complete_positions_per_s=scroll["complete_positions"]/scroll["wall_s"])
+            summary["idle"] = long["idle"]
+        with (base/"summary.json").open("x", encoding="utf-8") as out:
+            json.dump(summary,out,indent=2)
+    check(len(rows)==20 and not summary["failed"],"failed benchmark samples, see summary.json")
     print("PASS: headless IPC only")
 
 
 if __name__ == "__main__":
     check(len(sys.argv)==1,"no arguments")
+    fixture_pins()
     base = build()
     measure(base,prepare(base))

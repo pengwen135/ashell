@@ -104,6 +104,11 @@ impl Drop for Binding {
     }
 }
 
+#[cfg(any(test, feature = "desktop"))]
+pub(super) fn discard_queued(rx: &mut mpsc::Receiver<Frame>) {
+    while rx.try_recv().is_ok() {}
+}
+
 impl FrameConsumer for Binding {
     fn submit(&self, frame: Frame) -> io::Result<()> {
         self.frames
@@ -215,6 +220,8 @@ impl State {
         ))]
         self.shared.retire();
         // Closing the queue also wakes the worker when the desktop is idle.
+        #[cfg(any(test, feature = "desktop"))]
+        self.flow.discard_successor();
         self.native.take().map(|b| b.id)
     }
 
@@ -313,6 +320,7 @@ impl Session {
             return;
         }
         if destroy {
+            self.finish_paste(&mut state, false);
             self.stop_native(&mut state);
             state.reset_flow(false);
             let _ = self.command("releaseAll", json!({}));
@@ -338,7 +346,17 @@ impl Session {
         state.drop_native();
     }
 
+    #[cfg(any(test, feature = "desktop"))]
+    pub(super) fn detach_surface(&self, state: &mut State) -> AppResult<Option<u64>> {
+        let id = state.drop_native();
+        if id.is_some() {
+            self.refresh(state)?;
+        }
+        Ok(id)
+    }
+
     pub(super) fn refresh(&self, state: &mut State) -> AppResult<()> {
+        self.finish_paste(state, false);
         state.reset_flow(true);
         self.command("releaseAll", json!({}))?;
         #[cfg(any(
@@ -428,6 +446,7 @@ impl Session {
         {
             return false;
         }
+        let perf = state.flow.perf();
         state.flow.delivered(seq);
         if self.acknowledge(&mut state, seq).is_ok() {
             // acknowledge can itself trigger refresh or native fallback.
@@ -437,6 +456,20 @@ impl Session {
                 || state.cursor_owner().is_none()
                 || *self.stop.borrow()
             {
+                return false;
+            }
+            // Promote only after real completion, ACK and owner revalidation.
+            if let Some(next) = state.flow.promote() {
+                if state
+                    .native
+                    .as_ref()
+                    .is_none_or(|b| b.submit(next).is_err())
+                {
+                    self.fallback(&mut state, "native_busy");
+                    return false;
+                }
+            } else if state.flow.needs_refresh() {
+                let _ = self.refresh(&mut state);
                 return false;
             }
             let Some(backend) = backend else {
@@ -458,6 +491,9 @@ impl Session {
                 let mut payload = json!({
                     "epoch":epoch, "seq":seq, "full":full, "backend":backend
                 });
+                if let Some(perf) = perf {
+                    payload["perf"] = perf;
+                }
                 if state.offers_native_cursor() {
                     payload["cursorVersion"] = json!(1);
                 }

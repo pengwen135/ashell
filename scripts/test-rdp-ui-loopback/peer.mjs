@@ -1,15 +1,22 @@
 import {execFileSync,spawn} from "node:child_process"
 import {createHash,randomBytes,X509Certificate} from "node:crypto"
 import {once} from "node:events"
-import {readFileSync,writeFileSync} from "node:fs"
+import {mkdirSync,readFileSync,writeFileSync} from "node:fs"
 import {join} from "node:path"
 import {createInterface} from "node:readline"
 import {fileURLToPath} from "node:url"
+import {copyPinnedPeer} from "../test-rdp-ui-reuse.mjs"
 
 export async function startPeer(base,scenario){
   const files=scenario==="files"
+  const paste=scenario==="paste"
   const build=fileURLToPath(new URL("build.py",import.meta.url))
-  execFileSync("python",["-I","-B",build,base,...(files?["--files"]:[])],{windowsHide:true,stdio:"inherit"})
+  if(process.env.RDP_UI_PEER_BIN && !paste){
+    if(scenario!=="display") throw Error("Pinned display peer reuse requires the display scenario")
+    copyPinnedPeer(process.env.RDP_UI_PEER_BIN,process.env.RDP_UI_PEER_PINS,join(base,"bin"))
+    for(const name of ["peer/AppData/Roaming","peer/AppData/Local"]) mkdirSync(join(base,name),{recursive:true})
+  }else execFileSync("python",["-I","-B",build,base,...(files?["--files"]:paste?["--paste"]:[])],
+    {windowsHide:true,stdio:"inherit"})
   const vectors=fileURLToPath(new URL("files.py",import.meta.url))
   const inspect=(...args)=>execFileSync("python",["-I","-B","-X","utf8",vectors,base,...args],
     {windowsHide:true,stdio:"inherit"})
@@ -33,7 +40,7 @@ export async function startPeer(base,scenario){
     "-addext","basicConstraints=CA:FALSE","-keyout","key.pem","-out","cert.pem")
   openssl("verify","-check_ss_sig","-verify_ip","127.0.0.1","-purpose","sslserver","-trusted","cert.pem","cert.pem")
   const cert=new X509Certificate(readFileSync(join(cwd,"cert.pem")))
-  if(scenario==="display" || files)env.ASHELL_FIXTURE_DISP="1"
+  if(scenario==="display" || files || paste)env.ASHELL_FIXTURE_DISP="1"
   if(scenario==="drive-denied")env.ASHELL_FIXTURE_DENY_DRIVE="1"
   if(scenario==="silent")env.ASHELL_FIXTURE_SILENT_CHANNELS="1"
   const child=spawn(join(base,"bin/peer.exe"),[],{cwd,env,windowsHide:true,stdio:["pipe","pipe","ignore"]})
@@ -50,6 +57,7 @@ export async function startPeer(base,scenario){
   child.stdin.end(secret)
   const events=new Set()
   const reports=[]
+  const pasteEvents=[]
   const allowed=new Set("NLA CONNECTED PAINT CLIP_JOINED DRIVE_JOINED CLIP_READY DRIVE_READY DRIVE_DENIED DISP_LAYOUT KEY_DOWN KEY_UP MOUSE_DOWN MOUSE_UP UNICODE CLIP_IN FILE_IN FILE_OUT EXIT".split(" "))
   try{
     const port=await new Promise((ok,fail)=>{
@@ -59,6 +67,8 @@ export async function startPeer(base,scenario){
       createInterface({input:child.stdout}).on("line",line=>{
         if(/^PORT [0-9]+$/.test(line)){clearTimeout(timer);ok(Number(line.slice(5)))}
         if(allowed.has(line)) events.add(line)
+        if(paste && /^(OFFER [1-9]\d*|RECEIPT_(OK|FAIL) [1-9]\d*|CTRL_(DOWN|UP)|V_(DOWN|UP)|VECTOR_OK)$/.test(line))
+          pasteEvents.push(line)
         if(files && /^IO_DONE \d+ \d+ \d+$/.test(line)){
           reports.push(line.split(" ").slice(1).map(Number))
           console.log(line)
@@ -73,6 +83,11 @@ export async function startPeer(base,scenario){
     return {port,cert,events,close,done,scenario,stage:"host",helper:join(base,"bin/ashell-rdp.exe"),
       ...(files && {reports,source:join(base,"sources"),
         verify:downloads=>inspect("verify",downloads,JSON.stringify(reports))}),
+      ...(paste && {pasteEvents,allowReceipt(id){
+        if(!Number.isInteger(id) || id<1 || id>3 || !pasteEvents.includes("OFFER "+id))
+          throw Error("Unexpected paste fixture receipt")
+        writeFileSync(join(cwd,"receipt-"+id),"",{flag:"wx"})
+      }}),
       uploaded:()=>writeFileSync(join(cwd,"uploaded"),""),
       async login(fill){
         try{await fill(".rdp-view form input[type=password]",secret)}

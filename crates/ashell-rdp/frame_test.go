@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"image/png"
+	"slices"
 	"testing"
 )
 
@@ -196,13 +197,14 @@ func TestClipboard(t *testing.T) {
 		t.Fatal("explicit repeat lost")
 	}
 	s.remoteClipboard(dev.clip)
-	if len(s.out) != 0 {
-		t.Fatal("echo")
+	if len(s.out) != 1 {
+		t.Fatal("matching remote copy swallowed")
 	}
+	<-s.out
 	s.remoteClipboard(clipboardBytes("来自远端"))
 	s.remoteClipboard(clipboardBytes("来自远端"))
-	if len(s.out) != 1 || !bytes.Contains((<-s.out).event, []byte("来自远端")) {
-		t.Fatal("expected one clipboard event")
+	if len(s.out) != 2 || !bytes.Contains((<-s.out).event, []byte("来自远端")) {
+		t.Fatal("expected both remote clipboard events")
 	}
 }
 
@@ -215,5 +217,67 @@ func TestResizeOnNextPump(t *testing.T) {
 	s.in <- command{Type: "resize", Width: 600, Height: 320}
 	if !s.drain(dev) || dev.width != 600 || dev.height != 320 || s.layout.Type != "" {
 		t.Fatal("resize delayed or stale")
+	}
+}
+
+type orderedInput struct {
+	recordedInput
+	order []int
+}
+
+func (r *orderedInput) mouse(x, y, f int) bool {
+	r.order = append(r.order, x, f)
+	return true
+}
+func (r *orderedInput) key(code int, ext, down bool) bool {
+	if !down {
+		code = -code
+	}
+	r.order = append(r.order, code)
+	return true
+}
+
+func TestInputWakeAndMoveBarriers(t *testing.T) {
+	s := newSession(connect{})
+	defer s.cancel()
+	s.screen.reset(800, 600)
+	s.screen.enabled = true
+	wakes := 0
+	s.setWake(func() { wakes++ })
+	push := func(c command) {
+		t.Helper()
+		if !s.enqueueInput(c) {
+			t.Fatal("overflow")
+		}
+	}
+	move := func(x int) { push(command{Type: "mouse", Flags: 0x800, X: x}) }
+	for i := 0; i < 500; i++ {
+		move(i)
+	}
+	push(command{Type: "mouse", Flags: 0x9000, X: 500})
+	move(501)
+	move(502)
+	push(command{Type: "key", ScanCode: 29, Down: true})
+	move(503)
+	push(command{Type: "mouse", Flags: 0x278, X: 504})
+	push(command{Type: "mouse", Flags: 0x1000, X: 505})
+	push(command{Type: "key", ScanCode: 29})
+	if wakes != 8 || len(s.in) != 8 {
+		t.Fatal("wake count", wakes)
+	}
+	dev := &orderedInput{}
+	if !s.drain(dev) || !slices.Equal(dev.order, []int{499, 0x800, 500, 0x9000, 502, 0x800, 29, 503, 0x800, 504, 0x278, 505, 0x1000, -29}) {
+		t.Fatal("input order", dev.order)
+	}
+	for i := 0; i < 33; i++ {
+		push(command{Type: "releaseAll"})
+	}
+	if !s.drain(dev) || len(s.in) != 1 || wakes != 42 {
+		t.Fatal("missing wake on backlog")
+	}
+	s.setWake(nil)
+	s.signalInput()
+	if wakes != 42 {
+		t.Fatal("wake after retirement")
 	}
 }

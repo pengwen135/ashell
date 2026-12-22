@@ -3,6 +3,7 @@ import {existsSync,readFileSync,writeFileSync} from "node:fs"
 import {join} from "node:path"
 import png from "pngjs"
 import {parseFrame} from "../../src/utils/rdpFrame.ts"
+import {toolbar} from "../test-rdp-ui-toolbar.mjs"
 
 // The peer sends 20 separate bitmap strips. The first full framebuffer
 // may precede the last paint, so measure it separately from the screenshot.
@@ -27,14 +28,14 @@ function checkFirstFrame(state){
 
 export async function flow({peer,en,wait,find,click,fill,shot,evaluate,call,state,sleep,downloads,...context}){
   const stage=name=>{peer.stage=name;console.log("Testing",name)}
-  const bar=text=>click(".rdp-view .bar button",text)
+  const {action:bar,diagnostics}=toolbar({en,evaluate,find,click})
   const visible=(selector,text)=>wait(()=>evaluate("!!("+find(selector,text)+")"),selector,12000)
   const observed=(...names)=>wait(()=>names.every(n=>peer.events.has(n)),names.join(" "),12000)
   stage("login")
-  await evaluate(`document.querySelectorAll(".rdp-view form input[type=number]").forEach((el,i)=>{
-    el.value=[256,240][i];el.dispatchEvent(new Event("input",{bubbles:true}))
-  })`)
-  for(let i=0;i<3;i++) await click(".rdp-view form input[type=checkbox]","",i)
+  await click(".rdp-view form button[aria-expanded]")
+  const drive=find(".rdp-view form input[type=checkbox]")
+  if(!await evaluate(drive+".checked")) await click(".rdp-view form input[type=checkbox]")
+  for(const i of [1,2]) assert.equal(await evaluate(find(".rdp-view form input[type=checkbox]","",i)+".checked"),true)
   await peer.login(fill)
   await click(".rdp-view form button.primary")
   stage("certificate")
@@ -51,10 +52,12 @@ export async function flow({peer,en,wait,find,click,fill,shot,evaluate,call,stat
   assert.equal(state.decisions.length,0)
   await click(".card button",en?"Trust once":"仅本次信任")
   stage("desktop")
-  await visible(".rdp-view .tools",en?"Connected":"已连接")
+  await visible(".rdp-view .bar .status",en?"Connected":"已连接")
   assert.deepEqual(state.decisions,[{accept:true,remember:false}])
   await observed("NLA","CONNECTED","PAINT")
-  assert.match(await evaluate(find(".tools")+".innerText"),/WebGPU|WebGL2/)
+  await diagnostics()
+  assert.match(await evaluate(find(".rdp-view aside dl")+".innerText"),/WebGPU|WebGL2/)
+  await click(".rdp-view aside .dismiss")
   await bar(en?"Actual size":"原尺寸")
   stage("pixels")
   const {x,y,width,height}=await evaluate(find(".picture canvas")+".getBoundingClientRect().toJSON()")
@@ -70,12 +73,19 @@ export async function flow({peer,en,wait,find,click,fill,shot,evaluate,call,stat
   assert.ok(state.wasm && state.streams===1)
   checkFirstFrame(state)
   stage("input")
+  const keyboardFocused=()=>evaluate(`document.hasFocus() && !document.hidden &&
+    document.activeElement===document.querySelector(".rdp-view .keyboard")`)
   for(const type of ["mousePressed","mouseReleased"])
-    await call("Input.dispatchMouseEvent",{type,x:x+51.5,y:y+62.5,button:"left",clickCount:1})
+    await call("Input.dispatchMouseEvent",{type,x:x+51.5,y:y+62.5,button:"left",
+      buttons:type==="mousePressed"?1:0,clickCount:1})
+  await wait(keyboardFocused,"loopback input focus")
   await call("Input.insertText",{text:"中"})
   await observed("MOUSE_DOWN","MOUSE_UP","UNICODE")
-  await click(".tools input[type=checkbox]")
+  await bar(en?"More":"更多")
+  await click(".rdp-view aside input[type=checkbox]")
+  await click(".rdp-view aside .dismiss")
   await click(".picture")
+  await wait(keyboardFocused,"loopback physical key focus")
   for(const type of ["rawKeyDown","keyUp"])
     await call("Input.dispatchKeyEvent",{type,key:"a",code:"KeyA",windowsVirtualKeyCode:65})
   await observed("KEY_DOWN","KEY_UP")
@@ -103,6 +113,15 @@ export async function flow({peer,en,wait,find,click,fill,shot,evaluate,call,stat
       c.fileTransfer===!denied && (denied || c.dynamicResolution)))
   },"negotiated channels",12000)
   const caps=state.snapshots.at(-1)
+  if(peer.scenario==="paste"){
+    stage("confirmed CLIPRDR paste")
+    const {runPaste}=await import("./paste.mjs")
+    const verifyFinalPaste=await runPaste({peer,wait,find,click,evaluate,state,sleep})
+    assert.equal(state.resizes.length,0)
+    await finish()
+    verifyFinalPaste()
+    return
+  }
   for(const snapshot of state.snapshots){
     for(const key of ["fileTransfer","textClipboard","dynamicResolution"]){
       const status=snapshot[key+"State"]
@@ -112,7 +131,7 @@ export async function flow({peer,en,wait,find,click,fill,shot,evaluate,call,stat
     console.log("WSS",snapshot.fileTransferState,snapshot.textClipboardState,snapshot.dynamicResolutionState)
   }
   assert.equal(state.resizes.length,0)
-  await bar(en?"Display":"显示")
+  await diagnostics()
   await visible('[data-display="'+caps.dynamicResolutionState+'"]',"")
   // Match the fixed DISP vector accepted by the standard test peer.
   await evaluate('document.querySelector(".rdp-view .viewport").style.cssText="flex:none;width:320px;height:240px"')
@@ -142,7 +161,7 @@ export async function flow({peer,en,wait,find,click,fill,shot,evaluate,call,stat
   assert.deepEqual(state.resizes,[{width:320,height:240}])
   if(state.fileProbe){
     // A popup has a different viewport. The peer accepts just the DISP vector above.
-    await bar(en?"Display":"显示")
+    await diagnostics()
     await click(".rdp-view aside input[type=checkbox]")
     assert.equal(await evaluate(find(".rdp-view aside input[type=checkbox]")+".checked"),false)
     await click(".rdp-view aside .dismiss")
@@ -162,7 +181,7 @@ export async function flow({peer,en,wait,find,click,fill,shot,evaluate,call,stat
   await visible('[data-drive="allowed"]',en?"allows":"已允许")
   if(peer.scenario==="files"){
     const {roundTrip}=await import("./files.mjs")
-    await roundTrip({peer,en,stage,wait,visible,click,shot,evaluate,call,state,downloads,
+    await roundTrip({peer,en,stage,wait,visible,find,click,shot,evaluate,call,state,downloads,
       home:context.home,select:context.select})
     await click(".rdp-view aside .dismiss")
     await finish()

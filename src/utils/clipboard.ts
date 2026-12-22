@@ -18,12 +18,13 @@ function legacyCopy(text: string): void {
 }
 
 /** 写文本到系统剪贴板（桌面 plugin-clipboard-manager / Web Clipboard API） */
-export async function copyText(text: string): Promise<void> {
+export async function copyText(text: string, current: () => boolean = () => true): Promise<void> {
   if (isTauri) {
     const { writeText } = await import("@tauri-apps/plugin-clipboard-manager")
-    await writeText(text)
+    if (current()) await writeText(text)
     return
   }
+  if (!current()) return
   if (navigator.clipboard?.writeText) {
     await navigator.clipboard.writeText(text)
     return
@@ -37,9 +38,10 @@ export async function copyText(text: string): Promise<void> {
  * 桌面端经 plugin-clipboard-manager（免 WKWebView 授权提示）；
  * Web 端需页面处于前台且为安全上下文（HTTPS/localhost），失败抛错由调用方兜底。
  */
-export async function pasteText(): Promise<string> {
+export async function pasteText(current: () => boolean = () => true): Promise<string> {
   if (isTauri) {
     const { readText } = await import("@tauri-apps/plugin-clipboard-manager")
+    if (!current()) throw Error("Canceled")
     return await readText()
   }
   return await navigator.clipboard.readText()

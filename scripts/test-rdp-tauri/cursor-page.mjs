@@ -1,3 +1,5 @@
+import {validPresentation} from "./presentation.mjs"
+
 // The only persisted values are scenario indices, epochs, sequence numbers
 // and revisions. Never forward a message, identity, token or exception.
 export function observeCursor({guest,marker,until,sleep}){
@@ -68,8 +70,7 @@ export function observeCursor({guest,marker,until,sleep}){
       return
     }
     if(type==="nativePresented"){
-      if(!exact(p,["epoch","seq","full","backend","cursorVersion"]) || p.backend!=="DX12" ||
-          p.cursorVersion!==1 || typeof p.full!=="boolean" || !positive(p.seq))return fail(13)
+      if(!validPresentation(p,true))return fail(13)
       if(p.full){s.epoch=p.epoch;s.revision=0}
       if(s.epoch!==p.epoch)return fail(14)
       void marker(code(p.full?100:700,s),p.epoch,p.seq)
@@ -80,8 +81,8 @@ export function observeCursor({guest,marker,until,sleep}){
     s.revision=p.revision
     void marker(code(200,s),p.epoch,p.revision)
   }
-  async function settle(peer){
-    const s=await until(()=>failed || (peers.get(peer)?.revision && peers.get(peer)))
+  async function settle(peer,after=0){
+    const s=await until(()=>failed || ((peers.get(peer)?.revision??0)>after && peers.get(peer)))
     focus()
     if(failed || !s.active)throw Error("cursor")
     const {epoch,revision}=s
@@ -91,5 +92,6 @@ export function observeCursor({guest,marker,until,sleep}){
     if(failed || !s.active || s.epoch!==epoch || s.revision!==revision)throw Error("cursor")
     await marker(code(400,s),epoch,revision)
   }
-  return {start(){focus();return marker(100,1,0)},attach,receive,settle}
+  return {start(){focus();return marker(100,1,0)},attach,receive,settle,
+    revision:peer=>peers.get(peer)?.revision??0}
 }

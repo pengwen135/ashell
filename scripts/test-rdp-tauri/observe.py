@@ -14,24 +14,37 @@ def observe(src):
 
     after("shared.rs","let pixels = Bytes::from(data);", """
         println!("T SHARED {} {} {} {} {} {}", n.id,n.epoch,n.seq,len,n.copy_micros,elapsed.as_micros());
-        if n.full {
-            let mut good = 0usize;
-            for &[x,_,width,height,offset,stride] in &n.parts {
+        if n.full || n.parts.len() == 1 && n.parts[0][..4] == [0,0,128,128] {
+            let mut good = [0usize;3];
+            for &[x,y,width,height,offset,stride] in &n.parts {
                 for row in 0..height {
                     for col in 0..width {
                         let at=(offset+row*stride+col*4) as usize;
                         let red=if x+col<128 {0x34} else {0xc2};
-                        if pixels.get(at..at+3)==Some(&[red,0x7a,0x51][..]) { good+=1; }
+                        for (variant,count) in good.iter_mut().enumerate() {
+                            let red=if variant>0 && x+col<32 && y+row<32 {0x70+variant as u8} else {red};
+                            if pixels.get(at..at+3)==Some(&[red,0x7a,0x51][..]) { *count+=1; }
+                        }
                     }
                 }
             }
-            println!("T COLORS {} {}",n.seq,good);
+            if n.full {
+                let (variant, count) = good.iter().enumerate().max_by_key(|(_,count)| **count).unwrap();
+                println!("T COLORS {} {} {} {}",n.id,n.epoch,n.seq,count);
+                println!("T PICTURE {} {} {} {}",n.id,n.epoch,n.seq,variant);
+            } else {
+                for variant in 1..=2 {
+                    if good[variant]==16384 {
+                        println!("T PATCH {} {} {} {}",n.id,n.epoch,n.seq,variant);
+                    }
+                }
+            }
         }
     """)
     after("native/win.rs","let id = NEXT.fetch_add(1, Ordering::Relaxed);",
           'println!("T BIND {} {} {}",id,rect.width,rect.height);')
     after("native/win.rs","pane.rect = rect;",'println!("T RESIZE {} {}",rect.width,rect.height);')
-    after("native/win.rs","if matches!(drawn, Ok(Some(()))) {",
+    after("native/win.rs",'if !matches!(drawn, Ok(Some(()))) {\n                return Some("present");\n            }',
           'println!("T FENCE {} {} {}",self.id,header.epoch,header.seq);')
     after("native/win.rs","drop(pane);",
           'println!("T REMOVE {}",id);')
@@ -54,6 +67,7 @@ def observe(src):
         let pipe = PIPE.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
     """)
     after("ipc.rs","while let Some(command) = commands.recv().await {", """
+        let refresh = matches!(command["type"].as_str(), Some("refresh"|"sharedRefresh"|"sharedBind"));
         let probe = match command["type"].as_str() {
             Some("ack") => Some(("ACK",command["payload"]["seq"].as_u64().unwrap_or_default())),
             Some("key"|"mouse"|"text") => Some(("INPUT",0)),
@@ -61,6 +75,7 @@ def observe(src):
         };
     """)
     after("ipc.rs","write(&mut stdin, command).await?;",
+          'if refresh {println!("T REFRESH {}",pipe);}\n'
           'if let Some((kind,value)) = probe {println!("T {} {} {}",kind,pipe,value);}')
     after("native/win.rs","// Also publishes swap chain replacements following surface loss.\n            self.device.Commit().ok()?;",
           'println!("T COMMIT {} {} {}",id,header.epoch,header.seq);')
@@ -102,8 +117,10 @@ def identify(src):
             'println!("T BIND {} {} {} {} {}",id,crate::probe::peer_number(ui_session.port),probe_window,rect.width,rect.height);')
     replace("native/win.rs",'println!("T RESIZE {} {}",rect.width,rect.height);',
             'println!("T RESIZE {} {} {}",old.unwrap(),rect.width,rect.height);')
-    replace("shared.rs",'println!("T COLORS {} {}",n.seq,good);',
-            'println!("T COLORS {} {} {} {}",n.id,n.epoch,n.seq,good);')
+    # Older private snapshots used a sequence-only color marker.
+    if 'println!("T COLORS {} {}",n.seq,good);' in (root/"shared.rs").read_text(encoding="utf-8"):
+        replace("shared.rs",'println!("T COLORS {} {}",n.seq,good);',
+                'println!("T COLORS {} {} {} {}",n.id,n.epoch,n.seq,good);')
     if "static SCENES:" in (root/"native/win.rs").read_text(encoding="utf-8"):
         replace("native/win.rs","scene.panes.insert(id, pane);\n            Some(Placement::Start",
                 'scene.panes.insert(id, pane);\n            println!("T PANE {} {}", id, window.serial);\n            Some(Placement::Start')

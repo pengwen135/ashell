@@ -1,4 +1,4 @@
-import type { HostProtocol, RdpProfile } from "../types"
+import type { Host, HostProtocol, RdpProfile } from "../types"
 
 export function hostProtocol(value: unknown): HostProtocol | undefined {
   if (value == null) return "ssh"
@@ -6,7 +6,58 @@ export function hostProtocol(value: unknown): HostProtocol | undefined {
 }
 
 export function defaultProfile(): RdpProfile {
-  return { domain: "", width: 1280, height: 720, scale: "fit", dynamic_resolution: false }
+  return { domain: "", width: 1280, height: 720, scale: "fit", dynamic_resolution: true }
+}
+
+export const sharingKeys = ["toRemote", "fromRemote", "fileToRemote", "fileFromRemote"] as const
+export type SharingPreferences = Record<typeof sharingKeys[number], boolean>
+export function sharingDefaults(enabled = true): SharingPreferences {
+  return { toRemote: enabled, fromRemote: enabled, fileToRemote: enabled, fileFromRemote: enabled }
+}
+
+export function expectedHost(host: Host) {
+  const { addr, port, username } = host
+  return { addr, port, username, domain: host.rdp_profile?.domain ?? "" }
+}
+export function sameHost(a: Host, b: Host) {
+  return a.id === b.id && a.protocol === "rdp" && b.protocol === "rdp" &&
+    JSON.stringify(expectedHost(a)) === JSON.stringify(expectedHost(b))
+}
+
+// localStorage is already origin-scoped. Do not put server or account names in keys.
+export async function preferenceKey(host: Host) {
+  if (host.protocol !== "rdp" || !host.id || !host.addr || !host.port || !host.username) return
+  const identity = JSON.stringify([host.id, host.addr, host.port, host.username, host.rdp_profile?.domain ?? ""])
+  try {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(identity))
+    return "ashell.rdp.sharing.v1." + Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("")
+  } catch { return }
+}
+// A failed write must not silently restore an older sharing grant on reconnect.
+const failedWrites = new Set<string>()
+export function readPreferences(key?: string) {
+  if (!key || failedWrites.has(key)) return sharingDefaults(false)
+  try {
+    const raw = localStorage.getItem(key)
+    if (raw === null) return sharingDefaults()
+    const values = JSON.parse(raw)
+    const result = sharingDefaults(false)
+    for (const k of sharingKeys) result[k] = values?.[k] === true
+    return result
+  } catch { return sharingDefaults(false) }
+}
+export function savePreferences(key: string | undefined, changes: Partial<SharingPreferences>) {
+  if (!key) return false
+  const values = readPreferences(key)
+  for (const k of sharingKeys) if (typeof changes[k] === "boolean") values[k] = changes[k]
+  try {
+    localStorage.setItem(key, JSON.stringify(values))
+    failedWrites.delete(key)
+    return true
+  } catch {
+    failedWrites.add(key)
+    return false
+  }
 }
 
 export function parseAccount(value: string, domain: string) {
@@ -91,6 +142,11 @@ export function readEvent(raw: string, sid: string, viewId: string, generation =
     event.payload = {}
   }
   return event
+}
+
+export function validPaste(text: string) {
+  return !!text && text.length <= 131072 && !text.includes("\0") &&
+    new TextEncoder().encode(text).length <= 131072
 }
 
 export function sharingRequest(directional: boolean, drive: boolean, textToRemote: boolean, textFromRemote: boolean,

@@ -6,14 +6,18 @@ import { createRdpIme } from "@/utils/rdpIme"
 import { CursorOverlay } from "@/utils/rdpCursor"
 import { NativeSurface, nativeBackend, nativeRect, nativePoint, validPresentation, type NativeBinding, type NativePresented } from "@/utils/rdpNative"
 import { bounded, openGpu, webPaths } from "@/utils/rdpWeb"
-import { nativeReason, presentationRate, type ControlLink } from "@/utils/rdpDiagnostics"
+import { presentationStats, nativeReason, presentationRate, type ControlLink } from "@/utils/rdpDiagnostics"
 import { isTauri } from "@/utils/platform"
 import { canvasRenderer, parseFrame, type FrameCursor, type RdpRenderer } from "@/utils/rdpFrame"
 
-const props = defineProps<{ active: boolean; visible: boolean; dynamic: boolean; original: boolean; obstructed: boolean; relay: boolean; link: ControlLink; nativePaused?: boolean }>()
+const props = defineProps<{ active: boolean; visible: boolean; dynamic: boolean; original: boolean; obstructed: boolean; relay: boolean; link: ControlLink; nativePaused?: boolean; pasteText?: boolean; remotePaste?: boolean | (() => boolean); congested?: () => boolean }>()
 const emit = defineEmits<{
   send: [type: string, payload: object]
   synced: [ready: boolean]
+  copying: []
+  remoteMenu: []
+  paste: [data: DataTransfer | null]
+  cancelClipboard: []
   failed: [reason?: "detach"]
 }>()
 const { t } = useI18n()
@@ -32,14 +36,20 @@ const scale = computed(() => props.original ? 1 : Math.min(vw.value / width.valu
 const style = computed(() => ({ width: width.value * scale.value + "px", height: height.value * scale.value + "px" }))
 const keys = new Set<string>()
 let buttons = 0
-let moveFrame = 0
+let stats = presentationStats()
+let moveTimer = 0
+let sampledAt = 0
+let enteredAt = 0
+let sampledUser = false
+let captured: number | undefined
 let latestMove: { x: number; y: number; flags: number } | undefined
 let renderer: RdpRenderer | undefined
 let revision = 0, failures = 0, drawing = false
 // A ready event already promises a full frame. ResizeObserver can report
 // the first visible viewport after that frame arrives on the socket.
 let awaitingInitial = false
-let initialFrame: ArrayBuffer | undefined
+let initialFrame: { data: ArrayBuffer; start: number } | undefined
+let switchingFrame: { data: ArrayBuffer; start: number; seq: number } | undefined
 let cursor: FrameCursor = { epoch: 0, seq: 0, synced: false }
 let pointerLayer: CursorOverlay | undefined
 // A pointerdown can precede Vue activating this split pane. Keep only the
@@ -56,8 +66,8 @@ function leavePicture() {
   pointerLayer?.leave()
   native.pointer?.leave()
 }
-function blurPicture() { leavePicture(); release() }
-function trackPointer(e: PointerEvent | WheelEvent) {
+function blurPicture() { emit("cancelClipboard"); leavePicture(); release() }
+function trackPointer(e: PointerEvent | WheelEvent, box?: DOMRect) {
   if ("pointerType" in e && e.pointerType === "touch") return leavePicture()
   if (!props.active && ready.value) {
     leavePicture()
@@ -75,17 +85,36 @@ function trackPointer(e: PointerEvent | WheelEvent) {
     return
   }
   if (!enabled()) return leavePicture()
-  pointerLayer?.move(e.clientX, e.clientY)
+  pointerLayer?.move(e.clientX, e.clientY, box)
 }
 function layoutPointer() {
   if (enabled() && !native.reserved) pointerLayer?.layout()
   else if (!native.reserved) leavePicture()
 }
 let observer: ResizeObserver, resizeTimer: number, clock: number
-function send(type: string, payload: object = {}) { emit("send", type, payload) }
+function flushMove(force = true) {
+  clearTimeout(moveTimer)
+  if (!force && latestMove && enabled() && props.congested?.()) {
+    moveTimer = window.setTimeout(() => flushMove(false), 8)
+    return
+  }
+  moveTimer = 0
+  const point = latestMove
+  latestMove = undefined
+  if (!point || !enabled()) return
+  emit("send", "mouse", point)
+  const sentAt = performance.now()
+  stats.input(sentAt - sampledAt, sampledUser)
+  stats.move(enteredAt - sampledAt, sentAt - enteredAt)
+}
+function send(type: string, payload: object = {}, start = performance.now(), trusted = false) {
+  if (latestMove && ["mouse","key","text","releaseAll"].includes(type)) flushMove()
+  emit("send", type, payload)
+  if (["mouse","key","text","releaseAll"].includes(type)) stats.input(performance.now() - start, trusted)
+}
 function cancelMove() {
-  cancelAnimationFrame(moveFrame)
-  moveFrame = 0
+  clearTimeout(moveTimer)
+  moveTimer = 0
   latestMove = undefined
 }
 const ime = createRdpIme(canCommit, text => send("text", { text }))
@@ -96,7 +125,10 @@ function resetIme() {
   ime.reset()
   if (input.value) input.value.value = ""
 }
+let expectingPaste = false
 function release() {
+  expectingPaste = false
+  captured = undefined
   cancelMove()
   if (keys.size || buttons) send("releaseAll")
   keys.clear()
@@ -137,7 +169,7 @@ const lastPath = ref("")
 const lastRate = ref<number>()
 const receivedFrame = ref(false)
 const obscured = computed(() => !!pane.binding && !pane.disabled && (props.obstructed || pane.covered))
-const paused = computed(() => !shown.value || !pageVisible.value || props.relay || preview.value || obscured.value)
+const paused = computed(() => !shown.value || !pageVisible.value || props.relay || preview.value || props.obstructed || pane.covered)
 const pictureState = computed(() => {
   if (preview.value) return "preview"
   if (obscured.value) return "nativePaused"
@@ -174,6 +206,10 @@ function sampleRate() {
   if (!ready.value || paused.value || disposed) return
   fps.value = lastRate.value = rate.sample()
 }
+watch(() => !pageVisible.value || !props.visible ? "hidden" : props.obstructed ? "panel" :
+  pane.covered ? "overlay" : pane.clipped ? "clipped" : "clear",
+  state => stats.cover(state), { flush: "sync" })
+function snapshot() { return stats.snapshot(diagnostics.value.fps) }
 watch(paused, resetRate, { flush: "sync" })
 watch(() => pageVisible.value && props.visible && !props.relay, visible => {
   if (visible) return
@@ -189,6 +225,7 @@ function discardRenderer() {
   pointerLayer?.clear()
   const prior = renderer
   renderer = undefined
+  target?.remove?.()
   target = undefined
   prior?.dispose()
   backend.value = ""
@@ -204,7 +241,7 @@ const native: NativeSurface = new NativeSurface({
     const { invoke } = await import("@tauri-apps/api/core")
     return bounded(invoke<boolean>("rdp_native_detach", { ...binding }), 5000)
   },
-}, mode => {
+}, (mode, wasBound) => {
   if (disposed) return
   clearTimeout(nativeTimer)
   if (mode === "switch") {
@@ -223,6 +260,8 @@ const native: NativeSurface = new NativeSurface({
     pane.covered = false
     reason(t("rdp.nativeFailed"))
   }
+  const firstCanvas = switchingFrame
+  switchingFrame = undefined
   if (!width.value || !shown.value || props.relay) return
   if (mode === "native") {
     const first = pendingPresentation
@@ -232,7 +271,8 @@ const native: NativeSurface = new NativeSurface({
       if (first.delta) nativePresented(first.delta, first.owner)
     }
     if (!ready.value) awaitNativeFrame()
-  } else refresh()
+  } else if (firstCanvas) void accept(firstCanvas.data, firstCanvas.start)
+  else if (!wasBound) refresh()
 }, {
   hit(client) {
     if (!pane.binding || !native.matches(pane.binding) || props.nativePaused || disposed ||
@@ -287,6 +327,7 @@ function nativePresented(event: NativePresented, owner?: NativeBinding) {
     return
   }
   clearTimeout(nativeTimer)
+  stats.native(event.perf)
   const path = nativeBackend(event.backend)
   const authorized = currentBinding(owner) && !props.nativePaused && !props.obstructed && !pane.covered
   // Deltas normally omit the version. They can maintain a negotiated path,
@@ -322,24 +363,38 @@ function nativeFallback(detail?: unknown) {
   if (key) reason(t("rdp." + key))
   void native.detach()
 }
-function place(force = false) {
-  if (disposed || !pane.binding || pane.disabled || !width.value || !shown.value ||
+function place(force = false, settled = false): Promise<void> {
+  if (disposed || preview.value || !width.value || !shown.value ||
       props.obstructed || props.relay || !canvas.value || !viewport.value) {
     return native.detach()
   }
   const rect = nativeRect(canvas.value, viewport.value)
+  // Window resize can run before ResizeObserver and Vue's fit styles.
+  // Never postpone a real overlay (null) or an original-size scroll.
+  if (!settled && rect === undefined && !props.original && native.reserved) {
+    const clip = viewport.value.getBoundingClientRect()
+    if (clip.width > 0 && clip.height > 0) {
+      const binding = pane.binding, stamp = revision
+      vw.value = clip.width
+      vh.value = clip.height
+      return nextTick().then(() => {
+        if (!disposed && stamp === revision && binding === pane.binding) return place(force, true)
+      })
+    }
+  }
   if (rect === null && !pane.covered) blurPicture()
+  if (pane.covered && rect !== null && resizeDeferred) scheduleResize()
   pane.clipped = rect === undefined
   pane.covered = rect === null
   if (!pane.covered && skippedWhileCovered) {
     skippedWhileCovered = false
-    if (!rect && !native.reserved) refresh()
+    if (ready.value && (!rect || !pane.binding || pane.disabled) && !native.reserved) refresh()
   }
-  if (!rect) return native.detach()
+  if (!rect || !pane.binding || pane.disabled) return native.detach()
   return native.place(pane.binding, rect, window.devicePixelRatio, force)
 }
 function queueLayout() {
-  if (!layoutFrame && !disposed && pane.binding && !pane.disabled) {
+  if (!layoutFrame && !disposed && width.value && !preview.value) {
     layoutFrame = requestAnimationFrame(() => { layoutFrame = 0; void place() })
   }
 }
@@ -362,6 +417,7 @@ function activate(binding?: NativeBinding) {
   } else if (isTauri) reason(t("rdp.canvasOnly"))
 }
 function retireNative() {
+  switchingFrame = undefined
   resetRate()
   lastPath.value = ""
   lastRate.value = undefined
@@ -377,6 +433,7 @@ function reset(w = 0, h = 0, fresh = false, binding?: NativeBinding, readOnly = 
   if (!w || fresh || readOnly) leavePicture()
   awaitingInitial = initial && !binding && !readOnly && !props.relay
   initialFrame = undefined
+  switchingFrame = undefined
   preview.value = readOnly
   invalidate()
   discardRenderer()
@@ -386,6 +443,8 @@ function reset(w = 0, h = 0, fresh = false, binding?: NativeBinding, readOnly = 
   lastPath.value = ""
   lastRate.value = undefined
   if (fresh || !w) {
+    lastRequestedSize = ""
+    stats = presentationStats()
     receivedFrame.value = false
     cursor = { epoch: 0, seq: 0, synced: false }
     webIndex = rebuilds = 0
@@ -403,7 +462,7 @@ function reset(w = 0, h = 0, fresh = false, binding?: NativeBinding, readOnly = 
   failures = 0
   if (w) {
     void nextTick(() => {
-      void place(true)
+      void place()
       if (native.active && !ready.value) awaitNativeFrame()
     })
     scheduleResize()
@@ -414,6 +473,7 @@ function presented(epoch: number, seq: number) {
   cursor = { epoch, seq, synced: true }
   receivedFrame.value = true
   if (!paused.value) {
+    stats.presented(native.active ? "native" : "canvas")
     if (lastPath.value !== backend.value) resetRate()
     lastPath.value = backend.value
     fps.value = lastRate.value = rate.frame()
@@ -468,19 +528,28 @@ async function initialize(current: () => boolean) {
   }
 }
 
-async function accept(data: ArrayBuffer) {
+async function accept(data: ArrayBuffer, start = performance.now()) {
+  if (native.switching && !disposed && shown.value && width.value && !props.relay) {
+    // The socket can deliver the backend refresh before detach IPC resolves.
+    try {
+      const candidate = parseFrame(data, width.value, height.value, cursor)
+      if (candidate?.full && (!switchingFrame || candidate.seq > switchingFrame.seq))
+        switchingFrame = { data, start, seq: candidate.seq }
+    } catch { /* Ignore invalid or stale deltas during the transition. */ }
+    return
+  }
   if (awaitingInitial && !disposed && !props.relay) {
     if (!shown.value) {
-      initialFrame = data
+      initialFrame = { data, start }
       return
     }
     initialFrame = undefined
     awaitingInitial = false
   }
   if (disposed || !shown.value || !width.value || native.reserved || props.relay) return
-  // Keep the first complete canvas snapshot while a native pane is covered.
+  // Keep the first complete canvas snapshot while a pane is covered.
   // With one unacknowledged frame the helper coalesces further changes.
-  if (pane.binding && !pane.disabled && (props.obstructed || pane.covered) && ready.value) {
+  if (!preview.value && (props.obstructed || pane.covered) && ready.value) {
     skippedWhileCovered = true
     return
   }
@@ -511,7 +580,7 @@ async function accept(data: ArrayBuffer) {
         drawing = false
         discardRenderer()
         webIndex = webPaths.length - 1
-        await accept(data)
+        await accept(data, start)
       } else if (preview.value) emit("failed")
       else rebuild()
       return
@@ -520,6 +589,7 @@ async function accept(data: ArrayBuffer) {
     if (canvas.value!.firstChild !== target) canvas.value!.replaceChildren(target)
     backend.value = renderer.name
     drawing = false
+    stats.canvas(performance.now() - start)
     send("ack", { seq: frame.seq })
     presented(frame.epoch, frame.seq)
   } catch {
@@ -529,29 +599,34 @@ async function accept(data: ArrayBuffer) {
   }
 }
 let resizeDeferred = false
+let lastRequestedSize = ""
 function scheduleResize() {
   clearTimeout(resizeTimer)
   resizeDeferred = false
+  if (!props.dynamic) lastRequestedSize = ""
   if (preview.value || !props.dynamic || !shown.value || !ready.value) return
   resizeTimer = window.setTimeout(() => {
-    if (!ready.value || props.relay || pane.covered) return
-    if (props.obstructed) { resizeDeferred = true; return }
+    if (!ready.value || props.relay) return
+    if (props.obstructed || pane.covered) { resizeDeferred = true; return }
     const w = Math.round(vw.value), h = Math.round(vh.value)
-    if (shown.value && props.dynamic && validSize(w, h) && (width.value !== w || height.value !== h))
-      send("resize", { width: w, height: h })
+    if (!shown.value || !props.dynamic || !validSize(w, h)) return
+    const target = w + "x" + h
+    if (target === lastRequestedSize) return
+    lastRequestedSize = target
+    if (width.value !== w || height.value !== h) send("resize", { width: w, height: h })
   }, 300)
 }
 function visibility() {
+  queueLayout()
   if (document.hidden) {
-    native.pointer?.leave()
-    resetIme()
+    blurPicture()
   }
   pageVisible.value = !document.hidden
 }
 watch(() => shown.value && !props.relay, value => {
   if (preview.value) return
   if (awaitingInitial && value) {
-    if (initialFrame) void accept(initialFrame)
+    if (initialFrame) void accept(initialFrame.data, initialFrame.start)
     return
   }
   invalidate()
@@ -608,22 +683,24 @@ onMounted(() => {
     scheduleResize()
   })
   observer.observe(viewport.value!)
+  overlays = new MutationObserver(records => {
+    // Cursor-only changes must not schedule a native layout or promotion.
+    const pointerOnly = (node: Node) => node instanceof HTMLCanvasElement && node.className === "remote-cursor"
+    if (records.some(r => r.type === "attributes" ? !pointerOnly(r.target) :
+      ![...r.addedNodes, ...r.removedNodes].every(pointerOnly))) queueLayout()
+  })
+  overlays.observe(document.body, { childList: true, subtree: true, attributes: true,
+    attributeFilter: ["class", "style", "open", "hidden", "inert", "aria-hidden", "aria-modal", "role"] })
+  document.addEventListener("scroll", queueLayout, true)
+  for (const event of ["transitionend", "transitioncancel", "animationend", "animationcancel", "toggle"])
+    document.addEventListener(event, queueLayout, true)
+  window.addEventListener("focus", queueLayout)
+  document.addEventListener("fullscreenchange", queueLayout)
+  window.addEventListener("resize", queueLayout)
   if (isTauri) {
-    overlays = new MutationObserver(records => {
-      // Cursor-only changes must not schedule a native layout or promotion.
-      const pointerOnly = (node: Node) => node instanceof HTMLCanvasElement && node.className === "remote-cursor"
-      if (records.some(r => r.type === "attributes" ? !pointerOnly(r.target) :
-        ![...r.addedNodes, ...r.removedNodes].every(pointerOnly))) queueLayout()
-    })
-    overlays.observe(document.body, { childList: true, subtree: true, attributes: true,
-      attributeFilter: ["class", "style", "open", "hidden"] })
-    document.addEventListener("scroll", queueLayout, true)
-    document.addEventListener("transitionend", queueLayout, true)
-    document.addEventListener("fullscreenchange", queueLayout)
-    window.addEventListener("resize", queueLayout)
     void import("@tauri-apps/api/window").then(({ getCurrentWindow }) => {
       const win = getCurrentWindow()
-      const relayout = () => { void place(true) }
+      const relayout = () => queueLayout()
       for (const listener of [win.onMoved(relayout), win.onScaleChanged(relayout), win.onResized(relayout)]) {
         void listener.then(stop => { if (disposed) stop(); else unlisten.push(stop) })
           .catch(() => nativeFallback("events"))
@@ -632,7 +709,12 @@ onMounted(() => {
   }
   window.addEventListener("blur", blurPicture)
   document.addEventListener("visibilitychange", visibility)
-  clock = window.setInterval(sampleRate, 1000)
+  clock = window.setInterval(() => {
+    sampleRate()
+    // Some native window transitions produce neither a DOM mutation nor
+    // transitionend. Recheck covered panes only, never request a frame here.
+    if (pane.covered && shown.value && !props.obstructed) queueLayout()
+  }, 1000)
 })
 onBeforeUnmount(() => {
   invalidate()
@@ -643,7 +725,9 @@ onBeforeUnmount(() => {
   cancelAnimationFrame(layoutFrame)
   overlays?.disconnect()
   document.removeEventListener("scroll", queueLayout, true)
-  document.removeEventListener("transitionend", queueLayout, true)
+  for (const event of ["transitionend", "transitioncancel", "animationend", "animationcancel", "toggle"])
+    document.removeEventListener(event, queueLayout, true)
+  window.removeEventListener("focus", queueLayout)
   document.removeEventListener("fullscreenchange", queueLayout)
   window.removeEventListener("resize", queueLayout)
   for (const stop of unlisten) stop()
@@ -656,9 +740,12 @@ onBeforeUnmount(() => {
 
 function enabled() { return !preview.value && ready.value && !pane.covered && !props.obstructed && !props.relay && props.active && shown.value && document.hasFocus() }
 function pointer(e: PointerEvent | WheelEvent) {
-  trackPointer(e)
-  if (!enabled()) return
-  const point = position(canvas.value!.getBoundingClientRect(), width.value, height.value, e.clientX, e.clientY, !!buttons)
+  const entered = performance.now()
+  const start = e.timeStamp || entered
+  if (!enabled()) return trackPointer(e)
+  const box = canvas.value!.getBoundingClientRect()
+  trackPointer(e, box)
+  const point = position(box, width.value, height.value, e.clientX, e.clientY, !!buttons)
   if (!point) return
   let flags = 0x800
   if ("deltaY" in e) {
@@ -666,36 +753,74 @@ function pointer(e: PointerEvent | WheelEvent) {
     const delta = horizontal ? e.deltaX : -e.deltaY
     if (!delta) return
     flags = (horizontal ? 0x400 : 0x200) | ((delta < 0 ? -120 : 120) & 511)
-  } else if (e.type !== "pointermove") {
-    const button = [0x1000, 0x4000, 0x2000][e.button]
-    if (!button) return
+  } else {
+    if (captured !== undefined && e.pointerId !== captured) return
     if (e.type === "pointerdown") {
+      if (![0,1,2].includes(e.button)) return
       e.preventDefault()
       input.value?.focus({ preventScroll: true })
-      canvas.value!.setPointerCapture(e.pointerId)
-      buttons |= button
-      flags = button | 0x8000
-    } else {
-      if (!(buttons & button)) return
-      buttons &= ~button
-      flags = button
+      try { canvas.value!.setPointerCapture(e.pointerId) } catch { return }
+      captured = e.pointerId
     }
+    // Pointer Events report chord changes as pointermove until the last up.
+    const next = captured === undefined || e.type === "pointerup" ? 0 :
+      (e.buttons || (e.type === "pointerdown" ? [1,4,2][e.button] :
+        e.isTrusted && e.buttons === 0 ? 0 : buttons)) & 7
+    if (buttons !== next) {
+      emit("cancelClipboard")
+      const changed = buttons ^ next
+      if (e.isTrusted && (changed & next & 2)) emit("remoteMenu")
+      for (const down of [false, true]) {
+        for (const [mask, flag] of [[1,0x1000],[2,0x2000],[4,0x4000]] as const) {
+          if ((changed & mask) && !!(next & mask) === down)
+            send("mouse", { ...point, flags: flag | (down ? 0x8000 : 0) }, start, e.isTrusted)
+        }
+      }
+      buttons = next
+      if (!next) captured = undefined
+      return
+    }
+    if (e.type !== "pointermove") return
   }
   if (flags === 0x800) {
     latestMove = { ...point, flags }
-    if (!moveFrame) moveFrame = requestAnimationFrame(() => {
-      if (latestMove && enabled()) send("mouse", latestMove)
-      moveFrame = 0
-    })
-  } else {
-    cancelMove()
-    send("mouse", { ...point, flags })
-  }
+    sampledAt = start
+    enteredAt = entered
+    sampledUser = e.isTrusted
+    // Dispatch each browser pointermove immediately. Never wait for another
+    // timer/frame on a writable socket, especially during a drag.
+    flushMove(false)
+  } else send("mouse", { ...point, flags }, start, e.isTrusted)
+}
+function lostCapture(e: PointerEvent) {
+  if (captured === e.pointerId) blurPicture()
+}
+function remotePasteActive() {
+  return typeof props.remotePaste === "function" ? props.remotePaste() : props.remotePaste
 }
 function key(e: KeyboardEvent) {
   if (!enabled() || document.activeElement !== input.value) return
   const down = e.type === "keydown"
-  if (down && !e.isComposing && e.keyCode !== 229) ime.nextEdit()
+  if (!down && e.code === "KeyV" && expectingPaste) {
+    expectingPaste = false
+    emit("paste", null)
+    e.preventDefault()
+    return
+  }
+  if (down && !e.isComposing && e.keyCode !== 229) {
+    ime.nextEdit()
+    const ctrl = e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey
+    if (ctrl && e.code === "KeyV" && props.pasteText && !remotePasteActive() && !props.nativePaused && e.isTrusted) {
+      // The browser provides a fresh snapshot synchronously in a trusted paste
+      // event. Never race a CLIPRDR format announcement with a raw remote V.
+      expectingPaste = true
+      return
+    }
+    if (ctrl && ["KeyC", "KeyX", "Insert"].includes(e.code) && e.isTrusted && !e.repeat) emit("copying")
+    else if (e.isTrusted && !e.repeat && (e.code === "ContextMenu" || (e.shiftKey && e.code === "F10")))
+      emit("remoteMenu")
+    else if (!e.repeat && !e.code.startsWith("Control")) emit("cancelClipboard")
+  }
   if (localIme.value && down && (e.isComposing || e.keyCode === 229 ||
     (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key.length === 1 || e.key === "Dead" || e.key === "Shift")))) return
   e.preventDefault()
@@ -703,8 +828,25 @@ function key(e: KeyboardEvent) {
   if (!payload || (!down && !keys.has(e.code))) return
   if (down) keys.add(e.code)
   else keys.delete(e.code)
-  send("key", payload)
+  send("key", payload, e.timeStamp || performance.now(), e.isTrusted)
 }
+function paste(event: ClipboardEvent) {
+  if (event.isTrusted && props.pasteText && !remotePasteActive() && !props.nativePaused && enabled() && document.activeElement === input.value) {
+    expectingPaste = false
+    if (latestMove) flushMove()
+    emit("paste", event.clipboardData)
+  }
+}
+function releaseKeys() {
+  if (!keys.size && !buttons) send("releaseAll")
+  release()
+}
+function focusInput() { input.value?.focus({ preventScroll: true }) }
+function pasteFocused() {
+  return !disposed && !props.nativePaused && enabled() && !!input.value && document.activeElement === input.value &&
+    !!canvas.value && !!viewport.value && nativeRect(canvas.value, viewport.value) !== null
+}
+function toggleIme() { release(); localIme.value = !localIme.value }
 function finishComposition(e: CompositionEvent) {
   ime.end(e.data)
   if (input.value) input.value.value = ""
@@ -713,7 +855,7 @@ function commit(e: Event) {
   const { isComposing, inputType } = e as InputEvent
   const field = input.value
   if (!field) return
-  ime.input(field.value, isComposing, inputType)
+  if (!inputType?.startsWith("insertFromPaste")) ime.input(field.value, isComposing, inputType)
   if (!isComposing || !canCommit()) field.value = ""
 }
 function combo() {
@@ -723,29 +865,23 @@ function combo() {
   for (const code of chord) send("key", scan(code, true))
   for (const code of chord.reverse()) send("key", scan(code, false))
 }
-defineExpose({ accept, reset, bindNative, activate, refresh, release, remoteCursor, backend, reasons, diagnostics, nativePresented, nativeCursor, nativeFallback, retireNative,
-  detachNative: () => native.detach() })
+defineExpose({ snapshot, statusText, combo, releaseKeys, localIme, toggleIme, focusInput, accept, reset, bindNative, activate, refresh, release, remoteCursor, backend, reasons, diagnostics, nativePresented, nativeCursor, nativeFallback, retireNative,
+  pasteFocused, detachNative: () => native.detach() })
 </script>
 
 <template>
   <div class="screen">
-    <div ref="viewport" class="viewport" @scroll="layoutPointer">
+    <div ref="viewport" class="viewport" :class="{ fit: !original }" @scroll="layoutPointer">
       <div
         ref="canvas" class="picture" :style="style" @pointerdown="pointer" @pointermove="pointer"
         @pointerenter="trackPointer" @pointerleave="leavePicture"
-        @pointerup.prevent="pointer" @pointercancel="blurPicture" @lostpointercapture="buttons && blurPicture()"
+        @pointerup.prevent="pointer" @pointercancel="blurPicture" @lostpointercapture="lostCapture"
         @contextmenu.prevent.stop @wheel.prevent="pointer" />
       <textarea
         ref="input" class="keyboard" :aria-label="t('rdp.title')" spellcheck="false"
         autocomplete="off" autocorrect="off" autocapitalize="off" @keydown.stop="key" @keyup.stop="key"
         @compositionstart="ime.start()" @compositionend="finishComposition"
-        @paste.prevent @input="commit" @blur="blurPicture" />
-    </div>
-    <div v-if="width" class="tools">
-      <button :disabled="!ready" @click="combo">Ctrl+Alt+Del</button>
-      <button @click="send('releaseAll'); release()">{{ t("rdp.release") }}</button>
-      <label><input v-model="localIme" type="checkbox" @change="release">{{ t("rdp.ime") }}</label>
-      <span :title="[statusText, ...reasons].join(' · ')">{{ statusText }}</span>
+        @paste.prevent.stop="paste" @input="commit" @blur="blurPicture" />
     </div>
   </div>
 </template>
@@ -753,16 +889,11 @@ defineExpose({ accept, reset, bindNative, activate, refresh, release, remoteCurs
 <style scoped>
 .screen { flex: 1; display: flex; flex-direction: column; min-height: 0; min-width: 0; }
 .viewport { position: relative; flex: 1; min-height: 0; overflow: auto; display: flex; background: #08090b; }
+.viewport.fit { overflow: hidden; }
 .picture :deep(canvas) { width: 100%; height: 100%; display: block; pointer-events: none; }
 .picture { position: relative; overflow: hidden; display: block; margin: auto; flex: none; touch-action: none; max-width: none; }
 .picture[data-remote-pointer], .picture[data-native-pointer] { cursor: none; }
-.picture :deep(canvas.remote-cursor) { position: absolute; image-rendering: pixelated; }
+.picture :deep(canvas.remote-cursor) { position: absolute; left: 0; top: 0; image-rendering: pixelated; }
 .picture :deep(canvas.remote-cursor[hidden]) { display: none; }
 .keyboard { position: absolute; top: 0; left: 0; opacity: 0; pointer-events: none; width: 1px; height: 1px; padding: 0; }
-.tools { display: flex; flex-wrap: wrap; gap: .15em .5em; align-items: center; padding: .3em;
-  max-height: 35%; overflow: auto; }
-.tools label, .tools button { white-space: nowrap; }
-/* Switching between waiting and connected must not reflow the native viewport. */
-.tools span { flex: 1 1 290px; min-width: 0; text-align: right; font-size: 11px;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 </style>

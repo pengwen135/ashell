@@ -5,12 +5,18 @@ import (
 	"encoding/binary"
 	"image"
 	"image/png"
+	"time"
 )
 
 const tile = 128
 
 type desktop struct {
 	shared                        *surface
+	pipeline                      bool
+	ahead                         uint32
+	merged                        uint64
+	hasPaint, queueMetrics        bool
+	queued                        time.Time
 	paused                        bool
 	w, h, cols                    int
 	epoch, seq, base, pending     uint32
@@ -32,9 +38,23 @@ func (d *desktop) reset(w, h int) bool {
 func (d *desktop) refresh() {
 	// seq stays globally unique because the parent ACK has no epoch field.
 	d.epoch++
-	d.base, d.pending = 0, 0
+	d.base, d.pending, d.ahead = 0, 0, 0
 	d.painted = d.valid
+	d.hasPaint = false
+	d.queued = time.Time{}
+	if d.painted && d.queueMetrics {
+		d.queued = time.Now()
+	}
 	d.enabled, d.full = false, true
+}
+
+// Count additional EndPaint batches folded into the same capture, not
+// individual rectangles. Preserve the session counter across a rebase.
+func (d *desktop) paint(x, y, w, h int, first bool) {
+	if first && d.hasPaint && d.merged < (1<<53)-1 {
+		d.merged++
+	}
+	d.mark(x, y, w, h)
 }
 func (d *desktop) mark(x, y, w, h int) {
 	x1, y1 := min(x+w, d.w), min(y+h, d.h)
@@ -42,7 +62,10 @@ func (d *desktop) mark(x, y, w, h int) {
 	if x >= x1 || y >= y1 {
 		return
 	}
-	d.painted, d.valid = true, true
+	if !d.painted && d.queueMetrics {
+		d.queued = time.Now()
+	}
+	d.painted, d.valid, d.hasPaint = true, true, true
 	if d.full {
 		return
 	}
@@ -54,7 +77,7 @@ func (d *desktop) mark(x, y, w, h int) {
 }
 func (d *desktop) ack(seq uint32) {
 	if seq != 0 && seq == d.pending {
-		d.pending = 0
+		d.pending, d.ahead = d.ahead, 0
 		d.base = seq
 		d.enabled = true
 	}
@@ -76,19 +99,33 @@ func (d *desktop) capture(src []byte, stride int) (*batch, error) {
 	return d.captureInto(src, stride, nil)
 }
 
-// The shared path writes GDI rows directly into the slot. The pipe encoder
-// instead receives independent tiles, which may outlive this dispatch.
+// A second publication needs both a free slot and negotiated staging.
+func (d *desktop) canCapture() bool {
+	if !d.painted || d.paused || d.ahead != 0 {
+		return false
+	}
+	if d.shared == nil {
+		return d.pending == 0
+	}
+	return d.shared.seq == 0 && (d.pending == 0 || d.pipeline)
+}
+
+// Copy directly to the leased slot or independent pipe encoder tiles.
 func (d *desktop) captureInto(src []byte, stride int, dst []byte) (*batch, error) {
-	if d.pending != 0 || !d.painted || d.paused {
+	if !d.canCapture() {
 		return nil, nil
 	}
 	if stride < d.w*4 || stride > 1<<20 || len(src) < stride*(d.h-1)+d.w*4 || d.seq == ^uint32(0) {
 		return nil, invalid
 	}
 	b := &batch{epoch: d.epoch, seq: d.seq + 1, base: d.base, full: d.full}
+	if d.pending != 0 {
+		// Only this delta may depend on an unconfirmed predecessor.
+		b.base = d.pending
+	}
 	used := 0
-	for n, dirty := range d.dirty {
-		if !dirty && !d.full {
+	for n := 0; n < len(d.dirty); n++ {
+		if !d.dirty[n] && !d.full {
 			continue
 		}
 		x, y := (n%d.cols)*tile, (n/d.cols)*tile
@@ -98,6 +135,12 @@ func (d *desktop) captureInto(src []byte, stride int, dst []byte) (*batch, error
 			// An initial full texture requires just one GPU upload.
 			if d.full {
 				w, h = d.w, d.h
+			} else if d.pipeline {
+				// One upload per contiguous run. Preserve the legacy tile grid on the pipe.
+				for x+w < d.w && d.dirty[n+1] {
+					n++
+					w += min(tile, d.w-x-w)
+				}
 			}
 			size := w * h * 4
 			if size > len(dst)-used {
@@ -110,11 +153,12 @@ func (d *desktop) captureInto(src []byte, stride int, dst []byte) (*batch, error
 		}
 		for row := 0; row < h; row++ {
 			start := (y+row)*stride + x*4
-			copy(out[row*w*4:], src[start:start+w*4])
-		}
-		// PIXEL_FORMAT_RGBX32. GDI does not guarantee the value of X.
-		for i := 3; i < len(out); i += 4 {
-			out[i] = 255
+			line := out[row*w*4 : (row+1)*w*4]
+			copy(line, src[start:start+w*4])
+			// Normalize RGBX while the destination row is still hot.
+			for i := 3; i < len(line); i += 4 {
+				line[i] = 255
+			}
 		}
 		b.parts = append(b.parts, part{x, y, w, h, out})
 		if dst != nil && d.full {
@@ -124,8 +168,13 @@ func (d *desktop) captureInto(src []byte, stride int, dst []byte) (*batch, error
 	if len(b.parts) == 0 {
 		return nil, nil
 	}
-	d.seq, d.pending = b.seq, b.seq
-	d.full, d.painted = false, false
+	d.seq = b.seq
+	if d.pending == 0 {
+		d.pending = b.seq
+	} else {
+		d.ahead = b.seq
+	}
+	d.full, d.painted, d.hasPaint = false, false, false
 	clear(d.dirty)
 	return b, nil
 }

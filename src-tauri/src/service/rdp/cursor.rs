@@ -406,6 +406,16 @@ impl Session {
             let moved = (cursor.position != next.position)
                 .then_some(next.position)
                 .flatten();
+            #[cfg(any(
+                test,
+                all(windows, feature = "desktop"),
+                all(
+                    feature = "desktop",
+                    any(target_os = "linux", target_os = "macos"),
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            ))]
+            let shape_changed = cursor.shape != next.shape;
             *cursor = next;
             #[cfg(any(
                 test,
@@ -416,8 +426,11 @@ impl Session {
                     any(target_arch = "x86_64", target_arch = "aarch64")
                 )
             ))]
-            if let Some(position) = moved {
-                if let Some(link) = state.native_cursor.as_mut() {
+            if let Some(link) = state.native_cursor.as_mut() {
+                if shape_changed {
+                    link.invalidate_feedback();
+                }
+                if let Some(position) = moved {
                     link.remote_position(position);
                 }
             }

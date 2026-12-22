@@ -4,8 +4,8 @@ use crate::service::rdp::{self, file_clipboard, flow::Header, ipc, DbPool, Outpu
 use std::sync::Mutex;
 use tokio::sync::mpsc;
 
-pub(super) fn session(state: State) -> (Arc<Session>, mpsc::Receiver<Value>) {
-    let (commands, rx) = mpsc::channel(16);
+pub(super) fn session(state: State) -> (Arc<Session>, crate::service::rdp::commands::Receiver) {
+    let (commands, rx) = crate::service::rdp::commands::channel(16);
     (
         Arc::new(Session {
             sid: rdp::secret(),

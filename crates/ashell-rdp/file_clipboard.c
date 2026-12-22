@@ -161,6 +161,7 @@ static UINT server_caps(CliprdrClientContext* c, const CLIPRDR_CAPABILITIES* cap
     ash_files* f = &s->files;
     if (s->clip == c)
     {
+        s->paste_status = 0;
         ash_files_changed(s, NULL);
         f->awaiting = 0;
         f->proof = ASH_UNKNOWN;
@@ -195,7 +196,7 @@ UINT32 ash_files_flags(ash_session* s)
 void ash_files_announced(ash_session* s, BOOL initial, UINT result)
 {
     ash_files* f = &s->files;
-    if (!enabled(f))
+    if (!enabled(f) && !s->to_remote)
         return;
     if (result != CHANNEL_RC_OK || f->acks >= 128)
     {
@@ -250,6 +251,8 @@ static UINT list_result(CliprdrClientContext* c, const CLIPRDR_FORMAT_LIST_RESPO
         f->awaiting = 0;
         const BOOL ok = !r->common.dataLen && r->common.msgFlags == CB_RESPONSE_OK;
         const BOOL no = !r->common.dataLen && r->common.msgFlags == CB_RESPONSE_FAIL;
+        if (s->paste_status == 1)
+            s->paste_status = ok && !f->acks && !kind ? 2 : -1;
         if (kind == ASH_NEGOTIATION)
         {
             /* An empty monitor-ready announcement is not a file grant.
@@ -427,6 +430,8 @@ static UINT peer_unlock(CliprdrClientContext* c, const CLIPRDR_UNLOCK_CLIPBOARD_
 
 void ash_files_close(ash_session* s)
 {
+    s->paste_status = 0;
+    s->files.acks = 0;
     ash_files* f = &s->files;
     if (!enabled(f))
         return;
@@ -444,6 +449,8 @@ void ash_files_close(ash_session* s)
 
 void ash_files_bind(ash_session* s)
 {
+    if (s->to_remote)
+        s->clip->ServerFormatListResponse = list_result;
     ash_files* f = &s->files;
     if (!enabled(f))
         return;

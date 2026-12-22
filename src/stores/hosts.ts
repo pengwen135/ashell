@@ -193,19 +193,22 @@ export const useHostStore = defineStore('hosts', () => {
     tree.value = buildTree(groups.value, hosts.value, pinnedHostIds.value, mode)
   }
 
+  let refreshRevision = 0
   async function refresh() {
+    const revision = ++refreshRevision
     loading.value = true
     error.value = null
     try {
       const [g, h] = await Promise.all([listGroups(), listHostsWithGroup()])
+      if (revision !== refreshRevision) return
       groups.value = g
       hosts.value = h
       tree.value = buildTree(g, h, pinnedHostIds.value, hostSortMode.value)
     } catch (e) {
-      error.value = String(e)
+      if (revision === refreshRevision) error.value = String(e)
       throw e
     } finally {
-      loading.value = false
+      if (revision === refreshRevision) loading.value = false
     }
   }
 
@@ -234,16 +237,25 @@ export const useHostStore = defineStore('hosts', () => {
     await refresh()
   }
 
-  async function addHost(input: HostCreate) {
-    const h = await createHost(input)
-    await refresh()
-    return h
+  const savingHost = ref(0)
+  async function saveHost<T>(save: () => Promise<T>, beforeRefresh?: (host: T) => Promise<void>) {
+    savingHost.value++
+    try {
+      const host = await save()
+      await beforeRefresh?.(host)
+      await refresh()
+      return host
+    } finally {
+      savingHost.value--
+    }
   }
 
-  async function editHost(id: number, input: HostUpdate) {
-    const h = await updateHost(id, input)
-    await refresh()
-    return h
+  function addHost(input: HostCreate, beforeRefresh?: (host: Awaited<ReturnType<typeof createHost>>) => Promise<void>) {
+    return saveHost(() => createHost(input), beforeRefresh)
+  }
+
+  function editHost(id: number, input: HostUpdate, beforeRefresh?: (host: Awaited<ReturnType<typeof updateHost>>) => Promise<void>) {
+    return saveHost(() => updateHost(id, input), beforeRefresh)
   }
 
   async function removeHost(id: number) {
@@ -284,6 +296,7 @@ export const useHostStore = defineStore('hosts', () => {
     addGroup,
     editGroup,
     removeGroup,
+    savingHost,
     addHost,
     editHost,
     removeHost,
