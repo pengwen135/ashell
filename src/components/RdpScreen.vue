@@ -764,7 +764,7 @@ function pointer(e: PointerEvent | WheelEvent) {
     }
     // Pointer Events report chord changes as pointermove until the last up.
     const next = captured === undefined || e.type === "pointerup" ? 0 :
-      (e.buttons || (e.type === "pointerdown" ? [1,4,2][e.button] :
+      (e.buttons || (e.type === "pointerdown" ? ([1,4,2][e.button] ?? 0) :
         e.isTrusted && e.buttons === 0 ? 0 : buttons)) & 7
     if (buttons !== next) {
       emit("cancelClipboard")
