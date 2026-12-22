@@ -361,6 +361,53 @@ test("manual pin needs explicit eligibility, identity and a current canonical UT
   }
 })
 
+test("IP name mismatches require explicit fingerprint confirmation for the same target and port",async()=>{
+  const cert={host:"192.0.2.8",port:3389,fingerprint:"A1".repeat(32),subject:"CN=host",issuer:"CA",
+    changed:true,ipPinEligible:true,pinEligible:false,pinReason:"name",
+    validFrom:"2020-01-01T00:00:00Z",validTo:"2099-01-01T00:00:00Z"}
+  for(const addr of [cert.host,"2001:db8::8"]){
+    const ui=setup(false,true,true,false,{}, {host:{addr}})
+    await ui.mounted()
+    await ui.login()
+    ui.ws.onopen()
+    const prompt={...cert,host:addr}
+    ui.ws.event("certificate",prompt)
+    assert.equal(ui.phase.value,"certificate")
+    assert.deepEqual(ui.ws.sent.map(m=>m.type),["attach"])
+    assert.equal(ui.canRemember(prompt,Date.now()),true)
+    ui.decision(true,true)
+    assert.equal(ui.ws.sent[1].type,"certificateDecision")
+    assert.deepEqual(ui.ws.sent[1].payload,{accept:true,remember:true})
+    ui.unmount()
+  }
+  for(const patch of [{ipPinEligible:undefined},{ipPinEligible:"true"},{ipPinEligible:false},
+    {pinEligible:true},{pinEligible:undefined},{changed:undefined},{pinReason:undefined},{pinReason:"issuer"},{pinReason:"invalid"},
+    {pinReason:"time"},{validTo:"2021-01-01T00:00:00Z"},{issuer:" "},{subject:""},
+    {port:3390},{port:"3389"},{host:"192.0.2.9"},{fingerprint:"Z".repeat(64)},{fingerprint:"AB"}]){
+    const ui=setup(false,true,true,false,{}, {host:{addr:cert.host}})
+    await ui.mounted()
+    await ui.login()
+    ui.ws.onopen()
+    ui.ws.event("certificate",{...cert,...patch})
+    ui.decision(true,true)
+    assert.deepEqual(ui.ws.sent.map(m=>m.type),["attach"])
+    ui.decision(true)
+    assert.deepEqual(ui.ws.sent[1].payload,{accept:true,remember:false})
+    ui.unmount()
+  }
+  for(const addr of ["rdp.invalid","127.1","012.0.0.1","256.0.0.1","2001:::1","::1%eth0"]){
+    const ui=setup(false,true,true,false,{}, {host:{addr}})
+    await ui.mounted()
+    assert.equal(ui.canRemember({...cert,host:addr},Date.now()),false)
+    ui.unmount()
+  }
+  for(const locale of [zh,en]){
+    assert.match(locale.ipPinWarning,/SHA-256/)
+    assert.match(locale.rememberIp,/IP/)
+    assert.ok(locale.pinName && locale.once && locale.reject)
+  }
+})
+
 test("a certificate prompt always needs a manual decision, even with remembered and pinEligible", async () => {
   for(const dates of [{}, {validFrom:"2020-01-02T03:04:05Z",validTo:"2099-01-02T03:04:05Z"}]){
     const home=setup()
@@ -1482,7 +1529,7 @@ test("copy expiry, delayed A after B and paste timeouts cannot replay old clipbo
   ui.unmount()
 })
 
-test("the RDP slot replaces only the active RDP tab's terminal tools and a dock never flags screen occlusion",()=>{
+test("the active RDP tab floats tools over its workspace and keeps the inline rail accessible",()=>{
   const component=name=>readFileSync(new URL("../../components/"+name+".vue",import.meta.url),"utf8")
   const activity=component("ActivityBar")
   const app=readFileSync(new URL("../../App.vue",import.meta.url),"utf8")
@@ -1501,8 +1548,30 @@ test("the RDP slot replaces only the active RDP tab's terminal tools and a dock 
   assert.doesNotMatch(view,/:panel-open="!!panel"/)
   assert.match(view,/class="workspace">\s*<RdpScreen/)
   assert.match(view,/\.workspace \{ display: flex/)
-  assert.doesNotMatch(view,/\naside \{[^}]*position: absolute/)
+  assert.match(view,/\.workspace \{[^}]*position: relative/)
+  assert.match(view,/\naside \{[^}]*position: absolute;[^}]*max-width: calc\(100% - var\(--rail, 0px\)\)/)
+  assert.match(view,/aside\.beside-rail \{ --rail: 44px;/)
+  assert.match(view,/:floating-tools="floatingTools"/)
+  assert.match(view,/<aside v-show="floatingTools"[^>]*@pointerdown\.stop[^>]*@wheel\.stop[^>]*@keydown\.stop @keyup\.stop @paste\.stop/)
   assert.match(view,/LocalPane .*standalone :terminal-actions="false"/)
+})
+
+test("opening, switching and closing floating tools never resizes or saves a transient picture",async()=>{
+  const ui=await displaySession()
+  assert.equal(ui.resizeEnabled.value,true)
+  for(const name of ["hostInfo","display","settings"]){
+    ui.chooseTool(name)
+    ui.send("resize",{width:900,height:600})
+    ui.onSynced(false)
+    ui.onSynced(true)
+    ui.settle()
+  }
+  ui.chooseTool("settings")
+  assert.equal(ui.panel.value,"")
+  ui.settle()
+  assert.deepEqual(ui.writes,[])
+  assert.equal(ui.ws.sent.some(m=>m.type==="resize"),false)
+  ui.unmount()
 })
 
 test("side tools stay on the selected session and preserve input and cursor delivery",async()=>{

@@ -88,6 +88,8 @@ export default {
   reject: "Reject",
   once: "Trust once",
   remember: "Trust and remember",
+  ipPinWarning: "The certificate name does not match this IP address. Verify the SHA-256 fingerprint above through a trusted channel. Trust applies only to this certificate at this IP and port.",
+  rememberIp: "I verified the fingerprint. Remember this certificate for this IP",
   onceOnly: "This certificate cannot be saved because its details are incomplete, its validity period is invalid or the server disallows saving it. Verify the fingerprint before trusting it for this session only.",
   server: "The AShell server connects to the host and handles screen and transfer data.",
   waiting: "Waiting for a complete frame…",

@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"net"
 	"testing"
 	"time"
 )
@@ -82,6 +83,132 @@ func TestCertificateUnknownIssuerCannotBeRemembered(t *testing.T) {
 	p, err := certificateInfo(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), "leaf.invalid", 3389)
 	if err != nil || p["pinEligible"] != false || p["pinReason"] != "issuer" {
 		t.Fatal("unknown issuer must require review", err)
+	}
+}
+
+func TestCertificateIPPinRequiresOnlyNameMismatch(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	for _, name := range []string{"no-san", "dns-san", "ipv6", "dns-target", "matching-ip", "expired", "future", "client-only", "sign-ca-only", "bad-signature", "unknown-issuer", "legacy"} {
+		t.Run(name, func(t *testing.T) {
+			host := "192.0.2.10"
+			leaf := &x509.Certificate{
+				SerialNumber: big.NewInt(11), Subject: pkix.Name{CommonName: "WIN-PC"},
+				NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+				ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			}
+			parent := leaf
+			switch name {
+			case "dns-san":
+				leaf.DNSNames = []string{"WIN-PC"}
+			case "ipv6":
+				host = "2001:db8::10"
+			case "dns-target":
+				host = "other.invalid"
+			case "matching-ip":
+				leaf.IPAddresses = []net.IP{net.ParseIP(host)}
+			case "expired":
+				leaf.NotAfter = now.Add(-time.Minute)
+			case "future":
+				leaf.NotBefore = now.Add(time.Minute)
+			case "client-only":
+				leaf.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+			case "sign-ca-only":
+				leaf.KeyUsage = x509.KeyUsageCertSign
+			case "unknown-issuer":
+				parent = &x509.Certificate{Subject: pkix.Name{CommonName: "unknown CA"}, IsCA: true, BasicConstraintsValid: true}
+			}
+			der, err := x509.CreateCertificate(rand.Reader, leaf, parent, &key.PublicKey, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if name == "bad-signature" {
+				der[len(der)-1] ^= 1
+			}
+			data := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+			if name == "legacy" {
+				s := newSession(connect{Host: host, Port: 3389})
+				defer s.cancel()
+				done := make(chan bool, 1)
+				go func() { done <- s.verify(data, host, 3389, false, true, true) }()
+				select {
+				case event := <-s.out:
+					_, raw, err := envelope(event.event)
+					var p payload
+					if err != nil || json.Unmarshal(raw, &p) != nil || p["ipPinEligible"] != nil || p["pinEligible"] != false {
+						t.Fatal("legacy exception")
+					}
+					s.decision <- false
+					if <-done {
+						t.Fatal("rejection ignored")
+					}
+				case <-time.After(time.Second):
+					t.Fatal("missing prompt")
+				}
+				return
+			}
+			p, err := certificateInfo(data, host, 3389)
+			switch name {
+			case "no-san", "dns-san", "ipv6":
+				if err != nil || p["ipPinEligible"] != true || p["pinEligible"] != false || p["pinReason"] != "name" ||
+					p["fingerprint"] != fmt.Sprintf("%X", sha256.Sum256(der)) {
+					t.Fatalf("unexpected IP prompt %v %v", p, err)
+				}
+			case "matching-ip":
+				if err != nil || p["pinEligible"] != true || p["ipPinEligible"] != nil {
+					t.Fatal("ordinary pin regression")
+				}
+			default:
+				if _, ok := p["ipPinEligible"]; ok || p["pinEligible"] == true {
+					t.Fatal("unsafe IP pin", p)
+				}
+			}
+		})
+	}
+}
+
+func TestCertificateIPPinTrustedPath(t *testing.T) {
+	now := time.Now()
+	makeKey := func() *ecdsa.PrivateKey {
+		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	issue := func(c, parent *x509.Certificate, key, signer *ecdsa.PrivateKey) *x509.Certificate {
+		der, err := x509.CreateCertificate(rand.Reader, c, parent, &key.PublicKey, signer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return parsed
+	}
+	caKey, leafKey := makeKey(), makeKey()
+	ca := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "fixture CA"},
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour)}
+	ca = issue(ca, ca, caKey, caKey)
+	leaf := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "WIN-PC"},
+		NotBefore: ca.NotBefore, NotAfter: ca.NotAfter}
+	opts := x509.VerifyOptions{DNSName: "192.0.2.10", Roots: x509.NewCertPool()}
+	server := issue(leaf, ca, leafKey, caKey)
+	if ipPinAllowed(server, opts) {
+		t.Fatal("untrusted CA")
+	}
+	opts.Roots.AddCert(ca)
+	if !ipPinAllowed(server, opts) {
+		t.Fatal("valid signed server")
+	}
+	leaf.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+	if ipPinAllowed(issue(leaf, ca, leafKey, caKey), opts) {
+		t.Fatal("wrong usage")
 	}
 }
 

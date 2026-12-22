@@ -353,6 +353,36 @@ test("only validated native completions contribute perf and a covered pane promo
   assert.deepEqual(ui.snapshot().local.native,{})
 })
 
+test("floating tools switch DX12 to live Canvas without resizing and restore native on close",async t=>{
+  const {expire}=clock(t)
+  const ui=await screen(owner)
+  ui.nativePresented(full,owner)
+  ui.props.dynamic=true
+  ui.props.floatingTools=true
+  // The native geometry probe still reports an unobstructed rect.
+  await ui.place()
+  await ui.place()
+  await ui.accept(canvasFrame(8,2))
+  await ui.accept(canvasFrame(8,3,2))
+  assert.equal(ui.diagnostics.value.path,"Canvas 2D")
+  assert.deepEqual(ui.acks,[2,3])
+  ui.doc.elementFromPoint=x=>x<160?ui.canvas.value:{}
+  for(const x of [190,40])ui.pointer({clientX:x,clientY:30,deltaX:0,deltaY:120})
+  ui.scheduleResize()
+  await expire()
+  assert.deepEqual(ui.sent,["ack","ack","mouse"])
+  ui.props.floatingTools=false
+  await ui.place()
+  ui.nativePresented({...full,epoch:9,seq:4},owner)
+  await expire()
+  assert.equal(ui.diagnostics.value.path,"Native wgpu · DX12")
+  assert.deepEqual(ui.sent,["ack","ack","mouse"])
+  ui.vw.value=350
+  ui.scheduleResize()
+  await expire()
+  assert.equal(ui.sent.at(-1),"resize")
+})
+
 test("IME position is set before focus, follows layout and scrolling, never follows hover or drag",async t=>{
   clock(t)
   const ui=await screen(undefined)
@@ -450,6 +480,20 @@ test("picture crossings ignore internal overlays and exclude drag, focus loss an
   ui.doc.hasFocus=()=>false
   ui.crossPicture({...pointer,clientX:5},false)
   assert.deepEqual(ui.crossings,["enter","leave","cancel","cancel"])
+})
+
+test("crossing the floating tools cancels clipboard work even at the edge of the picture",async t=>{
+  clock(t)
+  const ui=await screen(undefined)
+  await ui.accept(canvasFrame(1,1))
+  ui.viewport.value.getBoundingClientRect=()=>({left:0,top:0,width:400,height:300})
+  ui.props.boundaryEnabled=ui.props.floatingTools=true
+  const event={clientX:25,clientY:25,isTrusted:true,isPrimary:true,pointerType:"mouse",buttons:0}
+  const panel={closest:selector=>selector==="[data-rdp-tools]"}
+  ui.crossPicture(event,true)
+  ui.crossPicture({...event,clientX:340,relatedTarget:panel},false)
+  ui.crossPicture({...event,relatedTarget:panel},true)
+  assert.deepEqual(ui.crossings,["enter","cancel","cancel"])
 })
 
 test("movement drains before buttons, wheel and keys, and Ctrl+V never sends a stale remote V",async t=>{

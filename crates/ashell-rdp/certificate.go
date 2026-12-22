@@ -7,8 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
+	"net"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // pem.Decode searches past invalid blocks. Isolate the first block so
@@ -33,6 +35,39 @@ func nextCertificate(data []byte) (*x509.Certificate, []byte, error) {
 	return cert, bytes.TrimSpace(data[i:]), nil
 }
 
+// Hostname errors may precede path building. Repeat full server verification
+// without the endpoint name. A leaf used as its own root needs an explicit
+// signature check because Verify does not check trust anchor signatures.
+func ipPinAllowed(cert *x509.Certificate, opts x509.VerifyOptions) bool {
+	for _, field := range []string{cert.Subject.String(), cert.Issuer.String()} {
+		if strings.TrimSpace(field) == "" || strings.IndexFunc(field, unicode.IsControl) >= 0 {
+			return false
+		}
+	}
+	if net.ParseIP(opts.DNSName) == nil || cert.VerifyHostname(opts.DNSName) == nil || cert.IsCA ||
+		(cert.KeyUsage != 0 && cert.KeyUsage&(x509.KeyUsageDigitalSignature|x509.KeyUsageKeyEncipherment|x509.KeyUsageKeyAgreement) == 0) {
+		return false
+	}
+	opts.DNSName = ""
+	opts.KeyUsages = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+	opts.CurrentTime = time.Now()
+	if opts.CurrentTime.Before(cert.NotBefore) || !opts.CurrentTime.Before(cert.NotAfter) {
+		return false
+	}
+	self := bytes.Equal(cert.RawSubject, cert.RawIssuer)
+	if self && cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature) != nil {
+		return false
+	}
+	_, err := cert.Verify(opts)
+	var unknown x509.UnknownAuthorityError
+	if self && errors.As(err, &unknown) {
+		opts.Roots = x509.NewCertPool()
+		opts.Roots.AddCert(cert)
+		_, err = cert.Verify(opts)
+	}
+	return err == nil
+}
+
 // FreeRDP's external certificate callback supplies the leaf first, then the
 // presented chain. Do not use FreeRDP known_hosts or trust-on-first-use.
 func certificateInfo(data []byte, host string, port int) (payload, error) {
@@ -51,7 +86,10 @@ func certificateInfo(data []byte, host string, port int) (payload, error) {
 	}
 	opts := x509.VerifyOptions{DNSName: host, Intermediates: pool}
 	_, err = cert.Verify(opts)
-	eligible := err == nil
+	nameMismatch := cert.VerifyHostname(host) != nil
+	ipMismatch := net.ParseIP(host) != nil && nameMismatch
+	// A platform-specific name match must not silently become a normal IP pin.
+	eligible := err == nil && !ipMismatch
 	if err != nil {
 		var unknown x509.UnknownAuthorityError
 		var mismatch x509.HostnameError
@@ -63,11 +101,12 @@ func certificateInfo(data []byte, host string, port int) (payload, error) {
 		}
 		// A deliberate pin can replace an unknown root for a genuine
 		// self-signed leaf. Recheck name, time, signature and server usage.
-		if errors.As(err, &unknown) && bytes.Equal(cert.RawSubject, cert.RawIssuer) &&
+		if !ipMismatch && errors.As(err, &unknown) && bytes.Equal(cert.RawSubject, cert.RawIssuer) &&
 			cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature) == nil {
-			opts.Roots = x509.NewCertPool()
-			opts.Roots.AddCert(cert)
-			_, checkErr := cert.Verify(opts)
+			local := opts
+			local.Roots = x509.NewCertPool()
+			local.Roots.AddCert(cert)
+			_, checkErr := cert.Verify(local)
 			eligible = checkErr == nil
 		}
 	}
@@ -86,8 +125,11 @@ func certificateInfo(data []byte, host string, port int) (payload, error) {
 		case errors.As(err, &validity) && validity.Reason == x509.Expired,
 			time.Now().Before(cert.NotBefore), !time.Now().Before(cert.NotAfter):
 			reason = "time"
-		case cert.VerifyHostname(host) != nil:
+		case nameMismatch:
 			reason = "name"
+			if ipPinAllowed(cert, opts) {
+				p["ipPinEligible"] = true
+			}
 		case bytes.Equal(cert.RawSubject, cert.RawIssuer):
 			reason = "invalid"
 		}
@@ -105,9 +147,12 @@ func (s *session) verify(data []byte, host string, port int, changed, mismatch, 
 		return false
 	}
 	p["changed"] = changed
+	if legacy {
+		delete(p, "ipPinEligible")
+	}
 	if mismatch || legacy {
 		p["pinEligible"] = false
-		if mismatch {
+		if mismatch && p["pinReason"] != "time" {
 			p["pinReason"] = "name"
 		} else if p["pinReason"] == nil {
 			p["pinReason"] = "invalid"

@@ -63,13 +63,24 @@ fn size(payload: &Value) -> Option<(u32, u32)> {
     Some((width, height))
 }
 
-// Only helpers that checked the name, server usage and chain (or a
-// self-signed leaf signature) can use a pin. Older helpers always prompt.
-fn pin_eligible(cert: &Value) -> bool {
-    pin_reason(cert).is_none()
+// Check the original tuple before normalizing the prompt. A missing or
+// malformed negative flag must never become an affirmative IP exception.
+fn ip_pin_eligible(cert: &Value) -> bool {
+    cert["ipPinEligible"] == true
+        && cert["pinEligible"] == false
+        && cert["pinReason"] == "name"
+        && cert["changed"].is_boolean()
+        && cert["host"]
+            .as_str()
+            .is_some_and(|host| host.parse::<std::net::IpAddr>().is_ok())
+        && invalid_pin_fields(cert).is_none()
 }
 
-fn pin_reason(cert: &Value) -> Option<&'static str> {
+fn pin_eligible(cert: &Value) -> bool {
+    pin_reason(cert).is_none() || ip_pin_eligible(cert)
+}
+
+fn invalid_pin_fields(cert: &Value) -> Option<&'static str> {
     let parse = |key: &str| {
         let value = cert[key].as_str()?;
         if value.len() != 20 || !value.ends_with('Z') {
@@ -85,6 +96,20 @@ fn pin_reason(cert: &Value) -> Option<&'static str> {
     if now < start || now >= end {
         return Some("time");
     }
+    if !["subject", "issuer"].iter().all(|key| {
+        cert[*key]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+    }) {
+        return Some("invalid");
+    }
+    None
+}
+
+fn pin_reason(cert: &Value) -> Option<&'static str> {
+    if let Some(reason) = invalid_pin_fields(cert) {
+        return Some(reason);
+    }
     if cert["pinEligible"] != true || cert.get("pinReason").is_some() {
         return Some(match cert["pinReason"].as_str() {
             Some("name") => "name",
@@ -93,12 +118,7 @@ fn pin_reason(cert: &Value) -> Option<&'static str> {
             _ => "invalid",
         });
     }
-    (!["subject", "issuer"].iter().all(|key| {
-        cert[*key]
-            .as_str()
-            .is_some_and(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
-    }))
-    .then_some("invalid")
+    None
 }
 
 fn pointer(flags: u32) -> bool {
@@ -414,7 +434,7 @@ impl Session {
                 // Only an explicit decision by the current owner can stage a pin.
                 self.command(kind, json!({"accept":accept,"remember":false}))?;
                 if accept && remember && pin_eligible(&cert) {
-                    state.remember = cert["fingerprint"].as_str().map(str::to_owned);
+                    state.remember = Some(cert);
                 }
                 Ok(())
             }
@@ -546,7 +566,11 @@ impl Session {
             "validTo":p["validTo"].as_str(),
             "changed":changed, "remembered":remembered,
             "pinEligible":p["pinEligible"]==true && p["changed"].is_boolean()
+                && p.get("ipPinEligible").is_none()
         });
+        if ip_pin_eligible(&p) {
+            cert["ipPinEligible"] = true.into();
+        }
         if let Some(reason) = p.get("pinReason") {
             cert["pinReason"] = reason.clone();
         }
@@ -696,12 +720,13 @@ impl Session {
                         if p.get("directoryMapping").is_some() {
                             return Err(malformed());
                         }
-                        state.remember.take()
+                        state.remember.take().filter(pin_eligible)
                     } else {
                         None
                     }
                 };
-                if let Some(fingerprint) = remember {
+                if let Some(cert) = remember {
+                    let fingerprint = cert["fingerprint"].as_str().ok_or_else(malformed)?;
                     sqlx::query("INSERT OR REPLACE INTO rdp_certificates(host,port,fingerprint) VALUES(?,?,?)")
                         .bind(&self.host).bind(i64::from(self.port)).bind(fingerprint)
                         .execute(&self.db).await.map_err(|_| malformed())?;

@@ -163,6 +163,7 @@ const original = ref(false)
 const moved = ref(false), pairing = ref(false)
 const size = ref({ width: 0, height: 0 })
 interface Certificate {
+  ipPinEligible?: boolean
   pinReason?: "name" | "time" | "issuer" | "invalid"
   host: string; port: number; fingerprint: string; subject: string; issuer: string
   changed: boolean; pinEligible?: boolean; validFrom?: string | null; validTo?: string | null
@@ -175,8 +176,23 @@ function canRemember(c: Certificate, now: number) {
     const time = Date.parse(value)
     return Number.isFinite(time) && new Date(time).toISOString() === value.slice(0, -1) + ".000Z" ? time : NaN
   }
-  return c.pinReason === undefined && c.pinEligible === true && utc(c.validFrom) <= now && now < utc(c.validTo) &&
-    [c.subject, c.issuer].every(name => typeof name === "string" && name.trim() && !/\p{Cc}/u.test(name))
+  if (!(utc(c.validFrom) <= now && now < utc(c.validTo)) ||
+      ![c.subject, c.issuer].every(name => typeof name === "string" && name.trim() && !/\p{Cc}/u.test(name))) return false
+  if (c.pinReason === undefined) return c.pinEligible === true && c.ipPinEligible === undefined
+  if (c.pinReason !== "name" || c.pinEligible !== false || c.ipPinEligible !== true ||
+      typeof c.changed !== "boolean" || typeof c.fingerprint !== "string" || !/^[0-9a-f]{64}$/i.test(c.fingerprint) ||
+      !Number.isInteger(c.port) || c.port < 1 || c.port > 65535 || !loadedHost ||
+      loadedHost.id !== props.hostId || Number(loadedHost.port) !== c.port) return false
+  const address = ipLiteral(c.host)
+  return !!address && address === ipLiteral(loadedHost.addr)
+}
+function ipLiteral(value: string) {
+  if (typeof value !== "string") return
+  // Avoid URL's permissive parsing of abbreviated, octal and integer IPv4 addresses.
+  if (/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(value))
+    return value.split(".").every(part => Number(part) <= 255) ? value : undefined
+  if (!value.includes(":") || !/^[a-f0-9:.]+$/i.test(value)) return
+  try { return new URL("https://[" + value + "]/").hostname } catch { return }
 }
 const certificateTime = ref(Date.now())
 function pinHint(c: Certificate) {
@@ -208,7 +224,7 @@ const resizeEnabled = computed(() => !holdResize.value && !!control.value && !pa
   remote.value.dynamicResolution === "allowed")
 const legacyRelay = computed(() => !direct.value && !props.standalone && (pairing.value || moved.value))
 const showing = computed(() => props.visible && (!moved.value || preview.value))
-// Docked tools occupy their own layout column. Only true overlays block input.
+// A floating tool only covers part of the picture. The screen hit-tests exposed pixels.
 const interactive = computed(() => props.active && props.selected !== false && (!direct.value ? !pairing.value : !!control.value) && showing.value && phase.value === "online")
 const live = computed(() => ["online","waiting"].includes(phase.value))
 let url = "", viewId = "", requestId = 0, attempt = 0, timeout = 0, expiry = 0
@@ -672,7 +688,7 @@ function attach(ticket: string) {
             screen.value?.remoteCursor(p)
           break
         case "certificate":
-          if (!p.fingerprint || !p.host || !p.port) throw Error()
+          if (!p.fingerprint || typeof p.host !== "string" || !p.host || !p.port) throw Error()
           reclaim(false)
           cert.value = p
           phase.value = "certificate"
@@ -847,7 +863,7 @@ function send(type: string, payload: object = {}) {
   if (revocation) return
   if (type === "audioVolume" && (!audioEnabled.value || !mappingActive() || channel ||
       !("volume" in payload) || !validVolume(payload.volume) || Object.keys(payload).length !== 1)) return
-  if (type === "resize" && !resizeEnabled.value) return
+  if (type === "resize" && (!resizeEnabled.value || panel.value)) return
   if (props.standalone && !direct.value) { channel?.postMessage({ type, payload }); return }
   if (socket?.readyState !== WebSocket.OPEN) return
   if (!control.value) {
@@ -1332,6 +1348,7 @@ const localDir = ref("")
 const toolsDisabled = computed(() => !props.active || props.selected === false || !props.visible || !!props.obstructed ||
   !live.value || moved.value || preview.value || pairing.value || updating.value)
 const toolsTarget = computed(() => !full.value && !props.standalone ? props.toolTarget : undefined)
+const floatingTools = computed(() => !!panel.value && live.value && !moved.value && !preview.value && props.selected !== false)
 const canAct = computed(() => !toolsDisabled.value && interactive.value && synced.value && !!control.value &&
   !legacyRelay.value && link.value === "socketOpen")
 function quickAction(action: "secure" | "lock" | "release") {
@@ -2225,6 +2242,7 @@ defineExpose({ canResume, reopen, reconnect, disconnect, canClose, move })
       v-show="live && (!moved || preview)" ref="screen" :active="interactive" :visible="showing"
       :obstructed="!!obstructed" :relay="legacyRelay" :link="link" :native-paused="pairing || moved"
       :congested="congested" :original="original" :dynamic="resizeEnabled"
+      :floating-tools="floatingTools"
       @viewport-size="viewportChanged"
       :paste-text="toRemote && !textBlocked" :remote-paste="remotePasteActive"
       @copying="beginCopy" @remote-menu="remoteMenu" @paste="pasteGesture" @cancel-clipboard="invalidateClip"
@@ -2285,13 +2303,16 @@ defineExpose({ canResume, reopen, reconnect, disconnect, canClose, move })
         </form>
         <template v-if="phase === 'certificate' && cert">
           <p v-if="cert.changed" role="alert">{{ t("rdp.changed") }}</p>
-          <p>{{ cert.host }}:{{ cert.port }} · {{ cert.subject }}</p>
+          <p><bdi>{{ cert.host.includes(':') && !cert.host.startsWith('[') ? '[' + cert.host + ']' : cert.host }}:{{ cert.port }}</bdi> · {{ cert.subject }}</p>
           <p>{{ t("rdp.issuer") }} {{ cert.issuer }}</p>
-          <p>{{ t("rdp.validity") }} {{ cert.validFrom?.trim() || "—" }} / {{ cert.validTo?.trim() || "—" }}</p>
+          <p>{{ t("rdp.validity") }} {{ cert.validFrom?.trim?.() || "—" }} / {{ cert.validTo?.trim?.() || "—" }}</p>
           <p>SHA-256 <code>{{ cert.fingerprint }}</code></p>
           <button @click="decision(false)">{{ t("rdp.reject") }}</button>
           <button @click="decision(true)">{{ t("rdp.once") }}</button>
-          <button v-if="canRemember(cert, certificateTime)" @click="decision(true, true)">{{ t("rdp.remember") }}</button>
+          <template v-if="canRemember(cert, certificateTime)">
+            <p v-if="cert.ipPinEligible === true" role="alert">{{ t("rdp.ipPinWarning") }}</p>
+            <button @click="decision(true, true)">{{ t(cert.ipPinEligible === true ? "rdp.rememberIp" : "rdp.remember") }}</button>
+          </template>
           <p v-else role="status">{{ pinHint(cert) }}</p>
         </template>
         <template v-else-if="phase === 'revokingFiles' || phase === 'disconnectingFiles' || phase === 'revokeUnknown'">
@@ -2310,8 +2331,12 @@ defineExpose({ canResume, reopen, reconnect, disconnect, canClose, move })
         </template>
       </div>
     </div>
-    <aside v-show="panel && live && !moved && !preview && selected !== false" ref="panelBody"
-      :inert="toolsDisabled" :aria-label="t('rdp.' + (panel || 'toolbar'))">
+    <aside v-show="floatingTools" ref="panelBody" tabindex="-1" data-rdp-tools
+      :class="{ 'beside-rail': !toolsTarget }"
+      @pointerenter="stopBoundary()" @pointerdown.stop @pointerup.stop @pointermove.stop
+      @wheel.stop @keydown.stop @keyup.stop @paste.stop @contextmenu.stop
+      :aria-label="t('rdp.' + (panel || 'toolbar'))">
+      <div :inert="toolsDisabled">
       <div class="panel-head">
         <strong>{{ t("rdp." + (panel || "display")) }}</strong>
         <button class="dismiss" @click="toggle('')">{{ t("rdp.close") }}</button>
@@ -2470,6 +2495,7 @@ defineExpose({ canResume, reopen, reconnect, disconnect, canClose, move })
         :directory-download="caps?.directoryDownload === true" :open="panel === 'files' && live && !moved"
         :active="active && visible && !obstructed && !pairing && !!control"
         :blocked="driveBlocked" :selection-access="selectionAccess" :path-access="pathAccess" :limits="caps?.limits" :control="control" />
+      </div>
     </aside>
     <Teleport v-if="selected !== false && (toolsTarget || live)" :to="toolsTarget || 'body'" :disabled="!toolsTarget">
       <div ref="toolRail" class="tool-rail" :class="{ inline: !toolsTarget }" aria-keyshortcuts="Alt+Shift+F10">
@@ -2496,7 +2522,7 @@ defineExpose({ canResume, reopen, reconnect, disconnect, canClose, move })
 .session-audio input[type=range] { width: clamp(56px, 10cqw, 96px); padding: 0; border: 0; margin: 0; accent-color: var(--ashell-primary,#478fee); }
 .session-audio span:last-child { width: 4ch; text-align: right; }
 .rdp-view :focus-visible { outline: 2px solid var(--ashell-primary,#478fee); outline-offset: -2px; }
-.workspace { display: flex; flex: 1; min-width: 0; min-height: 0; }
+.workspace { display: flex; position: relative; flex: 1; min-width: 0; min-height: 0; isolation: isolate; }
 .tool-rail { height: 100%; box-sizing: border-box; }
 .tool-rail.inline { flex: 0 0 44px; padding-block: 8px; background: var(--ashell-panel-bg,#202127); border-left: 1px solid var(--ashell-border,#8885); }
 .center { flex: 1; min-width: 0; overflow: auto; display: flex; padding: 1rem; }
@@ -2518,8 +2544,12 @@ textarea { min-height: 7em; }
 .diagnostics { display: grid; grid-template-columns: minmax(0, 35%) minmax(0, 1fr); gap: .45em .8em; }
 .diagnostics dd { margin: 0; font-variant-numeric: tabular-nums; }
 .boundary { font-size: .92em; line-height: 1.45; }
-aside { flex: none; width: min(438px, max(320px, 34%)); max-width: 56%; min-width: 0; overflow: auto;
+aside { position: absolute; inset: 0 var(--rail, 0px) 0 auto; z-index: 2;
+  width: clamp(320px, 34%, 438px); max-width: calc(100% - var(--rail, 0px)); min-width: 0; overflow: auto;
+  overscroll-behavior: contain; box-shadow: -6px 0 18px #0002;
   scroll-padding-top: 4rem; box-sizing: border-box; border-left: 1px solid var(--ashell-border,#8885); }
+aside.beside-rail { --rail: 44px; }
+.rdp-view:fullscreen > .bar:not(.concealed) ~ .workspace aside { top: 44px; }
 .panel-head { position: sticky; top: -1rem; z-index: 2; display: flex; align-items: center;
   justify-content: space-between; gap: .5em; margin: -1rem -1rem .75rem; padding: .5rem 1rem;
   background: var(--ashell-panel-bg,#202127); border-bottom: 1px solid var(--ashell-border,#8885); }

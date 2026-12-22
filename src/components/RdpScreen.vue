@@ -10,7 +10,7 @@ import { presentationStats, nativeReason, presentationRate, type ControlLink } f
 import { isTauri } from "@/utils/platform"
 import { canvasRenderer, parseFrame, type FrameCursor, type RdpRenderer } from "@/utils/rdpFrame"
 
-const props = defineProps<{ active: boolean; visible: boolean; dynamic: boolean; original: boolean; obstructed: boolean; panelOpen?: boolean; relay: boolean; link: ControlLink; nativePaused?: boolean; pasteText?: boolean; remotePaste?: boolean | (() => boolean); congested?: () => boolean; boundaryEnabled?: boolean }>()
+const props = defineProps<{ active: boolean; visible: boolean; dynamic: boolean; original: boolean; obstructed: boolean; panelOpen?: boolean; floatingTools?: boolean; relay: boolean; link: ControlLink; nativePaused?: boolean; pasteText?: boolean; remotePaste?: boolean | (() => boolean); congested?: () => boolean; boundaryEnabled?: boolean }>()
 const emit = defineEmits<{
   send: [type: string, payload: object]
   synced: [ready: boolean]
@@ -87,6 +87,8 @@ function crossPicture(e: PointerEvent, entering: boolean) {
   // An overlay appearing over a stationary pointer is not a picture exit.
   const returning = entering && overlayExit
   overlayExit = !entering && picture
+  if ((e.relatedTarget as Element | null)?.closest?.("[data-rdp-tools]"))
+    return emit("boundary", "cancel")
   if (!enabled() || buttons || e.buttons || captured !== undefined || modalOpen())
     return emit("boundary", "cancel")
   if (entering) {
@@ -438,7 +440,8 @@ function place(force = false, settled = false): Promise<void> {
   if (modal && !pane.modal) blurPicture()
   pane.modal = modal
   if (modal) return native.detach()
-  const rect = nativeRect(canvas.value, viewport.value)
+  // The native child sits above the DOM. Keep the Canvas path live behind the tools.
+  const rect = props.floatingTools ? null : nativeRect(canvas.value, viewport.value)
   // Window resize can run before ResizeObserver and Vue's fit styles.
   // Never postpone a real overlay (null) or an original-size scroll.
   if (!settled && rect === undefined && !props.original && native.reserved) {
@@ -668,13 +671,18 @@ async function accept(data: ArrayBuffer, start = performance.now()) {
 }
 let resizeDeferred = false
 let lastRequestedSize = ""
+function viewportTarget() { return Math.round(vw.value) + "x" + Math.round(vh.value) }
 function scheduleResize() {
   clearTimeout(resizeTimer)
   resizeDeferred = false
+  if (props.floatingTools) {
+    lastRequestedSize = viewportTarget()
+    return
+  }
   if (!props.dynamic) lastRequestedSize = ""
   if (preview.value || !props.dynamic || !shown.value || !ready.value) return
   resizeTimer = window.setTimeout(() => {
-    if (!ready.value || props.relay) return
+    if (!ready.value || props.relay || props.floatingTools) return
     // A remote resize resets the keyboard. Leave the preedit intact.
     if (ime.composing || props.obstructed || props.panelOpen || pane.modal) { resizeDeferred = true; return }
     const w = Math.round(vw.value), h = Math.round(vh.value)
@@ -710,6 +718,16 @@ watch(() => [props.relay, props.obstructed, props.panelOpen], () => {
   if (props.relay || props.obstructed || props.panelOpen) {
     blurPicture()
     void native.detach()
+  } else queueLayout()
+}, { flush: "sync" })
+watch(() => props.floatingTools, open => {
+  // Switching renderers produces a fresh full frame, not a viewport resize.
+  clearTimeout(resizeTimer)
+  resizeDeferred = false
+  lastRequestedSize = viewportTarget()
+  if (open) {
+    blurPicture()
+    void place()
   } else queueLayout()
 }, { flush: "sync" })
 watch(style, () => { queueLayout(); layoutPointer() }, { flush: "post" })
@@ -789,7 +807,7 @@ onMounted(() => {
     sampleRate()
     // Some native window transitions produce neither a DOM mutation nor
     // transitionend. Recheck covered panes only, never request a frame here.
-    if ((pane.covered || pane.modal) && shown.value && !props.obstructed && !props.panelOpen) queueLayout()
+    if ((pane.covered || pane.modal) && shown.value && !props.obstructed && !props.panelOpen && !props.floatingTools) queueLayout()
   }, 1000)
 })
 onBeforeUnmount(() => {

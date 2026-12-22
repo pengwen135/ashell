@@ -88,6 +88,8 @@ export default {
   reject: "拒绝",
   once: "仅本次信任",
   remember: "信任并记住",
+  ipPinWarning: "证书名称与此 IP 不匹配。请通过可信渠道核对上方 SHA-256 指纹。记住后，仅对此 IP 和端口信任该证书。",
+  rememberIp: "已核对指纹，记住此 IP 的证书",
   onceOnly: "证书信息不完整、有效期无效或服务端不允许记住此证书。核对指纹后，只能选择仅本次信任。",
   server: "由 AShell 服务端发起连接，画面与传输内容会经过该服务端。",
   waiting: "等待完整画面…",

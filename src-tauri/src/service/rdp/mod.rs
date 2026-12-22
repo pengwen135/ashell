@@ -379,7 +379,8 @@ struct State {
     detached: Option<Instant>,
     size: Option<(u32, u32)>,
     certificate: Option<Value>,
-    remember: Option<String>,
+    // Recheck the approved certificate at ready, including its expiry.
+    remember: Option<Value>,
     flow: Flow,
     native: Option<native::Binding>,
     #[cfg(all(

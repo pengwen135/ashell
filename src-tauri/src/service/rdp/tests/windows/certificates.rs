@@ -203,6 +203,141 @@ async fn invalid_legacy_changed_or_unattended_pin_always_requires_review() {
     assert!(login.commands.try_recv().is_err() && s.lock().certificate.is_some());
 }
 
+fn ip_certificate(host: &str) -> Value {
+    let mut p = certificate();
+    p["host"] = host.into();
+    p["subject"] = "CN=WIN-PC".into();
+    p["issuer"] = "CN=WIN-PC".into();
+    p["pinEligible"] = false.into();
+    p["ipPinEligible"] = true.into();
+    p["pinReason"] = "name".into();
+    p
+}
+
+#[tokio::test]
+async fn ip_pin_needs_consent_ready_and_same_endpoint_and_fingerprint() {
+    for host in ["192.0.2.10", "2001:db8::10"] {
+        let mut login = Login::with_target(Sharing::default(), host, 3389).await;
+        let (key, mut ws) = login.home();
+        let s = login.session.clone();
+        seed(&s, host, 3390).await;
+        seed(&s, "192.0.2.11", 3389).await;
+        let mut p = ip_certificate(host);
+        for (accept, remember) in [(false, true), (true, false), (true, true)] {
+            event(&s, "certificate", p.clone()).await.unwrap();
+            let prompt = json_event(&mut ws, "certificate");
+            let payload = &prompt["payload"];
+            assert_eq!(payload["remembered"], false);
+            assert_eq!(payload["ipPinEligible"], true);
+            assert_eq!(payload["pinEligible"], false);
+            assert_eq!(payload["pinReason"], "name");
+            assert!(login.commands.try_recv().is_err());
+            decision(&mut login, &key, accept, remember);
+            assert_eq!(s.lock().remember.is_some(), accept && remember);
+            assert_eq!(pin(&s).await, None);
+        }
+        event(&s, "ready", json!({"width":256,"height":240}))
+            .await
+            .unwrap();
+        json_event(&mut ws, "ready");
+        assert_eq!(pin(&s).await, Some("AB".repeat(32)));
+        event(&s, "certificate", p.clone()).await.unwrap();
+        assert_eq!(
+            login.commands.try_recv().unwrap(),
+            json!({
+                "type":"certificateDecision","payload":{"accept":true,"remember":false}
+            })
+        );
+        assert!(ws.try_recv().is_err());
+        p["fingerprint"] = "CD".repeat(32).into();
+        event(&s, "certificate", p).await.unwrap();
+        assert_eq!(
+            json_event(&mut ws, "certificate")["payload"]["changed"],
+            true
+        );
+        assert!(login.commands.try_recv().is_err());
+        decision(&mut login, &key, true, false);
+        assert_eq!(pin(&s).await, Some("AB".repeat(32)));
+    }
+}
+
+#[tokio::test]
+async fn ip_pin_rejects_missing_inconsistent_or_expired_evidence() {
+    for host in ["192.0.2.10", "pc.invalid"] {
+        let mut login = Login::with_target(Sharing::default(), host, 3389).await;
+        let (key, mut ws) = login.home();
+        let s = login.session.clone();
+        seed(&s, host, 3389).await;
+        for (field, value) in [
+            ("ipPinEligible", Value::Null),
+            ("ipPinEligible", json!("true")),
+            ("ipPinEligible", json!(false)),
+            ("pinEligible", json!(true)),
+            ("pinEligible", Value::Null),
+            ("pinReason", json!("issuer")),
+            ("pinReason", json!("invalid")),
+            ("pinReason", Value::Null),
+            ("changed", json!("false")),
+            ("validFrom", json!("2099-01-01T00:00:00Z")),
+            ("validTo", json!("2021-01-01T00:00:00Z")),
+            ("validTo", json!("invalid")),
+            ("subject", json!(" ")),
+            ("issuer", json!("CN=bad\nname")),
+        ] {
+            let mut p = ip_certificate(host);
+            if value.is_null() {
+                p.as_object_mut().unwrap().remove(field);
+            } else {
+                p[field] = value;
+            }
+            event(&s, "certificate", p).await.unwrap();
+            let prompt = json_event(&mut ws, "certificate");
+            assert!(prompt["payload"].get("ipPinEligible").is_none());
+            assert!(login.commands.try_recv().is_err());
+            decision(&mut login, &key, true, true);
+            assert!(s.lock().remember.is_none());
+        }
+        if host == "pc.invalid" {
+            event(&s, "certificate", ip_certificate(host))
+                .await
+                .unwrap();
+            let prompt = json_event(&mut ws, "certificate");
+            assert!(prompt["payload"].get("ipPinEligible").is_none());
+            assert!(login.commands.try_recv().is_err());
+            decision(&mut login, &key, true, true);
+            assert!(s.lock().remember.is_none());
+        }
+        let mut p = ip_certificate(host);
+        p["changed"] = true.into();
+        event(&s, "certificate", p).await.unwrap();
+        let prompt = json_event(&mut ws, "certificate");
+        assert_eq!(prompt["payload"]["changed"], true);
+        decision(&mut login, &key, true, true);
+        if host == "pc.invalid" {
+            assert!(prompt["payload"].get("ipPinEligible").is_none());
+            assert!(s.lock().remember.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn ip_pin_expiring_during_handshake_is_not_saved() {
+    let host = "192.0.2.10";
+    let mut login = Login::with_target(Sharing::default(), host, 3389).await;
+    let (key, mut ws) = login.home();
+    let s = login.session.clone();
+    event(&s, "certificate", ip_certificate(host))
+        .await
+        .unwrap();
+    json_event(&mut ws, "certificate");
+    decision(&mut login, &key, true, true);
+    s.lock().remember.as_mut().unwrap()["validTo"] = "2021-01-01T00:00:00Z".into();
+    event(&s, "ready", json!({"width":256,"height":240}))
+        .await
+        .unwrap();
+    assert_eq!(pin(&s).await, None);
+}
+
 #[tokio::test]
 async fn failed_login_and_cancellation_never_create_trust() {
     for cancel in [false, true] {
