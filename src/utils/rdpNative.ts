@@ -5,8 +5,9 @@ export { nativePoint } from "./rdpNativeCursor.ts"
 
 export type NativeBinding = RdpControl & { viewId: string }
 export interface PictureRect { x: number; y: number; width: number; height: number }
+type SurfaceRect = PictureRect & { overlayRect?: PictureRect }
 export interface NativePresented { seq: number; epoch: number; full: boolean; backend: string; cursorVersion?: unknown; perf?: unknown }
-type Layout = PictureRect & NativeBinding & { revision: number; visible: boolean } & Partial<NativeCursorFields>
+type Layout = SurfaceRect & NativeBinding & { revision: number; visible: boolean } & Partial<NativeCursorFields>
 export interface NativeBridge {
   layout(layout: Layout): Promise<boolean>
   detach(binding: NativeBinding): Promise<boolean>
@@ -37,7 +38,7 @@ export function fits(rect: PictureRect, clip: PictureRect) {
 
 // The native child cannot be clipped by DOM stacking contexts. Only promote an
 // entirely visible picture. A partially scrolled desktop must stay on the web path.
-export function nativeRect(picture: HTMLElement, viewport: HTMLElement): PictureRect | null | undefined {
+export function nativeRect(picture: HTMLElement, viewport: HTMLElement, panel?: HTMLElement): SurfaceRect | null | undefined {
   const box = picture.getBoundingClientRect()
   const clip = viewport.getBoundingClientRect()
   // The borderless viewport's client sizes round to whole CSS pixels. Keep
@@ -50,22 +51,35 @@ export function nativeRect(picture: HTMLElement, viewport: HTMLElement): Picture
     bottom: Math.min(box.bottom, clip.y + height, innerHeight),
   }
   if (visible.right - visible.left < 1 || visible.bottom - visible.top < 1) return
+  let overlayRect: PictureRect | undefined
+  if (panel) {
+    const workspace = viewport.closest(".workspace")
+    if (!workspace || panel.parentElement !== workspace || !panel.matches("aside[data-rdp-tools]") ||
+        !panel.isConnected || panel.getClientRects().length !== 1 || getComputedStyle(panel).visibility !== "visible") return null
+    const { x, y, width, height } = panel.getBoundingClientRect()
+    const bounds = { x, y, width, height }
+    if (![x,y,width,height].every(Number.isFinite) || !fits(bounds, { x: 0, y: 0, width: innerWidth, height: innerHeight }) ||
+        !fits(bounds, workspace.getBoundingClientRect())) return null
+    if (x < visible.right && x + width > visible.left && y < visible.bottom && y + height > visible.top) {
+      // Only this view's panel can make a hole. Never exempt another pane or popup.
+      if (!panel.contains(document.elementFromPoint(x + width / 2, y + height / 2))) return null
+      overlayRect = bounds
+    }
+  }
   // Check only the visible portion, including a scrolled original-size canvas.
   const overlays = document.querySelectorAll(
     '[role="dialog"],[role="menu"],[aria-modal="true"],.n-popover,.n-dropdown-menu,.n-modal-mask,' +
-    '.rdp-view:fullscreen > .bar,.hosts-panel,.local-files-panel,.ai-panel,.hostinfo-panel,.forward-panel,.tmux-panel,.sftp-panel,' +
+    '[data-rdp-tools],.hosts-panel,.local-files-panel,.ai-panel,.hostinfo-panel,.forward-panel,.tmux-panel,.sftp-panel,' +
     '.n-drawer,.n-drawer-mask,.qc-backdrop,.settings-modal,.broadcast-popover,.n-message,.n-notification,.n-tooltip,.n-base-select-menu,.n-dialog,.n-loading-bar-container',
   )
-  let toolbar: Element | undefined
   for (const overlay of overlays) {
-    if (overlay.contains(picture)) continue
+    if (overlay === panel || overlay.contains(picture)) continue
     const full = document.fullscreenElement
     if (full?.contains(picture) && !full.contains(overlay) && !overlay.matches(":modal")) continue
     const r = overlay.getBoundingClientRect()
     if (r.width && r.height && r.right - visible.left > .001 && visible.right - r.left > .001 &&
         r.bottom - visible.top > .001 && visible.bottom - r.top > .001 && getComputedStyle(overlay).visibility !== "hidden") {
-      if (full && overlay.matches(".rdp-view:fullscreen > .bar")) toolbar = overlay
-      else return null
+      return null
     }
   }
   // WebView2 can round the last half pixel to the exclusive window edge.
@@ -74,12 +88,14 @@ export function nativeRect(picture: HTMLElement, viewport: HTMLElement): Picture
   for (const x of [visible.left + .5, (visible.left + visible.right) / 2, right]) {
     for (const y of [visible.top + .5, (visible.top + visible.bottom) / 2, bottom]) {
       const hit = document.elementFromPoint(x, y)
-      if (!hit || (!picture.contains(hit) && !toolbar?.contains(hit))) return null
+      if (overlayRect && panel?.contains(hit) && x >= overlayRect.x && x < overlayRect.x + overlayRect.width &&
+          y >= overlayRect.y && y < overlayRect.y + overlayRect.height) continue
+      if (!hit || !picture.contains(hit)) return null
     }
   }
-  if (toolbar || !fits(box, { x: clip.x, y: clip.y, width, height }) ||
+  if (!fits(box, { x: clip.x, y: clip.y, width, height }) ||
       !fits(box, { x: 0, y: 0, width: innerWidth, height: innerHeight })) return
-  return { x: box.x, y: box.y, width: box.width, height: box.height }
+  return { x: box.x, y: box.y, width: box.width, height: box.height, ...(overlayRect ? { overlayRect } : {}) }
 }
 
 // Serialize platform calls, coalesce obsolete geometry, and fence results of
@@ -90,12 +106,12 @@ export class NativeSurface {
   private lifetime = 0
   private desired?: NativeBinding
   private signature = ""
-  private box?: PictureRect
+  private box?: SurfaceRect
   readonly pointer?: NativeCursor
   private attached = false
   private transitioning = false
   private bridge: NativeBridge
-  private changed: (mode: "switch" | "web" | "native" | "failed" | "unsafe", wasBound?: boolean) => void
+  private changed: (mode: "switch" | "web" | "native" | "failed" | "unsafe", wasBound?: boolean, overlayFailed?: boolean) => void
 
   constructor(bridge: NativeBridge, changed: NativeSurface["changed"], host?: NativeCursorHost) {
     this.bridge = bridge
@@ -156,8 +172,9 @@ export class NativeSurface {
     return false
   }
 
-  place(binding: NativeBinding, box: PictureRect, dpi: number, force = false) {
-    const signature = [box.x, box.y, box.width, box.height, dpi].join(",")
+  place(binding: NativeBinding, box: SurfaceRect, dpi: number, force = false) {
+    const hole = box.overlayRect
+    const signature = [box.x, box.y, box.width, box.height, dpi, hole?.x, hole?.y, hole?.width, hole?.height].join(",")
     if (!force && this.desired === binding && signature === this.signature) return this.operation
     if (this.desired && this.desired !== binding) void this.detach()
     // Geometry is not a new stream. Rust may reuse the texture without
@@ -192,7 +209,7 @@ export class NativeSurface {
           this.attached = false
           if (revision !== this.revision) return
           this.transitioning = false
-          this.changed("failed", wasBound)
+          this.changed("failed", wasBound, !!box.overlayRect)
         }
       } else if (this.transitioning) {
         this.transitioning = false

@@ -54,6 +54,57 @@ func mappingOpenIRP(serial uint32, path string) mappingIRP {
 	return mappingIRP{serial: serial, body: b, until: time.Now().Add(10 * time.Second)}
 }
 
+func TestMappingExplorerReadOnly(t *testing.T) {
+	m := newMapping(testGrant())
+	le := binary.LittleEndian
+	for _, path := range []string{"", "\\", "\\sub\\"} {
+		q := mappingOpenIRP(1, path)
+		le.PutUint64(q.body[4:], ^uint64(0))
+		le.PutUint32(q.body[24:], 0x4021)
+		task, p, status := m.translate(q)
+		if status != 0 || task.kind != "directory" || p["readable"] != true ||
+			len(p["components"].([]string)) != strings.Count(path, "sub") {
+			t.Fatal("directory open", path)
+		}
+		for _, bad := range [][2]uint32{{0, 0x100003}, {20, 3}, {24, 0x5021}, {24, 0x204021}} {
+			b := bytes.Clone(q.body)
+			le.PutUint32(b[bad[0]:], bad[1])
+			invalid := q
+			invalid.body = b
+			if _, _, status := m.translate(invalid); status != ntDenied {
+				t.Fatal("privileged open", bad)
+			}
+		}
+	}
+	for _, path := range []string{"\\\\", "\\sub\\\\", "\\..\\", "\\\\host\\share\\"} {
+		q := mappingOpenIRP(1, path)
+		le.PutUint32(q.body[24:], 0x4021)
+		if _, _, status := m.translate(q); status != ntDenied {
+			t.Fatal("ambiguous path", path)
+		}
+	}
+	m.handles[1] = mappingHandle{readable: true, path: []string{"sub"}, meta: mappingMeta{directory: true}}
+	q := mappingIRP{major: mapDirectory, minor: 1, file: 1, serial: 2}
+	q.body = append(make([]byte, 32), mappingWide("\\sub\\*\x00")...)
+	le.PutUint32(q.body, 3)
+	q.body[4] = 1
+	le.PutUint32(q.body[5:], uint32(len(q.body)-32))
+	if task, _, status := m.translate(q); status != 0 || task.pattern != "*" {
+		t.Fatal("subdirectory enumeration")
+	}
+	q.minor, q.body = 2, make([]byte, 32)
+	if task, _, status := m.translate(q); task != nil || status != 0xc00000bb {
+		t.Fatal("notification is unsupported, directory access remains valid")
+	}
+	open := mappingOpenIRP(3, "\\sub\\a.txt")
+	le.PutUint32(open.body[24:], 0x60)
+	le.PutUint64(open.body[4:], ^uint64(0))
+	task, _, status := m.translate(open)
+	if status != 0 || task.kind != "file" || !task.opened.readable {
+		t.Fatal("existing file")
+	}
+}
+
 func TestMappingRejectsMutationsAndAmbiguousNames(t *testing.T) {
 	m := newMapping(testGrant())
 	for _, path := range []string{"C:\\a", "\\\\machine\\dir", "\\\\?\\C:\\a", "\\??\\x", "\\x\\..\\a", ".", "\\..", "a\\\\b", "/x", "x/y", "a:b", "x. ", "x.", "nul.txt", "COM1", "a\x00b", "a.lnk", "x.desktop", strings.Repeat("x\\", 32) + "x"} {
@@ -220,7 +271,7 @@ func TestMappingDirectoryFileVolumeReadAndClose(t *testing.T) {
 	}
 	q.serial++
 	q.major = mapRead
-	le.PutUint32(q.body, 8)
+	le.PutUint32(q.body, mappingMaxRead+1)
 	le.PutUint64(q.body[4:], 1)
 	req = taskPacket(t, m, d, q)
 	if req["offset"] != float64(1) || req["length"] != float64(2) {
@@ -317,6 +368,7 @@ func TestMappingStrictResultsAndBounds(t *testing.T) {
 	if _, _, status := m.translate(q); status != ntLimit {
 		t.Fatal("budget")
 	}
+	m.handles[1] = mappingHandle{readable: true, meta: mappingMeta{size: mappingMaxRead + 1}}
 	binary.LittleEndian.PutUint32(q.body, mappingMaxRead+1)
 	if _, _, status := m.translate(q); status != ntDenied {
 		t.Fatal("oversize")

@@ -10,7 +10,7 @@ import { presentationStats, nativeReason, presentationRate, type ControlLink } f
 import { isTauri } from "@/utils/platform"
 import { canvasRenderer, parseFrame, type FrameCursor, type RdpRenderer } from "@/utils/rdpFrame"
 
-const props = defineProps<{ active: boolean; visible: boolean; dynamic: boolean; original: boolean; obstructed: boolean; panelOpen?: boolean; floatingTools?: boolean; relay: boolean; link: ControlLink; nativePaused?: boolean; pasteText?: boolean; remotePaste?: boolean | (() => boolean); congested?: () => boolean; boundaryEnabled?: boolean }>()
+const props = defineProps<{ active: boolean; visible: boolean; dynamic: boolean; original: boolean; obstructed: boolean; panelOpen?: boolean; freezeSize?: boolean; transientOverlay?: boolean; confirmingCopy?: boolean; overlayPanel?: HTMLElement; floatingTools?: boolean; relay: boolean; link: ControlLink; nativePaused?: boolean; deferPaste?: (resume: () => void, valid: () => boolean) => boolean; pasteText?: boolean; remotePaste?: boolean | (() => boolean); congested?: () => boolean; boundaryEnabled?: boolean }>()
 const emit = defineEmits<{
   send: [type: string, payload: object]
   synced: [ready: boolean]
@@ -18,7 +18,8 @@ const emit = defineEmits<{
   copying: []
   remoteMenu: []
   paste: [data: DataTransfer | null]
-  cancelClipboard: []
+  cancelClipboard: [target?: EventTarget | null]
+  pictureDrag: [active: boolean]
   boundary: [action: "enter" | "leave" | "cancel"]
   failed: [reason?: "detach"]
 }>()
@@ -27,7 +28,7 @@ const canvas = ref<HTMLDivElement>()
 const input = ref<HTMLTextAreaElement>()
 const viewport = ref<HTMLElement>()
 const width = ref(0), height = ref(0), vw = ref(0), vh = ref(0)
-const localIme = ref(true)
+const localIme = ref(false)
 const pageVisible = ref(!document.hidden)
 // A returning home tab can be hidden or have a zero-sized split. The
 // preview must still draw the full desktop into its own backing canvas.
@@ -69,9 +70,10 @@ function leavePicture() {
   pointerLayer?.leave()
   native.pointer?.leave()
 }
-function blurPicture() {
+function blurPicture(event?: Event) {
   if (props.boundaryEnabled) emit("boundary", "cancel")
-  emit("cancelClipboard")
+  if (event?.target === input.value && event?.type === "blur") emit("cancelClipboard", (event as FocusEvent).relatedTarget)
+  else emit("cancelClipboard")
   leavePicture()
   release()
 }
@@ -181,12 +183,21 @@ function resetIme() {
   if (resumeResize) scheduleResize()
 }
 let expectingPaste = false
+let pasteRevision = 0
+let deferredV = false
+function endBrowserPaste() {
+  expectingPaste = false
+  if (input.value) input.value.readOnly = !localIme.value
+}
 function release() {
   clickStart = undefined
-  expectingPaste = false
+  pasteRevision++
+  deferredV = false
+  endBrowserPaste()
   captured = undefined
   cancelMove()
   if (keys.size || buttons) send("releaseAll")
+  if (buttons) emit("pictureDrag", false)
   keys.clear()
   buttons = 0
   resetIme()
@@ -210,6 +221,7 @@ const reasons = ref<string[]>([])
 // Keep the binding object itself unproxied. NativeSurface compares its identity.
 const pane = shallowReactive({ binding: undefined as NativeBinding | undefined, disabled: false, covered: false, clipped: false, modal: false })
 let suspending = false
+let overlayFailed = false
 let disposed = false
 let target: HTMLCanvasElement | undefined
 let webIndex = 0, rebuilds = 0, layoutFrame = 0, nativeTimer = 0
@@ -240,6 +252,7 @@ const diagnostics = computed(() => {
     path: historical ? lastPath.value : ready.value ? backend.value : "",
     fps: historical ? lastRate.value : paused.value || !ready.value ? undefined : fps.value,
     historical, picture: pictureState.value,
+    overlayCanvas: !!pane.binding && pane.covered && ready.value && !native.active && !paused.value,
     clipped: !!pane.binding && !pane.disabled && !obscured.value && pane.clipped,
   }
 })
@@ -255,12 +268,14 @@ const statusText = computed(() => {
   ].join(" · ")
 })
 function resetRate() {
+  stats.interrupt()
   if (!obscured.value || rate.stale()) lastRate.value = undefined
   rate.reset()
   fps.value = undefined
 }
 function sampleRate() {
   if (!ready.value || paused.value || disposed) return
+  if (rate.stale()) stats.interrupt()
   fps.value = lastRate.value = rate.sample()
 }
 watch(() => !pageVisible.value || !props.visible ? "hidden" : props.obstructed || props.panelOpen || pane.modal ? "panel" :
@@ -298,7 +313,7 @@ const native: NativeSurface = new NativeSurface({
     const { invoke } = await import("@tauri-apps/api/core")
     return bounded(invoke<boolean>("rdp_native_detach", { ...binding }), 5000)
   },
-}, (mode, wasBound) => {
+}, (mode, wasBound, rejectedOverlay) => {
   if (disposed) return
   clearTimeout(nativeTimer)
   if (mode === "switch") {
@@ -313,9 +328,14 @@ const native: NativeSurface = new NativeSurface({
     return
   }
   if (mode === "failed") {
-    pane.disabled = true
-    pane.covered = false
-    reason(t("rdp.nativeFailed"))
+    if (rejectedOverlay) {
+      // Do not retry a rejected clip on every layout. Unclipped DX12 may still work.
+      overlayFallback()
+    } else {
+      pane.disabled = true
+      pane.covered = false
+      reason(t("rdp.nativeFailed"))
+    }
   }
   const firstCanvas = switchingFrame
   switchingFrame = undefined
@@ -384,7 +404,7 @@ function nativePresented(event: NativePresented, owner?: NativeBinding) {
     return
   }
   clearTimeout(nativeTimer)
-  stats.native(event.perf)
+  if (!paused.value) stats.native(event.perf)
   const path = nativeBackend(event.backend)
   const authorized = currentBinding(owner) && !props.nativePaused && !props.obstructed && !pane.covered
   // Deltas normally omit the version. They can maintain a negotiated path,
@@ -412,8 +432,22 @@ function resumePointer() {
       !cursor.synced || cursor.epoch !== offer.event.epoch) return
   native.pointer?.negotiate(offer.event.epoch, offer.event.cursorVersion)
 }
+function overlayFallback() {
+  overlayFailed = !!props.floatingTools
+  pane.covered = overlayFailed
+  reason(t("rdp.graphicsFallback_overlay"))
+  if (!overlayFailed) queueLayout()
+}
 function nativeFallback(detail?: unknown) {
   if (!native.reserved || disposed) return
+  if (detail === "overlay") {
+    // The WS notification and the IPC rejection refer to the same layout.
+    // A late notice must not retire a restored, unclipped surface.
+    if (!props.floatingTools || !props.overlayPanel || pane.disabled || overlayFailed) return
+    overlayFallback()
+    void native.detach()
+    return
+  }
   pane.disabled = true
   pane.covered = false
   const key = nativeReason(detail)
@@ -440,8 +474,8 @@ function place(force = false, settled = false): Promise<void> {
   if (modal && !pane.modal) blurPicture()
   pane.modal = modal
   if (modal) return native.detach()
-  // The native child sits above the DOM. Keep the Canvas path live behind the tools.
-  const rect = props.floatingTools ? null : nativeRect(canvas.value, viewport.value)
+  const tools = props.floatingTools && !overlayFailed ? props.overlayPanel : undefined
+  const rect = props.floatingTools && !tools ? null : nativeRect(canvas.value, viewport.value, tools)
   // Window resize can run before ResizeObserver and Vue's fit styles.
   // Never postpone a real overlay (null) or an original-size scroll.
   if (!settled && rect === undefined && !props.original && native.reserved) {
@@ -455,7 +489,7 @@ function place(force = false, settled = false): Promise<void> {
       })
     }
   }
-  if (rect === null && !pane.covered) emit("cancelClipboard")
+  if (rect === null && !pane.covered && !props.confirmingCopy) emit("cancelClipboard")
   if (pane.covered || rect === null) layoutPointer()
   if (resizeDeferred) scheduleResize()
   pane.clipped = rect === undefined
@@ -505,6 +539,14 @@ function retireNative() {
   discardRenderer()
 }
 function reset(w = 0, h = 0, fresh = false, binding?: NativeBinding, readOnly = false, initial = false) {
+  // Rust drops the surface on every resize, even for identical dimensions.
+  // Fence the old IPC lifetime without detaching an already retired binding.
+  const dropped = !!w && !fresh && !readOnly && native.reserved
+  if (dropped) {
+    clearTimeout(nativeTimer)
+    native.retire()
+    pane.binding = binding
+  }
   if (!w || fresh || readOnly) leavePicture()
   awaitingInitial = initial && !binding && !readOnly && !props.relay
   initialFrame = undefined
@@ -527,6 +569,7 @@ function reset(w = 0, h = 0, fresh = false, binding?: NativeBinding, readOnly = 
     webIndex = rebuilds = 0
     reasons.value = isTauri && w && !binding && !readOnly ? [t("rdp.canvasOnly")] : []
     pane.disabled = false
+    overlayFailed = false
   }
   if (!w || pane.binding?.viewId !== binding?.viewId || pane.binding?.sid !== binding?.sid ||
       pane.binding?.controlToken !== binding?.controlToken) {
@@ -538,8 +581,16 @@ function reset(w = 0, h = 0, fresh = false, binding?: NativeBinding, readOnly = 
   height.value = h
   failures = 0
   if (w) {
+    const stamp = revision
     void nextTick(() => {
-      void place()
+      if (disposed || stamp !== revision) return
+      const layout = place()
+      // A rejected layout owns its fallback in changed(). A clipped or
+      // covered view can skip layout entirely and still needs a full frame.
+      if (dropped) void layout.then(() => {
+        if (stamp === revision && shown.value && !disposed && !props.relay &&
+            !native.reserved && !drawing && !ready.value) refresh()
+      })
       if (native.active && !ready.value) awaitNativeFrame()
     })
     scheduleResize()
@@ -550,8 +601,8 @@ function presented(epoch: number, seq: number) {
   cursor = { epoch, seq, synced: true }
   receivedFrame.value = true
   if (!paused.value) {
+    if (lastPath.value !== backend.value || rate.stale()) resetRate()
     stats.presented(native.active ? "native" : "canvas")
-    if (lastPath.value !== backend.value) resetRate()
     lastPath.value = backend.value
     fps.value = lastRate.value = rate.frame()
   }
@@ -640,6 +691,7 @@ async function accept(data: ArrayBuffer, start = performance.now()) {
     if (!renderer) await initialize(current)
     if (!current()) return
     if (!renderer || !target) { emit("failed"); return }
+    const drawStart = performance.now()
     try {
       await bounded(renderer.render(frame, current), 10000)
     } catch {
@@ -660,7 +712,11 @@ async function accept(data: ArrayBuffer, start = performance.now()) {
     if (canvas.value!.firstChild !== target) canvas.value!.replaceChildren(target)
     backend.value = renderer.name
     drawing = false
-    stats.canvas(performance.now() - start)
+    if (!paused.value) {
+      const end = performance.now()
+      stats.canvasDraw(end - drawStart)
+      stats.canvas(end - start)
+    }
     send("ack", { seq: frame.seq })
     presented(frame.epoch, frame.seq)
   } catch {
@@ -675,14 +731,14 @@ function viewportTarget() { return Math.round(vw.value) + "x" + Math.round(vh.va
 function scheduleResize() {
   clearTimeout(resizeTimer)
   resizeDeferred = false
-  if (props.floatingTools) {
+  if (props.floatingTools || props.freezeSize) {
     lastRequestedSize = viewportTarget()
     return
   }
   if (!props.dynamic) lastRequestedSize = ""
   if (preview.value || !props.dynamic || !shown.value || !ready.value) return
   resizeTimer = window.setTimeout(() => {
-    if (!ready.value || props.relay || props.floatingTools) return
+    if (!ready.value || props.relay || props.floatingTools || props.freezeSize) return
     // A remote resize resets the keyboard. Leave the preedit intact.
     if (ime.composing || props.obstructed || props.panelOpen || pane.modal) { resizeDeferred = true; return }
     const w = Math.round(vw.value), h = Math.round(vh.value)
@@ -720,6 +776,16 @@ watch(() => [props.relay, props.obstructed, props.panelOpen], () => {
     void native.detach()
   } else queueLayout()
 }, { flush: "sync" })
+watch(() => props.freezeSize, () => {
+  clearTimeout(resizeTimer)
+  resizeDeferred = false
+  lastRequestedSize = viewportTarget()
+}, { flush: "sync" })
+watch(() => props.transientOverlay, () => {
+  // Recheck the actual floating controls after Vue commits the sibling DOM.
+  // A button in the letterbox needs no native surface change.
+  void nextTick(() => place())
+}, { flush: "post" })
 watch(() => props.floatingTools, open => {
   // Switching renderers produces a fresh full frame, not a viewport resize.
   clearTimeout(resizeTimer)
@@ -727,9 +793,22 @@ watch(() => props.floatingTools, open => {
   lastRequestedSize = viewportTarget()
   if (open) {
     blurPicture()
-    void place()
-  } else queueLayout()
+    // v-show patches the sibling after the screen props. Measure only after that patch.
+    if (props.overlayPanel) void nextTick(() => place())
+    else void place()
+  } else {
+    overlayFailed = false
+    queueLayout()
+  }
 }, { flush: "sync" })
+watch(() => props.overlayPanel, (panel, _, cleanup) => {
+  if (panel) {
+    const geometry = new ResizeObserver(queueLayout)
+    geometry.observe(panel)
+    cleanup(() => geometry.disconnect())
+  }
+  queueLayout()
+}, { flush: "post", immediate: true })
 watch(style, () => { queueLayout(); layoutPointer() }, { flush: "post" })
 // Negotiation may finish while the viewport is already visible.
 watch(() => props.dynamic, scheduleResize)
@@ -807,7 +886,8 @@ onMounted(() => {
     sampleRate()
     // Some native window transitions produce neither a DOM mutation nor
     // transitionend. Recheck covered panes only, never request a frame here.
-    if ((pane.covered || pane.modal) && shown.value && !props.obstructed && !props.panelOpen && !props.floatingTools) queueLayout()
+    if ((pane.covered || pane.modal) && shown.value && !props.obstructed && !props.panelOpen &&
+        (!props.floatingTools || (props.overlayPanel && !overlayFailed))) queueLayout()
   }, 1000)
 })
 onBeforeUnmount(() => {
@@ -890,6 +970,7 @@ function pointer(e: PointerEvent | WheelEvent) {
     if (props.boundaryEnabled && buttons && !next && document.elementFromPoint(e.clientX, e.clientY) !== canvas.value)
       emit("boundary", "cancel")
     if (buttons !== next) {
+      pasteRevision++
       emit("cancelClipboard")
       const changed = buttons ^ next
       if (e.isTrusted && (changed & next & 2)) emit("remoteMenu")
@@ -899,6 +980,7 @@ function pointer(e: PointerEvent | WheelEvent) {
             send("mouse", { ...point, flags: flag | (down ? 0x8000 : 0) }, start, e.isTrusted)
         }
       }
+      if (!!buttons !== !!next) emit("pictureDrag", !!next)
       buttons = next
       if (!next) captured = undefined
       return
@@ -926,25 +1008,51 @@ function remotePasteActive() {
 function key(e: KeyboardEvent) {
   if (!enabled() || document.activeElement !== input.value) return
   const down = e.type === "keydown"
+  if (e.code === "KeyV" && deferredV) {
+    if (!down) deferredV = false
+    e.preventDefault()
+    return
+  }
   if (!down && e.code === "KeyV" && expectingPaste) {
-    expectingPaste = false
+    endBrowserPaste()
     emit("paste", null)
     e.preventDefault()
     return
   }
-  if (down && !e.isComposing && e.keyCode !== 229) {
+  if (down && (!localIme.value || (!e.isComposing && e.keyCode !== 229))) {
     ime.nextEdit()
     const ctrl = e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey
+    const revision = ++pasteRevision
+    if (ctrl && e.code === "KeyV" && e.isTrusted && !e.repeat && props.deferPaste?.(() => {
+      if (revision !== pasteRevision || !pasteFocused() || buttons ||
+          [...keys].some(code => code !== "ControlLeft" && code !== "ControlRight")) return
+      pasteRevision++
+      const held = keys.size > 0
+      if (!held) send("key", scan("ControlLeft", true))
+      send("key", scan("KeyV", true))
+      send("key", scan("KeyV", false))
+      if (!held) send("key", scan("ControlLeft", false))
+    }, () => revision === pasteRevision && !buttons &&
+        [...keys].every(code => code === "ControlLeft" || code === "ControlRight"))) {
+      endBrowserPaste()
+      emit("cancelClipboard")
+      deferredV = true
+      e.preventDefault()
+      return
+    }
     if (ctrl && e.code === "KeyV" && props.pasteText && !remotePasteActive() && !props.nativePaused && e.isTrusted) {
       // The browser provides a fresh snapshot synchronously in a trusted paste
       // event. Never race a CLIPRDR format announcement with a raw remote V.
       expectingPaste = true
+      // Allow only this trusted browser paste through the remote-mode read-only field.
+      if (input.value) input.value.readOnly = false
       return
     }
     if (ctrl && ["KeyC", "KeyX", "Insert"].includes(e.code) && e.isTrusted && !e.repeat) emit("copying")
     else if (e.isTrusted && !e.repeat && (e.code === "ContextMenu" || (e.shiftKey && e.code === "F10")))
       emit("remoteMenu")
-    else if (!e.repeat && !e.code.startsWith("Control")) emit("cancelClipboard")
+    else if (!e.repeat && !e.code.startsWith("Control") && !(props.confirmingCopy && e.code.startsWith("Alt")))
+      emit("cancelClipboard")
   }
   if (localIme.value && down && (e.isComposing || e.keyCode === 229 ||
     (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key.length === 1 || e.key === "Dead" || e.key === "Shift")))) return
@@ -956,8 +1064,10 @@ function key(e: KeyboardEvent) {
   send("key", payload, e.timeStamp || performance.now(), e.isTrusted)
 }
 function paste(event: ClipboardEvent) {
+  const requested = expectingPaste
+  endBrowserPaste()
+  if (deferredV || (!localIme.value && !requested)) return
   if (event.isTrusted && props.pasteText && !remotePasteActive() && !props.nativePaused && enabled() && document.activeElement === input.value) {
-    expectingPaste = false
     if (latestMove) flushMove()
     emit("paste", event.clipboardData)
   }
@@ -975,7 +1085,12 @@ function pasteFocused() {
   return !disposed && !props.nativePaused && enabled() && !!input.value && document.activeElement === input.value &&
     !!canvas.value && !!viewport.value && !modalOpen()
 }
-function toggleIme() { release(); localIme.value = !localIme.value }
+function toggleIme() {
+  release()
+  emit("cancelClipboard")
+  localIme.value = !localIme.value
+  if (input.value) input.value.readOnly = !localIme.value
+}
 function finishComposition(e: CompositionEvent) {
   ime.end(e.data)
   if (input.value) input.value.value = ""
@@ -1010,6 +1125,7 @@ defineExpose({ snapshot, statusText, combo, releaseKeys, localIme, toggleIme, fo
     </div>
     <textarea
         ref="input" class="keyboard" :aria-label="t('rdp.title')" spellcheck="false"
+        :readonly="!localIme" :inputmode="localIme ? 'text' : 'none'"
         autocomplete="off" autocorrect="off" autocapitalize="off" @keydown.stop="key" @keyup.stop="key"
         @compositionstart="ime.start()" @compositionend="finishComposition"
         @paste.prevent.stop="paste" @input="commit" @blur="blurPicture" />

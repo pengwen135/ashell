@@ -19,6 +19,33 @@ spec.loader.exec_module(portable)
 
 
 class WindowsPortable(unittest.TestCase):
+    def test_graphics_sdk_rejects_unpatched_core_and_private_media_dll(self):
+        validate = portable.stage["windows_graphics_runtime"]
+        client = b"rdpgfx\0Microsoft::Windows::RDS::Graphics\0rdpgfx_stats_decoder_backend\0"
+        gdi = b"gdi_graphics_pipeline_init\0gdi_graphics_pipeline_uninit\0"
+        patched = gdi + (b"ashell_gfx_probe\0D3D11CreateDevice\0MFCreateDXGIDeviceManager\0"
+                         b"MediaFoundation-D3D11\0")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            core = folder / "libfreerdp3.dll"
+            core.write_bytes(gdi)
+            with self.assertRaisesRegex(SystemExit, "missing patched Windows x64 AVC decoder"):
+                validate(folder, client)
+            core.write_bytes(patched)
+            with self.assertRaisesRegex(SystemExit, "missing RDPGFX recovery query"):
+                validate(folder, client)
+            patched += b"ashell_gfx_recovered\0"
+            core.write_bytes(patched)
+            with self.assertRaisesRegex(SystemExit, "missing RDPGFX damage generation query"):
+                validate(folder, client)
+            core.write_bytes(patched + b"ashell_gfx_damage_generation\0")
+            validate(folder, client)
+            with self.assertRaisesRegex(SystemExit, "missing built-in RDPGFX client"):
+                validate(folder, b"")
+            (folder / "mfplat.dll").touch()
+            with self.assertRaisesRegex(SystemExit, "unexpected private system graphics or media DLL"):
+                validate(folder, client)
+
     def test_closed_listener_only_accepts_connection_failure(self):
         def event(kind, **payload):
             body = json.dumps(dict(type=kind, payload=payload)).encode()

@@ -46,6 +46,8 @@ export interface FileClipboardBridge {
 interface Offer { offerId: string; count: number; bytesTotal: number; names: string[] }
 type End = "changed" | "expired" | "canceled" | "failed"
 export interface FileClipboardState {
+  // Local-only provenance. Never accept a sequence from the offer or commit response.
+  localSequence?: number
   stage: "idle" | "preparing" | "empty" | "review" | "committing" | "offered" | "clipboardReady" |
     "canceling" | "check" | End
   direction?: FileDirection
@@ -101,6 +103,7 @@ export async function clipboardBoundary(binding: FileBinding, action: BoundaryAc
 export function createFileClipboard(access: (direction: FileDirection) => FileBinding | undefined,
   render: (snapshot: FileClipboardState) => void, bridge?: FileClipboardBridge) {
   let state: FileClipboardState = { stage: "idle" }
+  let retiredCommit: FileClipboardState | undefined
   let owner: FileBinding | undefined
   // Only reviews have an automatic release. Keep its exact binding and ID
   // separate from the mutable presentation metadata and the next controller.
@@ -138,7 +141,8 @@ export function createFileClipboard(access: (direction: FileDirection) => FileBi
       if (focused) dialog.wake?.()
     } else if (!focused) leave()
   }
-  function publish(next: FileClipboardState) {
+  function publish(next: FileClipboardState, retired?: FileClipboardState) {
+    retiredCommit = retired
     clearDialog()
     state = next
     if (!next.offer && next.stage !== "preparing") owner = undefined
@@ -152,7 +156,9 @@ export function createFileClipboard(access: (direction: FileDirection) => FileBi
   }
   function leave() {
     if (state.stage === "preparing" || state.stage === "review") reset()
-    else if (state.stage === "committing" || state.stage === "canceling") publish({ ...state, stage: "check" })
+    else if (state.stage === "committing" || state.stage === "canceling") {
+      publish({ ...state, stage: "check" }, state.stage === "committing" ? state : undefined)
+    }
     // A published offer must survive the switch to the system file manager.
   }
   function current(request: FileClipboardState) {
@@ -192,7 +198,7 @@ export function createFileClipboard(access: (direction: FileDirection) => FileBi
       if (dialog?.request === request) clearDialog()
     }
   }
-  async function prepare(direction: FileDirection, localSequence?: number) {
+  async function prepare(direction: FileDirection, localSequence?: number, receiptCurrent?: () => boolean) {
     if (localSequence !== undefined && !clipboardSequence(localSequence)) return
     const replace = localSequence !== undefined && (state.stage === "offered" || state.stage === "clipboardReady")
     if (!fileDirections.includes(direction) || (state.offer && state.stage !== "review" && !replace) || state.stage === "preparing") return
@@ -230,22 +236,26 @@ export function createFileClipboard(access: (direction: FileDirection) => FileBi
         remember(offerId)
         if (!active) return discard(host, captured, offerId)
         reviewRelease = () => discard(host, captured, offerId)
-        publish({ stage: "review", direction, offer })
+        publish({ stage: "review", direction, offer, ...(localSequence === undefined ? {} : { localSequence }) })
         if (localSequence !== undefined) automaticReview = state
       })
-      if (automaticReview) await commit(automaticReview)
+      if (automaticReview) await commit(automaticReview, false, receiptCurrent)
     } catch { if (current(request)) publish({ stage: "check" }) }
   }
-  async function commit(review: FileClipboardState, nativeConfirmation = false) {
+  async function commit(review: FileClipboardState, nativeConfirmation = false, receiptCurrent?: () => boolean) {
     const { direction, offer } = review
     if (!offer || review.stage !== "review" || !current(review)) return
-    const request: FileClipboardState = { stage: "committing", direction, offer }
+    const request: FileClipboardState = { ...review, stage: "committing", direction, offer }
     const nativeCopy = direction === "fromRemote" && nativeConfirmation === true
     const deadline = nativeCopy ? performance.now() + 30000 : undefined
     publish(request)
     try {
       const value = await invoke(request, "rdp_file_clipboard_commit", { offerId: offer.offerId, direction }, undefined, deadline)
-      if (!current(request) || (deadline !== undefined && performance.now() >= deadline)) throw Error("check")
+      // A focus change may have retired the UI after dispatch. Only reconcile the
+      // exact original offer, never start or repeat a command in the background.
+      const retired = retiredCommit === request && state.stage === "check" && state.offer === offer && state.direction === direction
+      if (!(current(request) || (retired && receiptCurrent?.())) ||
+          (deadline !== undefined && performance.now() >= deadline)) throw Error("check")
       const stage = direction === "toRemote" ? "offered" : "clipboardReady"
       if (!exact(value, ["offerId","direction","status"]) || value.offerId !== offer.offerId ||
           value.direction !== direction || value.status !== stage) throw Error("check")

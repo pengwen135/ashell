@@ -1,8 +1,14 @@
 #ifndef ASHELL_FILE_CLIPBOARD_H
 #define ASHELL_FILE_CLIPBOARD_H
 
-/* All accesses under ash_session.lock. There is exactly one outstanding
- * content request. The SDK owns its buffers only for the callback. */
+/* One private read at a time. Queue only scalar peer requests under
+ * ash_session.lock, never pointers into the SDK's callback buffers. */
+enum { ASH_READ_QUEUE = 8 };
+typedef struct {
+    UINT32 stream, index, offset, length;
+    int event;
+    UINT64 expires;
+} ash_peer_read;
 typedef struct {
     BOOL to, from, caps, streams, locks, ready, failed, transport;
     BOOL published, described, descriptor_wait, discard, renew;
@@ -15,6 +21,9 @@ typedef struct {
     pcCliprdrClientFormatListResponse ack;
     void (*changed)(uintptr_t, uint32_t);
     ash_file_snapshot mail;
+    ash_peer_read reads[ASH_READ_QUEUE];
+    UINT32 queued;
+    UINT64 read_until;
     BYTE* bytes;
 } ash_files;
 

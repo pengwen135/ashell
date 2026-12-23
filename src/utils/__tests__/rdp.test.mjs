@@ -104,6 +104,11 @@ function packet(words) {
 }
 const full = [1,3,10,0,1,1,...rgba]
 const delta = [1,3,11,10,0,1,1,0,1,1,0,4,0xffffffff]
+test("single rectangle keyframes reuse the payload but must cover the full desktop",()=>{
+  const data=packet(full)
+  assert.equal(parseFrame(data,2,1,empty).parts[0].bytes.buffer,data)
+  assert.throws(()=>parseFrame(data,2,2,empty),/incomplete/)
+})
 test("complete keyframe required before the correct delta", () => {
   const frame = parseFrame(packet(full),2,1,empty)
   assert.equal(frame.parts[0].bytes[0],255)

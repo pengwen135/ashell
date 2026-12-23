@@ -246,8 +246,35 @@ func TestFileClipboardToRemote(t *testing.T) {
 		t.Fatal("range")
 	}
 	m.event = needRange
+	m.offset = 0
+	m.length = ^uint32(0)
+	f.pump(m, now)
+	p = clipPop(t, f, "Read")
+	if p.body["requestId"] != uint32(2) || p.body["length"] != uint32(3) {
+		t.Fatal("peer capacity must be clipped to the actual file")
+	}
+	data = clipCmd("Data", "")
+	data.request, data.length, data.data = 2, 3, []byte("abc")
+	f.enqueue(data)
+	f.pump(m, now)
+	if string(m.reply) != "abc" {
+		t.Fatal("small file contents")
+	}
+	m.event = needRange
+	m.offset = 3
+	f.pump(m, now)
+	if len(m.reply) != 0 || f.offer == nil || len(f.out) != 0 {
+		t.Fatal("EOF should succeed without a private read")
+	}
+	m.event, m.offset, m.length = needRange, 0, 0
+	f.pump(m, now)
+	if len(m.reply) != 0 || f.offer == nil || len(f.out) != 0 {
+		t.Fatal("zero-byte stream read")
+	}
+	m.event = needRange
 	m.index = 1
 	m.offset = 0
+	m.length = fileChunk
 	f.pump(m, now)
 	if len(m.reply) != 0 || len(f.out) != 0 {
 		t.Fatal("empty file read")
@@ -257,6 +284,56 @@ func TestFileClipboardToRemote(t *testing.T) {
 	f.pump(m, now)
 	if clipPop(t, f, "Ended").body["reason"] != "failed" || f.offer != nil {
 		t.Fatal("past EOF")
+	}
+}
+
+func TestFileClipboardRangeBlocks(t *testing.T) {
+	for _, cancel := range []bool{false, true} {
+		f, m, now := clipFixture()
+		c := clipCmd("Prepare", toRemote)
+		c.items[0].Size = fileChunk + 3
+		f.enqueue(c)
+		f.pump(m, now)
+		clipPop(t, f, "State")
+		clipPop(t, f, "Prepared")
+		f.enqueue(clipCmd("Commit", toRemote))
+		f.pump(m, now)
+		m.published, m.event, m.length = true, needRange, 1<<20
+		f.pump(m, now)
+		clipPop(t, f, "Offered")
+		first := clipPop(t, f, "Read")
+		if first.body["length"] != uint32(fileChunk) || first.body["requestId"] != uint32(1) {
+			t.Fatal("first block")
+		}
+		deadline := f.offer.deadline
+		data := clipCmd("Data", "")
+		data.request, data.length, data.data = 1, fileChunk, bytes.Repeat([]byte{7}, fileChunk)
+		f.enqueue(data)
+		f.pump(m, now.Add(time.Second))
+		second := clipPop(t, f, "Read")
+		if second.body["offset"] != uint32(fileChunk) || second.body["length"] != uint32(3) ||
+			second.body["requestId"] != uint32(2) || f.offer.deadline != deadline || len(m.reply) != 0 {
+			t.Fatal("partial response or wrong continuation")
+		}
+		buffer := f.offer.response
+		data = clipCmd("Data", "")
+		data.request, data.offset, data.length, data.data = 2, fileChunk, 3, []byte("end")
+		f.enqueue(data)
+		if cancel {
+			f.enqueue(clipCmd("Cancel", ""))
+		}
+		f.pump(m, now.Add(2*time.Second))
+		if !bytes.Equal(buffer, make([]byte, fileChunk)) {
+			t.Fatal("retained file data")
+		}
+		if cancel {
+			if f.offer != nil || len(m.reply) != 0 {
+				t.Fatal("canceled response")
+			}
+		} else if !bytes.Equal(m.reply, append(bytes.Repeat([]byte{7}, fileChunk), "end"...)) ||
+			f.offer.traffic != fileChunk+3 || f.offer.calls != 2 {
+			t.Fatal("assembled response or accounting")
+		}
 	}
 }
 

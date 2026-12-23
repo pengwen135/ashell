@@ -21,7 +21,7 @@ const ash_cursor* ash_cursor_get(ash_session* s);
 ash_session* ash_new(uintptr_t token, const char* home, const char* config, const char* licenses);
 int ash_configure(ash_session* s, const char* host, int port, const char* user,
                   const char* domain, const char* password, int width, int height,
-                  const char* drive, int to_remote, int from_remote, int file_to, int file_from);
+                  const char* drive, int to_remote, int from_remote, int file_to, int file_from, int disable_avc);
 int ash_connect(ash_session* s);
 void ash_audio_enable(ash_session* s);
 int ash_audio_update(ash_session* s, int volume);
@@ -30,7 +30,18 @@ int ash_drive_warning(ash_session* s);
 void ash_drive_file_limit(ash_session* s, uint32_t limit);
 void ash_drive_mode(ash_session* s, uint32_t mode);
 void ash_wake(ash_session* s);
-int ash_poll(ash_session* s);
+int ash_poll(ash_session* s, uint32_t wait_ms);
+typedef struct {
+    uint32_t probe, caps, codec, decoder, pictures, measured, rtt, bandwidth, failed;
+    uint64_t adapter;
+    uint32_t subresource, recovery;
+} ash_graphics;
+ash_graphics ash_graphics_snapshot(ash_session* s);
+ash_graphics ash_gfx_checkpoint(ash_session* s);
+enum { ASH_GFX_NORMAL, ASH_GFX_FAILED, ASH_GFX_SYNC, ASH_GFX_FATAL };
+typedef struct { uint32_t x, y, w, h; } ash_blit;
+int ash_gfx_recover(ash_session* s, int width, int height, ash_blit* copied, uint32_t capacity);
+int ash_gfx_resume(ash_session* s);
 enum { ASH_UNKNOWN, ASH_NEGOTIATING, ASH_ALLOWED, ASH_DENIED };
 typedef struct { int drive, clip, display; } ash_capabilities;
 ash_capabilities ash_snapshot(ash_session* s);

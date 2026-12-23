@@ -13,6 +13,7 @@ png = "0.18"
 naga = { version = "24", features = ["wgsl-in"] }
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "=0.58.0", features = ["Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common", "Win32_Foundation", "Win32_Security"] }
 log = "0.4"
 wgpu = { version = "=24.0.5", default-features = false, features = ["dx12", "wgsl"] }
 

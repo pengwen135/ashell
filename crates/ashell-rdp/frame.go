@@ -11,6 +11,8 @@ import (
 const tile = 128
 
 type desktop struct {
+	recovery                      repaintGuard
+	pace                          pacing
 	shared                        *surface
 	pipeline                      bool
 	ahead                         uint32
@@ -32,12 +34,16 @@ func (d *desktop) reset(w, h int) bool {
 	d.w, d.h, d.cols = w, h, (w+tile-1)/tile
 	d.dirty = make([]bool, d.cols*((h+tile-1)/tile))
 	d.valid = false
+	if d.recovery.seen != nil {
+		d.recovery.begin(w, h)
+	}
 	d.refresh()
 	return true
 }
 func (d *desktop) refresh() {
 	// seq stays globally unique because the parent ACK has no epoch field.
 	d.epoch++
+	d.pace.next, d.pace.last, d.pace.previous = time.Time{}, time.Time{}, time.Time{}
 	d.base, d.pending, d.ahead = 0, 0, 0
 	d.painted = d.valid
 	d.hasPaint = false
@@ -51,6 +57,11 @@ func (d *desktop) refresh() {
 // Count additional EndPaint batches folded into the same capture, not
 // individual rectangles. Preserve the session counter across a rebase.
 func (d *desktop) paint(x, y, w, h int, first bool) {
+	if d.recovery.active() {
+		// EndPaint may already be coalesced by the SDK. Only a verified
+		// whole-surface blit can count toward recovery.
+		return
+	}
 	if first && d.hasPaint && d.merged < (1<<53)-1 {
 		d.merged++
 	}
@@ -101,13 +112,13 @@ func (d *desktop) capture(src []byte, stride int) (*batch, error) {
 
 // A second publication needs both a free slot and negotiated staging.
 func (d *desktop) canCapture() bool {
-	if !d.painted || d.paused || d.ahead != 0 {
+	if d.recovery.active() || !d.painted || d.paused || d.ahead != 0 {
 		return false
 	}
 	if d.shared == nil {
 		return d.pending == 0
 	}
-	return d.shared.seq == 0 && (d.pending == 0 || d.pipeline)
+	return d.shared.seq == 0 && (d.pending == 0 || (d.pipeline && d.shared.texture == nil))
 }
 
 // Copy directly to the leased slot or independent pipe encoder tiles.
@@ -141,6 +152,15 @@ func (d *desktop) captureInto(src []byte, stride int, dst []byte) (*batch, error
 					n++
 					w += min(tile, d.w-x-w)
 				}
+			}
+			if d.shared != nil && d.shared.texture != nil {
+				// UpdateSubresource consumes the GDI rows before the next poll.
+				// The desktop shader forces alpha to 1 for RGBX.
+				b.parts = append(b.parts, part{x: x, y: y, w: w, h: h})
+				if d.full {
+					break
+				}
+				continue
 			}
 			size := w * h * 4
 			if size > len(dst)-used {

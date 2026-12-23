@@ -38,6 +38,9 @@ type command struct {
 	queued                               time.Time
 	move                                 *pointerMove // internal queue cell, never read from the wire
 	ID, Handle                           uint64
+	Resource, Fence, Luid                uint64
+	Generation                           uint32
+	Format                               string
 	Epoch, Slot                          uint32
 	Type                                 string
 	Accept, Remember, Down, Extended     bool
@@ -208,8 +211,11 @@ func parseCommand(data []byte) (command, error) {
 		return c, e
 	case "certificateDecision":
 		keys = map[string]any{"accept": &c.Accept, "remember": &c.Remember}
-	case "sharedBind":
+	case "sharedBind", "textureBind":
 		keys = map[string]any{"id": &c.ID, "width": &c.Width, "height": &c.Height, "epoch": &c.Epoch}
+		if typ == "textureBind" {
+			keys["resource"], keys["fence"], keys["luid"], keys["generation"], keys["format"] = &c.Resource, &c.Fence, &c.Luid, &c.Generation, &c.Format
+		}
 		if !unixFrames {
 			keys["handle"] = &c.Handle
 		}
@@ -230,6 +236,8 @@ func parseCommand(data []byte) (command, error) {
 		keys = map[string]any{"scanCode": &c.ScanCode, "extended": &c.Extended, "down": &c.Down}
 	case "textPaste":
 		keys = map[string]any{"id": &c.ID, "text": &c.Text}
+	case "frameMode":
+		keys = map[string]any{"mode": &c.Text}
 	case "audioVolume":
 		keys = map[string]any{"volume": &c.Volume}
 	case "textPasteCommit", "textReset":
@@ -245,11 +253,20 @@ func parseCommand(data []byte) (command, error) {
 		return c, invalid
 	}
 	switch typ {
+	case "frameMode":
+		if !validMode(c.Text) {
+			return c, invalid
+		}
 	case "audioVolume":
 		if c.Volume < 0 || c.Volume > 100 {
 			return c, invalid
 		}
-	case "sharedBind":
+	case "sharedBind", "textureBind":
+		if typ == "textureBind" && (!sharedSupported || c.Generation != c.Epoch || c.Format != "rgba8" || c.Luid == 0 ||
+			c.Resource == 0 || c.Resource > 0xffffffff || c.Resource&3 != 0 || c.Fence == 0 || c.Fence > 0xffffffff || c.Fence&3 != 0 ||
+			c.Handle == c.Resource || c.Handle == c.Fence || c.Resource == c.Fence) {
+			return command{}, invalid
+		}
 		if c.ID == 0 || c.Epoch == 0 || !dimensions(c.Width, c.Height) ||
 			(!unixFrames && (!sharedSupported || c.Handle == 0 || c.Handle > 0xffffffff || c.Handle&3 != 0)) {
 			return command{}, invalid

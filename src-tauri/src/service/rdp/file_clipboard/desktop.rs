@@ -249,7 +249,7 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Phase {
     Selecting,
     Preparing,
@@ -274,6 +274,16 @@ pub(super) struct Active {
 }
 
 impl Active {
+    pub(super) fn trace_failure(&self, cancel: bool) {
+        log::trace!(
+            "RDP file clipboard failed phase={:?} outbound={} awaiting_block={} cancel={}",
+            self.phase,
+            self.direction == Direction::ToRemote,
+            self.reading.is_some(),
+            cancel
+        );
+    }
+
     pub(super) fn dispatched(&mut self, packet: &Value) {
         match packet["type"].as_str() {
             Some("fileClipboardPrepare") => self.phase = Phase::Preparing,

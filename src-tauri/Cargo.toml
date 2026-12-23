@@ -1,6 +1,6 @@
 [package]
 name = "ashell"
-version = "0.13.0"
+version = "0.14.0"
 description = "A modern cross-platform terminal / SSH client built with Tauri 2 + Vue 3"
 authors = ["vcqr"]
 license = "MIT"
@@ -217,7 +217,7 @@ windows-sys = { version = "0.61", features = ["Win32_System_Memory", "Win32_Secu
 # tauri/wry 升级时必须同步改这里（此前 0.38/0.61 配 tauri 2.11.5，tauri 升到 2.12 后即编译失败）。
 # 仅桌面目标使用（lib.rs disable_browser_accelerators），随 desktop feature 开关
 windows = { version = "0.62", optional = true, features = [
-    "Win32_Graphics_DirectComposition", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_DirectComposition", "Win32_Graphics_Direct2D_Common", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging",
     "Win32_System_Com",
     "Win32_System_DataExchange", "Win32_System_Memory",
     "Win32_System_Ole", "Win32_UI_Shell",

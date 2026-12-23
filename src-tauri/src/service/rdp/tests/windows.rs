@@ -129,6 +129,69 @@ fn json_event(rx: &mut mpsc::Receiver<Output>, kind: &str) -> Value {
     event
 }
 
+#[tokio::test]
+async fn frame_mode_requires_marker_and_survives_only_completed_handover() {
+    let mut login = Login::new().await;
+    let (home, mut owner) = login.home();
+    let s = &login.session;
+    let request = json!({"mode":"60"});
+    assert!(login
+        .send(&home, "home", 1, "frameMode", request.clone())
+        .is_err());
+    let packet = |kind: &str, payload| {
+        ipc::Packet::Event(ipc::Event {
+            kind: kind.into(),
+            payload,
+        })
+    };
+    s.receive(packet(
+        "ready",
+        json!({"width":200,"height":200,"framePacingV1":ipc::PACING}),
+    ))
+    .await
+    .unwrap();
+    json_event(&mut owner, "ready");
+    assert!(login
+        .send(&home, "home", 1, "textureBind", json!({"resource":4}))
+        .is_err());
+    login
+        .send(&home, "home", 1, "frameMode", request.clone())
+        .unwrap();
+    assert_eq!(
+        login.commands.try_recv().unwrap(),
+        json!({"type":"frameMode","payload":request})
+    );
+    s.receive(packet("frameState",json!({"mode":"60","targetFps":60,"codec":"avc444","decoder":"hardware","capsVersion":10,"hardwarePictures":3,"decodeLuid":12,"firstSubresource":0}))).await.unwrap();
+    let old = json_event(&mut owner, "frameState");
+    assert!(s.event_current(&home, &old));
+    assert!(old["payload"].get("decodeLuid").is_none());
+    let (guest, mut target) = login.guest();
+    json_event(&mut target, "ready");
+    assert!(!s.event_current(&home, &old));
+    assert!(login
+        .send(&guest, "guest", 1, "frameMode", request.clone())
+        .is_err());
+    assert!(login
+        .send(&home, "home", 1, "frameMode", request.clone())
+        .is_err());
+    login.full(2, 1).await;
+    assert!(matches!(target.try_recv(), Ok(Output::Frame(_))));
+    s.delivered(&guest, 1);
+    login
+        .send(&guest, "guest", 1, "ack", json!({"seq":1}))
+        .unwrap();
+    json_event(&mut target, "ownership");
+    let replay = json_event(&mut target, "frameState");
+    assert!(s.event_current(&guest, &replay));
+    assert_eq!(old["payload"], replay["payload"]);
+    assert!(login
+        .send(&home, "home", 2, "frameMode", request.clone())
+        .is_err());
+    login
+        .send(&guest, "guest", 2, "frameMode", request)
+        .unwrap();
+}
+
 #[test]
 fn audio_create_volume_is_optional_bounded_and_integral() {
     let mut p = json!({"hostId":1,"width":200,"height":200});
@@ -1087,6 +1150,92 @@ async fn preview_and_return_never_restore_a_paste_grant() {
     while let Ok(c) = login.commands.try_recv() {
         assert_ne!(c["type"], "textPasteCommit");
     }
+}
+
+#[tokio::test]
+async fn failed_avc_only_arms_a_fresh_manual_connection_once() {
+    let mut login = Login::new().await;
+    let (_home, mut owner) = login.home();
+    let s = &login.session;
+    let key = pacing::RetryKey::new(&s.sid);
+    s.lock().pacing.retry = Some(key);
+    for (code, expected) in [
+        ("RDP_FRAME_FAILED", false),
+        ("RDP_AVC_RECOVERY_FAILED", true),
+        ("RDP_AVC_RECOVERY_FAILED", false),
+    ] {
+        s.receive(ipc::Packet::Event(ipc::Event {
+            kind: "error".into(),
+            payload: json!({"code":code}),
+        }))
+        .await
+        .unwrap();
+        assert_eq!(json_event(&mut owner, "error")["payload"]["code"], code);
+        assert_eq!(key.take(), expected);
+        assert!(login.commands.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn same_size_recovery_fences_old_native_completion() {
+    let mut login = Login::new().await;
+    let (home, mut owner) = login.home();
+    let s = &login.session;
+    let (frames, mut rx) = mpsc::channel(1);
+    s.lock().native = Some(native::Binding {
+        window: MAIN_WINDOW,
+        id: 71,
+        frames,
+    });
+    login.full(1, 1).await;
+    assert_eq!(rx.try_recv().unwrap().seq, 1);
+    s.receive(ipc::Packet::Event(ipc::Event {
+        kind: "resize".into(),
+        payload: json!({"width":200,"height":200}),
+    }))
+    .await
+    .unwrap();
+    assert!(rx.is_closed());
+    assert_eq!(json_event(&mut owner, "resize")["generation"], 1);
+    s.presented(71, 1, 1, true);
+    assert!(login.commands.try_recv().is_err() && owner.try_recv().is_err());
+    login.full(2, 2).await;
+    assert!(matches!(owner.try_recv(),Ok(Output::Frame(f)) if f.full && f.base==0 && f.seq==2));
+    assert!(s.canvas_pending(&home, 2));
+}
+
+#[tokio::test]
+async fn overlay_fallback_allows_rebind_and_only_refreshes_an_existing_surface() {
+    let mut login = Login::new().await;
+    let (_home, mut owner) = login.home();
+    let s = &login.session;
+    {
+        let mut state = s.lock();
+        assert!(state.reserve(MAIN_WINDOW, "main", "home", 1, 1));
+        s.fallback(&mut state, "overlay");
+        assert!(state.layout_pending.is_none());
+        assert!(login.commands.try_recv().is_err());
+        assert!(state.reserve(MAIN_WINDOW, "main", "home", 1, 2));
+        let (frames, rx) = mpsc::channel(1);
+        state.native = Some(native::Binding {
+            window: MAIN_WINDOW,
+            id: 71,
+            frames,
+        });
+        s.fallback(&mut state, "overlay");
+        assert!(rx.is_closed());
+        assert!(state.reserve(MAIN_WINDOW, "main", "home", 1, 3));
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            json_event(&mut owner, "nativeFallback")["payload"]["reason"],
+            "overlay"
+        );
+    }
+    assert_eq!(login.commands.try_recv().unwrap()["type"], "releaseAll");
+    assert_eq!(login.commands.try_recv().unwrap()["type"], "refresh");
+    assert!(login.commands.try_recv().is_err());
+    s.finish();
 }
 
 #[tokio::test]

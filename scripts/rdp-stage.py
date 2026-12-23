@@ -97,6 +97,25 @@ def pe_imports(file):
             raise SystemExit(f"Unterminated PE imports in {file}")
 
 
+def windows_graphics_runtime(folder, client):
+    require(all(name in client for name in (b"rdpgfx\0", b"Microsoft::Windows::RDS::Graphics\0",
+                                           b"rdpgfx_stats_decoder_backend\0")),
+            "missing built-in RDPGFX client")
+    core = (folder / "libfreerdp3.dll").read_bytes()
+    require(all(name in core for name in (b"gdi_graphics_pipeline_init\0",
+                                         b"gdi_graphics_pipeline_uninit\0")),
+            "missing RDPGFX software graphics pipeline")
+    require(all(name in core for name in (b"ashell_gfx_probe\0", b"D3D11CreateDevice\0",
+                                           b"MFCreateDXGIDeviceManager\0",
+                                           b"MediaFoundation-D3D11\0")),
+            "missing patched Windows x64 AVC decoder")
+    require(b"ashell_gfx_recovered\0" in core, "missing RDPGFX recovery query")
+    require(b"ashell_gfx_damage_generation\0" in core, "missing RDPGFX damage generation query")
+    optional = {"mf.dll", "mfplat.dll", "mfreadwrite.dll", "msmpeg2vdec.dll", "d3d11.dll", "dxgi.dll"}
+    require(not any((folder / name).exists() for name in optional),
+            "unexpected private system graphics or media DLL")
+
+
 def windows_runtime(folder):
     helper = folder / HELPER
     binary = helper.read_bytes()
@@ -108,6 +127,8 @@ def windows_runtime(folder):
     client = (folder / "libfreerdp-client3.dll").read_bytes()
     require(all(name in client for name in (b"rdpsnd\0", b"VirtualChannelEntryEx\0", b"DVCPluginEntry\0",
                                             b"freerdp_rdpsnd_get_context")), "missing RDPSND client")
+    if ARCH == "x86_64":
+        windows_graphics_runtime(folder, client)
     require(b"WITH_NATIVE_SSPI=ON" in (folder / "libwinpr3.dll").read_bytes(),
             "WinPR was not built with native Windows SSPI")
     module = folder / PROVIDER

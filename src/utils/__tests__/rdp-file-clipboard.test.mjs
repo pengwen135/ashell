@@ -50,6 +50,26 @@ test("a delayed automatic preparation is released after blur without a commit",a
   assert.deepEqual(ui.calls,[[prepare,{...owner,direction:"fromRemote",sequence:8}],[cancel,{...owner,offerId:id}]])
 })
 
+test("blur can reconcile only a dispatched automatic commit with a matching receipt and binding",async()=>{
+  for(const direction of ["toRemote","fromRemote"])for(const mode of ["valid","wrong","revoked","ended","reset"]){
+    const pending=Promise.withResolvers()
+    const ui=fixture({[commit]:()=>pending.promise})
+    const operation=ui.prepare(direction,8,()=>mode!=="revoked")
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(ui.state.stage,"committing")
+    ui.focusChanged(false)
+    assert.equal(ui.state.stage,"check")
+    if(mode==="ended")ui.ended({offerId:id,reason:"expired"})
+    if(mode==="reset")ui.reset()
+    pending.resolve({...receipt(direction),offerId:mode==="wrong"?other:id})
+    await operation
+    assert.equal(ui.state.stage,mode==="valid"?receipt(direction).status:
+      mode==="ended"?"expired":mode==="reset"?"idle":"check")
+    if(mode==="valid")assert.equal(ui.state.localSequence,8)
+    assert.deepEqual(ui.calls.map(([command])=>command),[prepare,commit])
+  }
+})
+
 test("outbound attempt requires the exact pair in one public snapshot",()=>{
   for(const payload of [{},{fileClipboardFromRemote:"allowed"},{offerTransportReady:true},
     Object.create({fileClipboardToRemote:"unknown",fileClipboardCanAttemptToRemote:true})])

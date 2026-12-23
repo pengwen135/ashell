@@ -9,6 +9,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 WIN = sys.platform == "win32"
@@ -40,6 +41,9 @@ CLI_HASH = {
 }
 FREERDP = "https://github.com/FreeRDP/FreeRDP/releases/download/3.35.0/freerdp-3.35.0.tar.gz"
 FREERDP_HASH = "573106e98d0a5cc74d7321ac0966bc0a73a5e02f2c0acca72a2de30fbe39acb8"
+GFX_PATCH = ROOT / "scripts/rdp-freerdp-3.35.0-win-x64.patch"
+GFX_PATCH_SHA = "3711c87bd2c35196732592eb7b90b10071757fde6275d8fa129086d083534b99"
+GFX_LICENSE = "share/ashell/FreeRDP-WinPR.txt"
 OPENSSL = "https://github.com/openssl/openssl/releases/download/openssl-3.5.6/openssl-3.5.6.tar.gz"
 OPENSSL_HASH = "deae7c80cba99c4b4f940ecadb3c3338b13cb77418409238e57d7f31f2a3b736"
 ZLIB = "https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz"
@@ -182,19 +186,87 @@ def check_windows_audio_sdk(sdk):
         raise SystemExit("Windows SDK lacks RDPSND client support. Rebuild without --reuse-sdk.")
 
 
+def windows_graphics_stamp(sdk):
+    headers = sdk / "include/freerdp3/freerdp"
+    files = [headers / "config.h", headers / "gdi/gfx.h", sdk / GFX_LICENSE]
+    for lib in ("libfreerdp3", "libfreerdp-client3", "libwinpr3"):
+        files.extend((sdk / f"bin/{lib}.dll", sdk / f"lib/{lib}.dll.a"))
+    return {"source": FREERDP_HASH, "patch": GFX_PATCH_SHA,
+            "files": {p.relative_to(sdk).as_posix(): digest(p) for p in files}}
+
+
+def check_windows_graphics_sdk(sdk, reuse):
+    headers = sdk / "include/freerdp3/freerdp"
+    config = set((headers / "config.h").read_text().splitlines())
+    required = ("WITH_CHANNELS", "CHANNEL_DRDYNVC_CLIENT", "CHANNEL_RDPGFX", "CHANNEL_RDPGFX_CLIENT",
+                "WITH_MEDIA_FOUNDATION", "WITH_GFX_H264")
+    gfx = headers / "gdi/gfx.h"
+    features = {"#define ASHELL_GFX_V1 1", "#define ASHELL_GFX_RECOVERY_V1 1",
+                "#define ASHELL_GFX_DAMAGE_V1 1"}
+    core_imports = (sdk / "lib/libfreerdp3.dll.a").read_bytes()
+    if (not all(f"#define {name}" in config for name in required)
+            or not (headers / "client/rdpgfx.h").is_file()
+            or not features.issubset(gfx.read_text().splitlines())
+            or b"rdpgfx_stats_decoder_backend" not in (sdk / "lib/libfreerdp-client3.dll.a").read_bytes()
+            or not all(symbol in core_imports for symbol in
+                       (b"gdi_graphics_pipeline_init", b"ashell_gfx_probe",
+                        b"ashell_gfx_recovered", b"ashell_gfx_damage_generation"))):
+        raise SystemExit("Windows x64 SDK needs the RDPGFX client and patched AVC decoder. "
+                         "Rebuild without --reuse-sdk.")
+    receipt = sdk / "ashell-freerdp-sdk.json"
+    expected = windows_graphics_stamp(sdk)
+    if reuse:
+        if not receipt.is_file() or json.loads(receipt.read_text()) != expected:
+            raise SystemExit("Windows x64 SDK source or DLLs changed. Rebuild without --reuse-sdk.")
+    else:
+        receipt.write_text(json.dumps(expected, indent=2), encoding="utf-8")
+    return expected
+
+
+def windows_graphics_source(work, scratch, patch):
+    archive = fetch(work, FREERDP, FREERDP_HASH)
+    run(TAR, "-xf", archive, "-C", scratch)
+    src = scratch / "freerdp-3.35.0"
+    env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(scratch))
+    subprocess.run(["git", "apply", "--no-index", "--whitespace=nowarn", "-"],
+                   cwd=src, env=env, input=patch, check=True)
+    return src
+
+
 def build_sdk(work, sdk, licenses, reuse, arm):
-    src = extract(work, FREERDP, FREERDP_HASH) if not reuse else work / "freerdp-3.35.0"
+    graphics = WIN and not arm
+    if graphics:
+        patch = GFX_PATCH.read_bytes().replace(b"\r\n", b"\n")
+        if hashlib.sha256(patch).hexdigest() != GFX_PATCH_SHA:
+            raise SystemExit("FreeRDP Windows x64 patch SHA-256 mismatch")
     if WIN:
         deps = windows_tools(work, arm, reuse)
         for name in ["openssl", "zlib"]:
             shutil.copy2(deps / f"share/licenses/{name}/LICENSE", licenses / (name + ".txt"))
     else:
         deps = unix_deps(work, sdk, licenses)
-    shutil.copy2(src / "LICENSE", licenses / "FreeRDP-WinPR.txt")
     if reuse:
         if WIN:
             check_windows_audio_sdk(sdk)
+        if graphics:
+            stamp = check_windows_graphics_sdk(sdk, reuse=True)
+            shutil.copy2(sdk / GFX_LICENSE, licenses / "FreeRDP-WinPR.txt")
+            return stamp
+        shutil.copy2(work / "freerdp-3.35.0/LICENSE", licenses / "FreeRDP-WinPR.txt")
         return
+    if graphics:
+        with tempfile.TemporaryDirectory(prefix="freerdp-gfx-", dir=work) as scratch:
+            src = windows_graphics_source(work, Path(scratch), patch)
+            build_freerdp(work, sdk, licenses, src, deps, arm, graphics)
+        (sdk / GFX_LICENSE).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(licenses / "FreeRDP-WinPR.txt", sdk / GFX_LICENSE)
+        return check_windows_graphics_sdk(sdk, reuse=False)
+    src = extract(work, FREERDP, FREERDP_HASH)
+    build_freerdp(work, sdk, licenses, src, deps, arm, graphics)
+
+
+def build_freerdp(work, sdk, licenses, src, deps, arm, graphics):
+    shutil.copy2(src / "LICENSE", licenses / "FreeRDP-WinPR.txt")
     disabled = """CLIENT SERVER SERVER_CHANNELS SAMPLE FFMPEG SWSCALE MANPAGES AAD WINPR_JSON
         CUPS FUSE SMARTCARD PCSC WEBVIEW KRB5 OPUS X11 WAYLAND ALSA PULSE PKCS11
         SYSTEMD OPENH264 LIBSMB2 GSSAPI ICU SMARTCARD_PCSC WINPR_TOOLS"""
@@ -205,6 +277,10 @@ def build_sdk(work, sdk, licenses, reuse, arm):
         # Do not build the stock mixer backend (winmm.lib) or microphone.
         flags.extend(["-DCHANNEL_RDPSND=ON", "-DCHANNEL_RDPSND_CLIENT=ON",
                       "-DCHANNEL_AUDIN=OFF", "-DWITH_WINMM=OFF"])
+        if graphics:
+            flags.extend(["-DWITH_CHANNELS=ON", "-DCHANNEL_DRDYNVC=ON", "-DCHANNEL_DRDYNVC_CLIENT:BOOL=ON",
+                          "-DCHANNEL_RDPGFX=ON", "-DCHANNEL_RDPGFX_CLIENT:BOOL=ON",
+                          "-DCMAKE_WINDOWS_VERSION=WIN10", "-DWITH_MEDIA_FOUNDATION=ON"])
         flags.append("-DCMAKE_C_FLAGS=-D__STDC_NO_THREADS__=1")
         if arm:
             flags.extend(["-DCMAKE_SYSTEM_NAME=Windows", "-DCMAKE_SYSTEM_PROCESSOR=ARM64",
@@ -220,19 +296,23 @@ def build_sdk(work, sdk, licenses, reuse, arm):
         if MAC:
             flags.append("-DCMAKE_INSTALL_NAME_DIR=@rpath")
     build = work / "freerdp-build"
-    run("cmake", "-S", src, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
+    fresh = ["--fresh"] if graphics else []
+    run("cmake", *fresh, "-S", src, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
         "-DCMAKE_INSTALL_PREFIX=" + sdk.as_posix(), "-DCMAKE_PREFIX_PATH=" + deps.as_posix(),
         "-DUSE_UNWIND=OFF", "-DCHANNEL_URBDRC=OFF", "-DWITH_JSON_DISABLED=ON",
         "-DWITH_CLIENT_COMMON=ON", "-DWITH_CLIENT_CHANNELS=ON", "-DWITH_OPENSSL=ON",
         "-DBUILD_SHARED_LIBS=ON", *flags)
+    cache = (build / "CMakeCache.txt").read_text()
+    channels = ("DRDYNVC", "DISP", "CLIPRDR", "RDPDR", "DRIVE", "RDPSND")
+    if graphics:
+        channels += ("RDPGFX",)
+    for channel in channels:
+        if f"CHANNEL_{channel}_CLIENT:BOOL=ON" not in cache:
+            raise SystemExit("Missing FreeRDP channel " + channel)
     run("cmake", "--build", build, "-j", JOBS)
     run("cmake", "--install", build)
     if WIN:
         check_windows_audio_sdk(sdk)
-    cache = (build / "CMakeCache.txt").read_text()
-    for channel in ("DRDYNVC", "DISP", "CLIPRDR", "RDPDR", "DRIVE", "RDPSND"):
-        if f"CHANNEL_{channel}_CLIENT:BOOL=ON" not in cache:
-            raise SystemExit("Missing FreeRDP channel " + channel)
 
 
 def unix_runtime(helper, sdk):
@@ -295,7 +375,11 @@ def helper(work, stage, reuse, cross):
     licenses.mkdir(parents=True)
     if not WIN:
         os.environ["PKG_CONFIG_PATH"] = str(sdk / "lib/pkgconfig")
-    build_sdk(work, sdk, licenses, reuse, arm)
+    graphics_stamp = build_sdk(work, sdk, licenses, reuse, arm)
+    if graphics_stamp:
+        # Go's build cache does not track the external cgo libraries.
+        sdk_hash = hashlib.sha256(json.dumps(graphics_stamp, sort_keys=True).encode("ascii")).hexdigest()
+        os.environ["CGO_CFLAGS"] += f" -DASHELL_FREERDP_SDK_{sdk_hash}=1"
     os.environ["PKG_CONFIG_PATH"] = str(sdk / "lib/pkgconfig")
     if WIN:
         os.environ["PKG_CONFIG_LIBDIR"] = os.environ["PKG_CONFIG_PATH"]

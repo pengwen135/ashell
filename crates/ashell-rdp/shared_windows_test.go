@@ -3,6 +3,7 @@
 package main
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"testing"
@@ -41,6 +42,9 @@ func TestSharedPipePeer(t *testing.T) {
 	d.pipeline = os.Getenv("ASHELL_RDP_PIPELINE") == "1"
 	if d.pipeline {
 		ready["sharedPipeline"] = 1
+		if os.Getenv("ASHELL_RDP_TEST_TEXTURE") == "1" {
+			ready["textureV1"] = "ashell-dx-shared-v1"
+		}
 	}
 	s.emit("ready", ready)
 	for {
@@ -77,8 +81,13 @@ func TestSharedPipePeer(t *testing.T) {
 		if c.Type == "releaseAll" || c.Type == "sharedStop" {
 			continue
 		}
+		m := d.shared
 		if !s.publishPixels(src, stride) {
 			t.Fatal("capture")
+		}
+		if m != nil && m.generation != 0 {
+			stages := [...]string{"ready", "loader", "adapter", "device", "resource", "texture", "fence", "descriptor", "ownership", "bounds", "signal", "removed"}
+			fmt.Fprintf(os.Stderr, "DX stage=%s status=%08x seq=%d gpu=%t\n", stages[m.stage], m.status, d.seq, m.texture != nil)
 		}
 	}
 }

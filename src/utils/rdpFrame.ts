@@ -30,7 +30,8 @@ export function parseFrame(data: ArrayBuffer, width: number, height: number, cur
   if (epoch < cursor.epoch || seq <= cursor.seq || (!cursor.synced && epoch === cursor.epoch)) return
   if (!full && (!cursor.synced || cursor.epoch !== epoch || base !== cursor.seq || seq !== base + 1)) throw Error("gap")
   const parts: FramePart[] = []
-  const coverage = full ? new Uint8Array(pixels) : undefined
+  // One bounded rectangle of the exact desktop area already proves full coverage.
+  const coverage = full && count > 1 ? new Uint8Array(pixels) : undefined
   let area = 0
   for (let i = 0; i < count; i++) {
     const x = read(), y = read(), w = read(), h = read(), codec = read(), length = read()
@@ -51,7 +52,7 @@ export function parseFrame(data: ArrayBuffer, width: number, height: number, cur
     parts.push({ x, y, width: w, height: h, codec, bytes: sliceBytes(data, offset, length) })
     offset += length
   }
-  if (offset !== data.byteLength || coverage?.includes(0)) throw Error("incomplete")
+  if (offset !== data.byteLength || (full && area !== pixels) || coverage?.includes(0)) throw Error("incomplete")
   return { epoch, seq, full: !!full, parts }
 }
 
@@ -59,6 +60,19 @@ export interface RdpRenderer {
   name: string
   render(frame: Frame, current: () => boolean): Promise<void>
   dispose(): void
+}
+
+// Keep short batches synchronous. Yield between tiles, never in the visible
+// publication step, so pending input can run without exposing partial frames.
+export function frameBudget(now = () => performance.now()) {
+  let started = now()
+  return () => {
+    if (now() - started < 4) return
+    return new Promise<void>(resolve => setTimeout(() => {
+      started = now()
+      resolve()
+    }, 0))
+  }
 }
 
 // Stage each batch offscreen so a failed decode never publishes partial changes.
@@ -75,11 +89,18 @@ export function canvasRenderer(target: HTMLCanvasElement): RdpRenderer {
       const ctx = staging.getContext("2d", { alpha: false })
       const output = target.getContext("2d", { alpha: false })
       if (!ctx || !output || contextLost(ctx) || contextLost(output)) throw Error("canvas")
+      let checkpoint = frame.parts.length > 2 ? frameBudget() : undefined
       for (const { x, y, width, height, bytes, codec } of frame.parts) {
         if (!codec) {
+          const wait = checkpoint?.()
+          if (wait) {
+            await wait
+            if (!current()) return
+          }
           ctx.putImageData(new ImageData(new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.length), width, height), x, y)
         } else {
           const image = await createImageBitmap(new Blob([bytes], { type: "image/png" }))
+          if (checkpoint) checkpoint = frameBudget()
           try {
             if (!current()) return
             if (image.width !== width || image.height !== height) throw Error("decode")

@@ -22,7 +22,8 @@ static UINT finish_irp(IRP* irp, UINT32 status, const BYTE* bytes, size_t length
 {
     const BOOL padding = irp->MajorFunction == IRP_MJ_CREATE ||
                          irp->MajorFunction == IRP_MJ_WRITE ||
-                         irp->MajorFunction == IRP_MJ_DIRECTORY_CONTROL;
+                         (irp->MajorFunction == IRP_MJ_DIRECTORY_CONTROL &&
+                          irp->MinorFunction != IRP_MN_NOTIFY_CHANGE_DIRECTORY);
     if (!Stream_EnsureRemainingCapacity(irp->output, status ? 5 : length))
     {
         irp->Discard(irp);
@@ -51,7 +52,8 @@ static BOOL read_operation(const IRP* irp)
         case IRP_MJ_QUERY_VOLUME_INFORMATION:
             return irp->MinorFunction == 0;
         case IRP_MJ_DIRECTORY_CONTROL:
-            return irp->MinorFunction == IRP_MN_QUERY_DIRECTORY;
+            return irp->MinorFunction == IRP_MN_QUERY_DIRECTORY ||
+                   irp->MinorFunction == IRP_MN_NOTIFY_CHANGE_DIRECTORY;
         default:
             return FALSE;
     }

@@ -8,6 +8,8 @@ mod cursor;
 pub use cursor::Sprite;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod gpu;
+#[cfg(windows)]
+pub use gpu::texture::SharedTexture;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use gpu::unix::{BoundSurface, SurfaceFactory};
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

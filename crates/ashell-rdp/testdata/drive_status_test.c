@@ -47,6 +47,79 @@ static BOOL denied_reply(freerdp* f, UINT16 id, const BYTE* data, size_t size)
     return TRUE;
 }
 
+static BYTE forwarded[128];
+static size_t used;
+static BOOL capture(freerdp* f, UINT16 id, const BYTE* data, size_t size, UINT32 flags, size_t total)
+{
+    assert(f && id == 17 && total <= sizeof(forwarded));
+    assert(!!(flags & CHANNEL_FLAG_FIRST) == (used == 0));
+    assert(used + size <= total);
+    memcpy(forwarded + used, data, size);
+    used += size;
+    assert(!!(flags & CHANNEL_FLAG_LAST) == (used == total));
+    return TRUE;
+}
+
+static void read_opens(ash_session* s, freerdp* f)
+{
+    BYTE p[80] = { 0x72,0x44,0x52,0x49, 0x78,0x56,0x34,0x12, 0,0,0,0, 5,0,0,0 };
+    p[24] = 1;
+    p[26] = 0x10;
+    memset(p + 28, 0xff, 8);
+    p[40] = 3;
+    p[44] = 1;
+    p[48] = 0x21;
+    s->receive_channel = capture;
+    s->drive_state = ASH_ALLOWED;
+    const BYTE path[] = {92,0, 0x0a,0x4e, 0x20,0x4f, 92,0, 'a',0, 0,0};
+    const size_t lengths[] = { 0, 4, 8, sizeof(path) };
+    for (size_t i = 0; i < 4; ++i)
+    {
+        const size_t n = 56 + lengths[i];
+        p[52] = (BYTE)lengths[i];
+        p[48] = i == 3 ? 0x60 : 0x21;
+        if (lengths[i])
+            memcpy(p + 56, path, lengths[i] - 2);
+        used = 0;
+        if (i == 2)
+        {
+            assert(f->ReceiveChannelData(f, 17, p, 31, CHANNEL_FLAG_FIRST, n));
+            assert(f->ReceiveChannelData(f, 17, p + 31, n - 31, CHANNEL_FLAG_LAST, n));
+        }
+        else
+            assert(f->ReceiveChannelData(f, 17, p, n, CHANNEL_FLAG_ONLY, n));
+        assert(used == n && !le32(forwarded + 28) && !le32(forwarded + 32));
+        assert(le32(p + 28) == UINT32_MAX && !memcmp(p, forwarded, 28));
+        assert(!memcmp(p + 36, forwarded + 36, n - 36));
+    }
+    BYTE query[60] = { 0x72,0x44,0x52,0x49, 0x78,0x56,0x34,0x12, 1,0,0,0, 6,0,0,0,
+                       IRP_MJ_DIRECTORY_CONTROL,0,0,0, 1,0,0,0, 3,0,0,0, 1,4 };
+    query[56] = 92;
+    query[58] = '*';
+    used = 0;
+    assert(f->ReceiveChannelData(f, 17, query, 60, CHANNEL_FLAG_ONLY, 60));
+    assert(used == 60 && !memcmp(query, forwarded, 60));
+    query[16] = IRP_MJ_READ;
+    memset(query + 20, 0, 36);
+    query[24] = 3;
+    used = 0;
+    assert(f->ReceiveChannelData(f, 17, query, 56, CHANNEL_FLAG_ONLY, 56));
+    assert(used == 56 && !memcmp(query, forwarded, 56));
+    p[24] = 3;
+    assert(!exchange_read_hint(s, p, 68, 68) && deny_exchange(s, p, 68));
+    p[24] = 1;
+    p[44] = 3;
+    assert(!exchange_read_hint(s, p, 68, 68) && deny_exchange(s, p, 68));
+    p[44] = 1;
+    memset(p + 28, 0, 8);
+    p[28] = 5;
+    assert(!exchange_read_hint(s, p, 68, 68) && deny_exchange(s, p, 68));
+    p[28] = 4;
+    assert(exchange_read_hint(s, p, 68, 68));
+    s->drive_state = ASH_DENIED;
+    assert(!exchange_read_hint(s, p, 68, 68));
+}
+
 int main(void)
 {
     ash_session s = {0};
@@ -101,6 +174,7 @@ int main(void)
     assert(deny_exchange(&s, write, sizeof(write)));
     write[16] = IRP_MJ_READ;
     assert(!deny_exchange(&s, write, sizeof(write)));
+    read_opens(&s, &f);
     ash_drive_mode(&s, 2);
     ash_drive_mode(&s, 0);
     assert(deny_exchange(&s, write, sizeof(write)));

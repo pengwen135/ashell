@@ -18,7 +18,7 @@ type pasteState struct {
 
 func (c command) cancelsPaste() bool {
 	switch c.Type {
-	case "textReset", "releaseAll", "refresh", "sharedBind", "sharedRefresh", "sharedStop", "clipboard", "resize", "text":
+	case "textReset", "releaseAll", "refresh", "sharedBind", "textureBind", "sharedRefresh", "sharedStop", "clipboard", "resize", "text":
 		return true
 	case "key":
 		return c.Down && c.ScanCode != 0x1d

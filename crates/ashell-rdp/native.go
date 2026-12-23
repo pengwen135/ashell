@@ -23,6 +23,7 @@ import (
 type device struct {
 	p          *C.ash_session
 	pumpBuffer []byte
+	redraw     []C.ash_blit
 }
 
 func (d device) audioOutput(volume int) int {
@@ -77,7 +78,7 @@ func (d device) cursor(previous uint64, full bool) (cursorState, payload) {
 	return state, payload{"kind": "default"}
 }
 
-func (d device) configure(c *connect) bool {
+func (d device) configure(c *connect, disableAVC bool) bool {
 	host, user, domain := C.CString(c.Host), C.CString(c.Username), C.CString(c.Domain)
 	password, drive := C.CString(c.Password), C.CString(c.DrivePath)
 	c.Password = ""
@@ -89,7 +90,8 @@ func (d device) configure(c *connect) bool {
 	if C.ash_configure(d.p, host, C.int(c.Port), user, domain, password,
 		C.int(c.Width), C.int(c.Height), drive, flag(c.TextToRemote), flag(c.TextFromRemote),
 		flag(c.FileVersion == 1 && c.FileClipboard && c.FileToRemote),
-		flag(c.FileVersion == 1 && c.FileClipboard && c.FileFromRemote)) == 0 {
+		flag(c.FileVersion == 1 && c.FileClipboard && c.FileFromRemote),
+		flag(disableAVC)) == 0 {
 		return false
 	}
 	return c.Mapping == nil || (c.Mapping.valid() && C.ash_map_configure(d.p, flag(c.Mapping.creates())) != 0)
@@ -146,9 +148,50 @@ func goClipboard(token C.uintptr_t, data *C.uint8_t, n C.uint32_t) {
 	callback(token).queueClipboard(unsafe.Slice((*byte)(unsafe.Pointer(data)), int(n)))
 }
 
+const reconnectWithoutAVC = "RDP_AVC_RECOVERY_FAILED"
+
+// SynchronousDynamicChannels keeps DecodeResult and the SDK query on the
+// same dispatch path. Always fence the old epoch first, including when the
+// decoder already recovered during the failed poll.
+func (d *device) recoverGraphics(s *session, phase C.uint32_t, now time.Time) bool {
+	screen := &s.screen
+	r := &screen.recovery
+	if phase == C.ASH_GFX_NORMAL {
+		return !r.active()
+	}
+	if phase != C.ASH_GFX_FAILED {
+		return false
+	}
+	if !s.ensureRecovery(*d, now) {
+		return false
+	}
+	if d.redraw == nil {
+		d.redraw = make([]C.ash_blit, 4096)
+	}
+	n := int(C.ash_gfx_recover(d.p, C.int(screen.w), C.int(screen.h), &d.redraw[0], C.uint32_t(len(d.redraw))))
+	if n == 0 {
+		return true
+	}
+	if n < 0 || n > len(d.redraw) {
+		return false
+	}
+	r.begin(screen.w, screen.h)
+	for _, b := range d.redraw[:n] {
+		r.cover(screen.w, screen.h, int(b.x), int(b.y), int(b.w), int(b.h))
+	}
+	// No dispatch, ACK, input or partial publication between redraw and
+	// admission. Never accumulate rectangles from different SDK snapshots.
+	now = time.Now()
+	return screen.recoveryReady(now) && C.ash_gfx_resume(d.p) != 0 && screen.resumeRecovery(now)
+}
+
 func (d device) publish(s *session) bool {
 	screen := &s.screen
-	if !screen.canCapture() || s.busy.Load() {
+	now := time.Now()
+	if !screen.pace.due(now, screen) || s.busy.Load() || len(s.out)+2 >= cap(s.out) {
+		return true
+	}
+	if len(s.in) > 0 && now.Sub(screen.pace.last) < 33*time.Millisecond {
 		return true
 	}
 	var stride C.uint32_t
@@ -159,7 +202,12 @@ func (d device) publish(s *session) bool {
 	// AsyncUpdate is disabled. The C buffer is valid up to the next protocol
 	// dispatch only; capture copies every selected row before returning.
 	src := unsafe.Slice((*byte)(unsafe.Pointer(pixel)), int(stride)*screen.h)
-	return s.publishPixels(src, int(stride))
+	before := screen.seq
+	ok := s.publishPixels(src, int(stride))
+	if ok && screen.seq != before {
+		screen.pace.published(now)
+	}
+	return ok
 }
 
 func (d device) failure(s *session, fallback string) string {
@@ -285,7 +333,8 @@ func runNative(s *session, c *connect) string {
 	}
 	defer C.ash_destroy(dev.p)
 	defer s.screen.closeShared()
-	if !dev.configure(c) {
+	disableAVC := os.Getenv("ASHELL_RDP_DISABLE_AVC") == "1"
+	if !dev.configure(c, disableAVC) {
 		return "RDP_CONFIGURATION_FAILED"
 	}
 	if runtime.GOOS == "windows" && os.Getenv("ASHELL_RDP_AUDIO") == "1" {
@@ -332,6 +381,13 @@ func runNative(s *session, c *connect) string {
 	}
 	cursor := cursorStream{enabled: os.Getenv("ASHELL_RDP_CURSOR") == "1"}
 	ready := cursor.ready(&s.screen)
+	if mode := os.Getenv("ASHELL_RDP_FRAME_MODE"); validMode(mode) {
+		ready["framePacingV1"] = "ashell-frame-pacing-v1"
+		s.screen.pace.mode = mode
+		if runtime.GOOS == "windows" && runtime.GOARCH == "amd64" && sharedSupported {
+			ready["textureV1"] = "ashell-dx-shared-v1"
+		}
+	}
 	if s.audio != nil {
 		ready["audioPlaybackV1"] = "ashell-rdpsnd-waveout-v1"
 		ready["audioInitV1"] = "ashell-rdpsnd-init-v1"
@@ -373,6 +429,13 @@ func runNative(s *session, c *connect) string {
 			}
 			previous = current
 		}
+		// Sample damage even in NORMAL, before old ACKs or capture. No
+		// synchronous graphics dispatch until the next ash_poll.
+		stats := C.ash_gfx_checkpoint(dev.p)
+		if !dev.recoverGraphics(s, stats.recovery, time.Now()) {
+			return reconnectWithoutAVC
+		}
+		recovering := s.screen.recovery.active()
 		if !s.drain(dev) || !s.pollPaste(dev, time.Now(), 0) {
 			return "RDP_INPUT_FAILED"
 		}
@@ -383,14 +446,53 @@ func runNative(s *session, c *connect) string {
 		// The optional cursor only uses an empty FIFO. Sample it before a
 		// continuous stream of shared descriptors can monopolize that slot.
 		earlyCursor := s.screen.pipeline && s.screen.shared != nil
-		if earlyCursor {
+		if !recovering && earlyCursor {
 			cursor.publish(s, dev, time.Now())
 		}
-		if !dev.publish(s) {
+		if stats.recovery != C.ASH_GFX_NORMAL {
+			stats = C.ash_graphics_snapshot(dev.p)
+			if recovering {
+				stats.codec, stats.decoder = 0, 0
+			}
+		}
+		g := graphics{caps: uint32(stats.caps), measured: stats.measured != 0, rtt: uint32(stats.rtt),
+			bandwidth: uint32(stats.bandwidth), pictures: uint32(stats.pictures)}
+		if stats.codec == 420 {
+			g.codec = "avc420"
+		} else if stats.codec == 444 {
+			g.codec = "avc444"
+		} else if stats.caps == 0 && s.screen.valid {
+			g.codec, g.decoder = "gdi", "software"
+		}
+		if stats.decoder == 2 {
+			g.decoder = "hardware"
+			g.adapter, g.subresource = uint64(stats.adapter), uint32(stats.subresource)
+		} else if stats.decoder == 1 {
+			g.decoder = "software"
+		}
+		switch {
+		case disableAVC || stats.failed != 0 || (stats.decoder == 1 && stats.probe&4 != 0):
+			g.reason = "device"
+		case stats.probe&1 == 0:
+			g.reason = "sdk"
+		case stats.caps == 0 && s.screen.valid:
+			g.reason = "server"
+		}
+		if m := s.screen.shared; m != nil {
+			g.texture = m.texture != nil && m.uploaded
+			if m.degraded != "" {
+				g.reason = m.degraded
+			}
+		}
+		s.screen.pace.current = g
+		if (!recovering && !dev.publish(s)) || !s.frameState(time.Now()) {
 			return "RDP_FRAME_FAILED"
 		}
-		if !earlyCursor {
+		if !recovering && !earlyCursor {
 			cursor.publish(s, dev, time.Now())
+		}
+		if len(s.in) > 0 && !s.drain(dev) {
+			return "RDP_INPUT_FAILED"
 		}
 		if s.files != nil && s.ctx.Err() == nil {
 			s.files.pump(dev, time.Now())
@@ -404,7 +506,11 @@ func runNative(s *session, c *connect) string {
 		}
 		C.ash_drive_mode(dev.p, C.uint32_t(s.driveMode.Load()))
 		epoch := s.screen.epoch
-		switch C.ash_poll(dev.p) {
+		poll := C.ash_poll(dev.p, C.uint32_t(s.screen.pace.wait(time.Now(), &s.screen)))
+		if poll <= 0 && s.ctx.Err() == nil && C.ash_graphics_snapshot(dev.p).recovery != C.ASH_GFX_NORMAL {
+			return reconnectWithoutAVC
+		}
+		switch poll {
 		case -1:
 			return dev.failure(s, "RDP_TRANSPORT_FAILED")
 		case 0:

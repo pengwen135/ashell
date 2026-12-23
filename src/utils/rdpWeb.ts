@@ -1,4 +1,4 @@
-import type { Frame, RdpRenderer } from "./rdpFrame"
+import { frameBudget, type Frame, type RdpRenderer } from "./rdpFrame.ts"
 
 interface Desktop {
   upload(x: number, y: number, width: number, height: number, rgba: Uint8Array): void
@@ -75,13 +75,18 @@ export function gpuRenderer(name: WebPath, gpu: Desktop, onLoss: () => void, dev
     },
     async render(frame: Frame, current) {
       if (failed) throw Error("lost")
+      let checkpoint = frame.parts.length > 2 ? frameBudget() : undefined
       for (const { x, y, width, height, bytes, codec } of frame.parts) {
+        const wait = !codec && checkpoint?.()
+        if (wait) await wait
         if (disposed || !current()) return
+        if (failed) throw Error("lost")
         if (!codec) {
           gpu.upload(x, y, width, height, bytes)
           continue
         }
         const image = await createImageBitmap(new Blob([bytes], { type: "image/png" }))
+        if (checkpoint) checkpoint = frameBudget()
         try {
           if (disposed || !current()) return
           if (image.width !== width || image.height !== height) throw Error("decode")

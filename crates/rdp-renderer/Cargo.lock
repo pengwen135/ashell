@@ -682,6 +682,7 @@ dependencies = [
  "naga",
  "png",
  "wgpu",
+ "windows",
 ]
 
 [[package]]

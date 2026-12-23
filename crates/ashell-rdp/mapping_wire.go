@@ -114,6 +114,13 @@ func (m *directoryMapping) translate(q mappingIRP) (*mappingTask, payload, uint3
 		}
 	}
 	b := q.body
+	// Like FreeRDP's drive_process_irp_directory_control, decline a change
+	// subscription without reporting a permission failure or opening a watcher.
+	if q.major == mapDirectory && q.minor == 2 && len(b) == 32 {
+		if h, ok := m.handles[q.file]; ok && h.readable && h.meta.directory {
+			return nil, nil, 0xc00000bb // STATUS_NOT_SUPPORTED
+		}
+	}
 	if len(b) < 32 || len(b) > 4130 ||
 		(q.major == mapDirectory && q.minor != 1) || (q.major != mapDirectory && q.minor != 0) {
 		return nil, nil, ntDenied
@@ -130,8 +137,14 @@ func (m *directoryMapping) translate(q mappingIRP) (*mappingTask, payload, uint3
 		access, options := le.Uint32(b), le.Uint32(b[24:])
 		// GENERIC_READ, SYNCHRONIZE, READ_CONTROL, read attributes/EA,
 		// traverse and read/list only. FILE_OPEN alone never creates a file.
+		// Directory backup intent is only a hint here. Rust receives the
+		// same pinned directory request, never native options or privileges.
+		if options&1 != 0 {
+			options &^= 0x4000
+		}
+		allocation := le.Uint64(b[4:])
 		if q.file != 0 || access&^uint32(0x801200a9) != 0 ||
-			le.Uint64(b[4:]) != 0 || le.Uint32(b[12:])&^uint32(0xb7) != 0 ||
+			(allocation != 0 && allocation != ^uint64(0)) || le.Uint32(b[12:])&^uint32(0xb7) != 0 ||
 			le.Uint32(b[16:])&^uint32(7) != 0 || le.Uint32(b[20:]) != 1 ||
 			options&^uint32(0x87d) != 0 || options&0x41 == 0x41 || options&0x30 == 0x30 ||
 			le.Uint32(b[28:]) != uint32(len(b)-32) {
@@ -143,6 +156,10 @@ func (m *directoryMapping) translate(q mappingIRP) (*mappingTask, payload, uint3
 		text, ok := mappingUTF16(b[32:])
 		if !ok {
 			return nil, nil, ntDenied
+		}
+		// Permit one directory terminator without folding UNC or empty components.
+		if options&1 != 0 && len(text) > 1 && !strings.HasPrefix(text, "\\\\") {
+			text = strings.TrimSuffix(text, "\\")
 		}
 		parts, ok := mappingPath(text)
 		if !ok {
@@ -168,11 +185,14 @@ func (m *directoryMapping) translate(q mappingIRP) (*mappingTask, payload, uint3
 			return nil, nil, ntDenied
 		}
 		n, off := le.Uint32(b), le.Uint64(b[4:])
-		if n == 0 || n > mappingMaxRead || off > h.meta.size {
+		if n == 0 || off > h.meta.size {
 			return nil, nil, ntDenied
 		}
 		t.op = "read"
 		t.length = uint32(min(uint64(n), h.meta.size-off))
+		if t.length > mappingMaxRead {
+			return nil, nil, ntDenied
+		}
 		if uint64(t.length) > mappingMaxBytes-m.bytes {
 			return nil, nil, ntLimit
 		}

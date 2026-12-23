@@ -5,10 +5,18 @@
 #include <freerdp/freerdp.h>
 #include <freerdp/client/cliprdr.h>
 #include <freerdp/client/disp.h>
+#include <freerdp/client/rdpgfx.h>
 #include <winpr/synch.h>
 #include <string.h>
 #include "file_clipboard.h"
 #include "mapping.h"
+
+void ash_gfx_connect(ash_session* s, RdpgfxClientContext* gfx);
+void ash_gfx_disconnect(ash_session* s);
+void ash_gfx_network(ash_session* s);
+UINT32 ash_gfx_probe(void);
+UINT32 ash_gfx_filter(BOOL avc444);
+UINT32 ash_gfx_no_avc_filter(void);
 
 struct ash_session {
     rdpContext context; /* freerdp_context_new allocates the whole structure */
@@ -19,6 +27,12 @@ struct ash_session {
     volatile LONG audio_volume, audio_devices, audio_failures;
 #endif
     HANDLE input_event;
+    ash_graphics graphics;
+    RdpgfxClientContext* gfx;
+    UINT64 gfx_damage_generation; /* Last observed for this gfx, including after recovery. */
+    pcRdpgfxCapsConfirm confirm;
+    pcRdpgfxDecodeResult decode;
+    pNetworkCharacteristicsResult net_result;
     int failure;
     CRITICAL_SECTION lock;
     pSendChannelData send_channel;

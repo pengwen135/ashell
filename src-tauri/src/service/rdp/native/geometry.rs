@@ -42,9 +42,44 @@ pub(crate) fn physical(css: [f64; 4], scale: f64, bounds: [i32; 4]) -> Option<Re
     })
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn right_clip(rect: Rect, css: [f64; 4], scale: f64, bounds: [i32; 4]) -> Option<u32> {
+    let [x, y, w, h] = css;
+    physical(css, scale, bounds)?;
+    // Outward rounding guarantees that no fractional panel pixel is covered.
+    let left = (x * scale).floor() as i64 + i64::from(bounds[0]);
+    let right = ((x + w) * scale).ceil() as i64 + i64::from(bounds[0]);
+    let top = (y * scale).floor() as i64 + i64::from(bounds[1]);
+    let bottom = ((y + h) * scale).ceil() as i64 + i64::from(bounds[1]);
+    let width = u32::try_from(left - i64::from(rect.x)).ok()?;
+    (width > 0
+        && width < rect.width
+        && right >= i64::from(rect.x) + i64::from(rect.width)
+        && top <= i64::from(rect.y)
+        && bottom >= i64::from(rect.y) + i64::from(rect.height))
+    .then_some(width)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_rounds_out_and_requires_a_right_edge() {
+        let bounds = [10, 20, 1510, 1020];
+        let r = physical([0., 0., 1000., 600.], 1.25, bounds).unwrap();
+        assert_eq!(
+            right_clip(r, [700.5, 0., 300., 600.], 1.25, bounds),
+            Some(875)
+        );
+        for bad in [
+            [600., 0., 300., 600.],
+            [700., 1., 300., 599.],
+            [f64::NAN, 0., 1., 1.],
+        ] {
+            assert_eq!(right_clip(r, bad, 1.25, bounds), None);
+        }
+    }
 
     #[test]
     fn dpi_zoom_and_webview_offset() {

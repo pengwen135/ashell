@@ -28,6 +28,7 @@ crates/ashell-rdp/go.mod crates/rdp-renderer/Cargo.toml crates/rdp-renderer/Carg
 crates/rdp-web/Cargo.toml crates/rdp-web/Cargo.lock
 scripts/build-rdp-web.mjs scripts/rdp-env.ps1 scripts/rdp-ucrt64.sha256
 scripts/rdp-build.py scripts/rdp-stage.py scripts/rdp-runtime.py scripts/rdp-ci-layout.py
+scripts/rdp-freerdp-3.35.0-win-x64.patch
 scripts/test-rdp-tauri.mjs scripts/test-rdp-web.mjs scripts/test-rdp-web-page.mjs
 """.split()
 TREES = {

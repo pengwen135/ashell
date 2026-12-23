@@ -33,6 +33,49 @@ async fn bound(s: &Session, out: &mut ChildStdout) {
     s.receive(packet).await.unwrap();
 }
 
+async fn texture_notice(out: &mut ChildStdout, seq: u32) -> ipc::Packet {
+    let len = out.read_u32_le().await.unwrap();
+    assert!(
+        (2..=1024).contains(&len),
+        "texture seq={seq} unexpected length={len}"
+    );
+    let mut wire = len.to_le_bytes().to_vec();
+    wire.resize(len as usize + 4, 0);
+    out.read_exact(&mut wire[4..]).await.unwrap();
+    eprintln!(
+        "texture expected_seq={seq} tag={} pipe_bytes={}",
+        wire[4],
+        wire.len()
+    );
+    let packet = ipc::read(&mut wire.as_slice()).await.unwrap();
+    let ipc::Packet::Event(e) = &packet else {
+        panic!("texture seq={seq} binary")
+    };
+    let kind = match e.kind.as_str() {
+        k @ ("textureFrame" | "sharedFrame" | "textureFailed" | "sharedFailed" | "sharedBound"
+        | "error" | "frameState") => k,
+        _ => "other",
+    };
+    assert_eq!(kind, "textureFrame", "texture expected_seq={seq}");
+    let frame = &e.payload["frame"];
+    assert_eq!(frame["id"], 900);
+    assert_eq!(frame["epoch"], 2);
+    assert_eq!(e.payload["generation"], 2);
+    assert_eq!(e.payload["format"], "rgba8");
+    assert_eq!(frame["seq"], seq);
+    assert_eq!(frame["base"], seq - 1);
+    assert_eq!(frame["full"], seq == 1);
+    assert_eq!(e.payload["fenceValue"], 2 * seq - 1);
+    let part = if seq == 1 {
+        [0, 0, 1920, 1080, 0, 7680]
+    } else {
+        [1792, 1024, 128, 56, 0, 512]
+    };
+    assert_eq!(frame["bytes"], part[2] * part[3] * 4);
+    assert_eq!(frame["parts"], json!([part]));
+    packet
+}
+
 async fn notice(out: &mut ChildStdout) -> ipc::Packet {
     let len = out.read_u32_le().await.unwrap();
     assert!(len > 1 && len < 512, "unexpected native IPC length {len}");
@@ -91,7 +134,7 @@ fn draw(screen: &mut Screen, frame: &Frame) {
 #[tokio::test]
 #[ignore = "requires ASHELL_RDP_TEST_PEER=absolute path to go test -c binary and hardware DX12"]
 async fn rdp_shared_cross_process_dx12_and_canvas() {
-    timeout(Duration::from_secs(60), exercise_shared(false))
+    timeout(Duration::from_secs(60), exercise_shared(false, false))
         .await
         .unwrap();
 }
@@ -99,12 +142,20 @@ async fn rdp_shared_cross_process_dx12_and_canvas() {
 #[tokio::test]
 #[ignore = "requires ASHELL_RDP_TEST_PEER=absolute path to go test -c binary and hardware DX12"]
 async fn rdp_shared_pipeline_cross_process_dx12_and_canvas() {
-    timeout(Duration::from_secs(60), exercise_shared(true))
+    timeout(Duration::from_secs(60), exercise_shared(true, false))
         .await
         .unwrap();
 }
 
-async fn exercise_shared(pipeline: bool) {
+#[tokio::test]
+#[ignore = "requires ASHELL_RDP_TEST_PEER, DX12 and D3D11 shared fences"]
+async fn rdp_texture_cross_process_dx11_dx12_and_cpu_rebase() {
+    timeout(Duration::from_secs(60), exercise_shared(true, true))
+        .await
+        .unwrap();
+}
+
+async fn exercise_shared(pipeline: bool, texture: bool) {
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -127,6 +178,7 @@ async fn exercise_shared(pipeline: bool) {
         .arg("-test.run=^TestSharedPipePeer$")
         .env_clear()
         .env("ASHELL_RDP_TEST_PIPE", "1")
+        .env("ASHELL_RDP_TEST_TEXTURE", if texture { "1" } else { "0" })
         .env("ASHELL_RDP_PIPELINE", if pipeline { "1" } else { "0" })
         .env("PATH", std::env::var_os("PATH").unwrap())
         .env("SystemRoot", std::env::var_os("SystemRoot").unwrap())
@@ -150,6 +202,76 @@ async fn exercise_shared(pipeline: bool) {
         json_event(&mut ws, "ready")["payload"],
         json!({"width":1920,"height":1080})
     );
+    if texture {
+        let slot = gpu.shared_texture((1920, 1080)).unwrap();
+        s.lock().shared.texture.slot = Some(slot.clone());
+        let mut frames = bind(s, 900);
+        flush(
+            &mut login.commands,
+            &mut input,
+            &["releaseAll", "textureBind"],
+        )
+        .await;
+        bound(s, &mut out).await;
+        for seq in 1..=2 {
+            let packet = texture_notice(&mut out, seq).await;
+            s.receive(packet).await.unwrap();
+            let frame = frames.try_recv().unwrap();
+            assert!(frame.parts.is_empty() && frame.bytes.is_empty());
+            assert_eq!(
+                (frame.epoch, frame.seq, frame.base, frame.full),
+                (2, seq, seq - 1, seq == 1)
+            );
+            assert!(s.lock().shared.texture.take(900, 1, seq).is_none());
+            let job = s.lock().shared.texture.take(900, 2, seq).unwrap();
+            assert!(Arc::ptr_eq(&slot, &job.slot));
+            slot.wait_ready(seq).unwrap();
+            assert!(login.commands.try_recv().is_err());
+            screen
+                .present_shared(&slot, 2, seq, frame.base, frame.full, &job.rects)
+                .unwrap()
+                .wait()
+                .unwrap();
+            s.release_texture(&job).unwrap();
+            assert!(s.release_texture(&job).is_none());
+            flush(&mut login.commands, &mut input, &["sharedRelease"]).await;
+            assert!(s.lock().flow.pending(seq));
+            s.presented(900, 2, seq, frame.full);
+            json_event(&mut ws, "nativePresented");
+            flush(&mut login.commands, &mut input, &["ack"]).await;
+        }
+        // Retire a GPU publication already on the pipe. Do not signal an
+        // obsolete lease or increment the epoch a second time.
+        let stale = texture_notice(&mut out, 3).await;
+        s.refresh(&mut s.lock()).unwrap();
+        flush(
+            &mut login.commands,
+            &mut input,
+            &["releaseAll", "sharedRefresh"],
+        )
+        .await;
+        s.receive(stale).await.unwrap();
+        assert!(frames.try_recv().is_err() && login.commands.try_recv().is_err());
+        s.receive(notice(&mut out).await).await.unwrap();
+        let full = frames.try_recv().unwrap();
+        assert_eq!((full.epoch, full.seq, full.full), (3, 4, true));
+        assert_eq!(full.base, 0);
+        assert_eq!(full.parts.len(), 1);
+        assert_eq!(
+            &full.parts[0].data[1920 * 1080 * 4 - 4..],
+            &[66, 55, 75, 255]
+        );
+        draw(&mut screen, &full);
+        s.presented(900, 3, 4, true);
+        flush(&mut login.commands, &mut input, &["sharedRelease", "ack"]).await;
+        ipc::write(&mut input, json!({"type":"disconnect","payload":{}}))
+            .await
+            .unwrap();
+        assert!(child.wait().await.unwrap().success());
+        gpu.check().unwrap();
+        s.finish();
+        return;
+    }
     let mut rx = bind(s, 901);
     flush(
         &mut login.commands,

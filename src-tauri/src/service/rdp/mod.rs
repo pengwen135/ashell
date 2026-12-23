@@ -3,6 +3,7 @@ mod capabilities;
 mod cleanup;
 mod commands;
 pub(crate) mod cursor;
+mod pacing;
 pub use cleanup::recover;
 pub mod file_clipboard;
 pub mod files;
@@ -92,6 +93,17 @@ pub async fn capabilities(desktop: bool) -> Value {
         "minDimension":200, "maxDimension":8192, "maxPixels":16777216,
     });
     if let Ok(path) = &checked {
+        let helper = path.clone();
+        if tokio::task::spawn_blocking(move || ipc::has_marker(&helper, ipc::PACING))
+            .await
+            .unwrap_or(false)
+        {
+            result["framePacingV1"] = true.into();
+        }
+        if desktop && cfg!(all(windows, feature = "desktop")) && renderers.contains(&"native-wgpu")
+        {
+            result["nativeOverlayV1"] = true.into();
+        }
         if desktop && cfg!(all(windows, feature = "desktop")) {
             result["clipboardBoundaryV1"] = true.into();
             let init_path = path.clone();
@@ -250,6 +262,8 @@ pub struct Create {
     expected_host: Option<ExpectedHost>,
     #[serde(default = "default_volume", deserialize_with = "audio_volume")]
     audio_volume: u8,
+    #[serde(default)]
+    frame_mode: pacing::Mode,
     host_id: i64,
     width: i64,
     height: i64,
@@ -361,6 +375,7 @@ impl FrameConsumer for View {
 
 #[derive(Default)]
 struct State {
+    pacing: pacing::Link,
     audio_requested: bool,
     initial_volume: Option<u8>,
     audio: Option<Value>,
@@ -539,8 +554,19 @@ pub async fn create(app: &AppState, req: Create) -> AppResult<Value> {
     let exchange = drive.clone();
     let audio_requested = app.desktop && cfg!(all(windows, feature = "desktop"));
     let initial_volume = audio_requested.then_some(req.audio_volume);
+    let frame_mode = req.frame_mode.name();
+    let retry =
+        pacing::RetryKey::new((&db_path, req.host_id, &saved.addr, port, &username, &domain));
+    let disable_avc = retry.take();
     let child = tokio::task::spawn_blocking(move || {
-        ipc::spawn_with_audio(path, &db_path, exchange.as_deref(), initial_volume)
+        ipc::spawn_with_audio(
+            path,
+            &db_path,
+            exchange.as_deref(),
+            initial_volume,
+            frame_mode,
+            disable_avc,
+        )
     })
     .await
     .map_err(|_| AppError::User("RDP_HELPER_START_FAILED".into()))??;
@@ -571,6 +597,10 @@ pub async fn create(app: &AppState, req: Create) -> AppResult<Value> {
         state: Mutex::new(State {
             audio_requested,
             initial_volume,
+            pacing: pacing::Link {
+                retry: (!disable_avc).then_some(retry),
+                ..Default::default()
+            },
             authority,
             #[cfg(feature = "desktop")]
             mapping,
@@ -705,6 +735,7 @@ pub fn attach(
             } else if let Some((width, height)) = state.size {
                 session.emit(&state, "ready", json!({"width":width,"height":height}));
                 session.publish_audio(&mut state);
+                session.publish_pacing(&mut state);
                 if state.has_snapshot() {
                     session.emit(
                         &state,
@@ -755,6 +786,9 @@ impl Session {
             tokio::time::sleep(Duration::from_secs(1)).await;
             {
                 let mut state = self.lock();
+                if state.pacing.dirty {
+                    self.publish_pacing(&mut state);
+                }
                 if state.audio_dirty {
                     self.publish_audio(&mut state);
                 }

@@ -54,6 +54,7 @@ type fileOffer struct {
 	stage              int
 	expires, deadline  time.Time
 	pending            *fileCommand
+	response           []byte
 	sized              [fileCount]bool
 	lastRequest, calls uint32
 	traffic            uint64
@@ -165,6 +166,7 @@ func (f *fileClipboard) end(d fileWire, reason string) {
 	}
 	f.current.Store(nil)
 	f.offer = nil
+	clear(o.response)
 	op := stopFiles
 	if reason == "failed" && o.direction == fromRemote && o.stage != 0 {
 		op = rejectSource
@@ -179,6 +181,9 @@ func (f *fileClipboard) end(d fileWire, reason string) {
 func (f *fileClipboard) stop(d fileWire) {
 	f.enabled.Store(false)
 	f.current.Store(nil)
+	if f.offer != nil {
+		clear(f.offer.response)
+	}
 	f.offer = nil
 	// Teardown clears delayed data but must not start a negotiation.
 	d.fileAction(0, resetFiles, 1, 0, 0, nil)
@@ -423,6 +428,19 @@ func (o *fileOffer) charge(n uint32) bool {
 	return o.calls <= 65536 && o.traffic <= 2*fileTotal
 }
 
+// A peer IStream read can span several private reads. Keep one deadline
+// and one stream response, with a fresh request ID and budget per block.
+func (f *fileClipboard) readBlock(index, offset, remaining uint32) bool {
+	o := f.offer
+	n := min(remaining, fileChunk)
+	if !o.charge(n) {
+		return false
+	}
+	o.lastRequest++
+	o.pending = &fileCommand{request: o.lastRequest, index: index, offset: offset, length: n}
+	return f.emit("fileClipboardRead", o.pending.fields(), o)
+}
+
 func (f *fileClipboard) command(d fileWire, c *fileCommand, now time.Time) bool {
 	o := f.offer
 	switch c.kind {
@@ -461,9 +479,19 @@ func (f *fileClipboard) command(d fileWire, c *fileCommand, now time.Time) bool 
 			c.index != q.index || c.offset != q.offset || c.length != q.length || len(c.data) != int(q.length) {
 			return false
 		}
+		data := c.data
+		if o.response != nil {
+			o.response = append(o.response, data...)
+			if remaining := cap(o.response) - len(o.response); remaining > 0 {
+				return f.readBlock(q.index, q.offset+q.length, uint32(remaining))
+			}
+			data = o.response
+			o.response = nil
+			defer clear(data)
+		}
 		o.pending = nil
 		o.deadline = time.Time{}
-		return d.fileAction(o.revision, answerFile, 0, 0, 0, c.data) == 1
+		return d.fileAction(o.revision, answerFile, 0, 0, 0, data) == 1
 	}
 	return false
 }
@@ -526,27 +554,34 @@ func (f *fileClipboard) event(d fileWire, s fileSnapshot, now time.Time) bool {
 		defer clear(b)
 		return o.charge(uint32(len(b))) && d.fileAction(o.revision, answerFile, 0, 0, 0, b) == 1
 	}
-	if int(s.index) >= len(o.items) || !o.charge(s.length) {
+	if int(s.index) >= len(o.items) {
 		return false
 	}
 	size := uint32(o.items[s.index].Size)
 	switch s.event {
 	case needSize:
+		if s.length != 8 || s.offset != 0 || !o.charge(8) {
+			return false
+		}
 		var b [8]byte
 		binary.LittleEndian.PutUint64(b[:], uint64(size))
 		return d.fileAction(o.revision, answerFile, 0, 0, 0, b[:]) == 1
 	case needRange:
-		if s.offset > size || s.length == 0 || s.length > fileChunk {
+		if s.offset > size {
 			return false
 		}
 		n := min(s.length, size-s.offset)
 		if n == 0 {
-			return d.fileAction(o.revision, answerFile, 0, 0, 0, nil) == 1
+			return o.charge(0) && d.fileAction(o.revision, answerFile, 0, 0, 0, nil) == 1
 		}
-		o.lastRequest++
-		o.pending = &fileCommand{request: o.lastRequest, index: s.index, offset: s.offset, length: n}
+		if n > 4<<20 {
+			return false
+		}
+		if n > fileChunk {
+			o.response = make([]byte, 0, n)
+		}
 		o.deadline = now.Add(10 * time.Second)
-		return f.emit("fileClipboardRead", o.pending.fields(), o)
+		return f.readBlock(s.index, s.offset, n)
 	}
 	return false
 }

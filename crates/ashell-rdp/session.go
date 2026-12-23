@@ -41,6 +41,8 @@ type session struct {
 	mapping                      *directoryMapping
 	channel                      frameChannel
 	sharedReady                  atomic.Bool
+	textureReady                 bool
+	lastTextureID                uint64
 	paste                        pasteState
 	audio                        *audioPlayback
 	pasteFence                   atomic.Uint64
@@ -72,6 +74,9 @@ func (s *session) send(o output) bool {
 	}
 }
 func (s *session) emit(kind string, p payload) bool {
+	if kind == "ready" {
+		s.textureReady = sharedSupported && s.screen.pipeline && p["textureV1"] == "ashell-dx-shared-v1"
+	}
 	if kind == "ready" && s.channel != nil {
 		p["unixSharedFrames"] = 1
 		s.sharedReady.Store(true)
@@ -314,6 +319,13 @@ func (s *session) release(dev input) bool {
 
 func (s *session) apply(dev input, c command) bool {
 	d := &s.screen
+	if c.Type == "frameMode" {
+		if d.pace.mode != "" && validMode(c.Text) {
+			d.pace.mode, d.pace.reportedMode = c.Text, ""
+			d.pace.adjust = time.Time{}
+		}
+		return true
+	}
 	if c.Type == "audioVolume" {
 		if s.audio != nil && c.Volume >= 0 && c.Volume <= 100 {
 			s.audio.volume = c.Volume
@@ -345,6 +357,9 @@ func (s *session) apply(dev input, c command) bool {
 		}
 		return s.emit("textResetDone", payload{"id": c.ID})
 	case "ack":
+		if c.Seq != 0 && c.Seq == d.pending {
+			d.pace.receipt(time.Now(), d.ahead != 0)
+		}
 		d.ack(c.Seq)
 		return true
 	case "releaseAll":
@@ -360,12 +375,25 @@ func (s *session) apply(dev input, c command) bool {
 			d.paused, d.enabled, d.pending, d.ahead = true, false, 0, 0
 		}
 		return true
-	case "sharedBind", "sharedRefresh":
+	case "sharedBind", "textureBind", "sharedRefresh":
+		// Reject replay before touching handles: a consumed numeric handle
+		// can already refer to an unrelated object in the child table.
+		if c.Type == "textureBind" {
+			if !s.textureReady || c.ID <= s.lastTextureID {
+				return false
+			}
+			s.lastTextureID = c.ID
+		}
 		if !s.release(dev) || d.epoch == ^uint32(0) {
 			return false
 		}
 		d.refresh()
-		if c.Type == "sharedBind" {
+		if c.Type == "sharedRefresh" && d.shared != nil && d.shared.texture != nil {
+			d.shared.closeTexture()
+			d.shared.degraded = "transport"
+			d.shared.seq = 0
+		}
+		if c.Type != "sharedRefresh" {
 			d.closeShared()
 			var m *surface
 			var err error
@@ -389,7 +417,8 @@ func (s *session) apply(dev input, c command) bool {
 		}
 		// Mapping receipt only. This is independent of paint and ACK, so a
 		// desktop with no first paint cannot strand a handle in transit.
-		return c.Type != "sharedBind" || s.emit("sharedBound", payload{"id": c.ID})
+		d.paused = false
+		return c.Type == "sharedRefresh" || s.emit("sharedBound", payload{"id": c.ID})
 	case "refresh":
 		if !s.release(dev) || d.epoch == ^uint32(0) {
 			return false
@@ -397,6 +426,9 @@ func (s *session) apply(dev input, c command) bool {
 		d.closeShared()
 		d.refresh()
 		return true
+	}
+	if c.Type == "mouse" || c.Type == "key" || c.Type == "text" {
+		d.pace.input(time.Now())
 	}
 	if !d.enabled {
 		return true
@@ -514,7 +546,11 @@ func (s *session) enqueueInput(c command) bool {
 }
 
 func (s *session) drain(dev input) bool {
+	until := time.Now().Add(2 * time.Millisecond)
 	for i := 0; i < 32; i++ {
+		if i > 0 && i%4 == 0 && !time.Now().Before(until) {
+			break
+		}
 		select {
 		case c := <-s.in:
 			if c.move != nil {

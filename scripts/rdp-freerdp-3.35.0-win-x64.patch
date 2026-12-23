@@ -1,0 +1,1948 @@
+--- a/include/freerdp/client/rdpgfx.h
++++ b/include/freerdp/client/rdpgfx.h
+@@ -197,6 +197,11 @@
+ 		RDPGFX_CAPSET ConfirmedCaps;
+ 		/* Set by the channel, the renderer calls it. @since version 3.34.0 */
+ 		pcRdpgfxDecodeResult DecodeResult;
++		/* GDI recovery state, protected by mux. */
++		BOOL ashellRecoveryStarted;
++		BOOL ashellLostSurface;
++		/* Zero-initialized with this client context. Access only through interlocked operations. */
++		volatile LONG64 ashellDamageGeneration;
+ 	};
+ 
+ 	FREERDP_API void rdpgfx_client_context_free(RdpgfxClientContext* context);
+--- a/include/freerdp/gdi/gfx.h
++++ b/include/freerdp/gdi/gfx.h
+@@ -27,6 +27,16 @@
+ extern "C"
+ {
+ #endif
++
++#define ASHELL_GFX_V1 1
++#define ASHELL_GFX_RECOVERY_V1 1
++#define ASHELL_GFX_DAMAGE_V1 1
++	/** Query the active GDI pipeline at a safe point on the graphics processing thread. */
++	FREERDP_API BOOL ashell_gfx_recovered(RdpgfxClientContext* context);
++	/** Read the damage generation of a live context without taking the graphics mutex. */
++	FREERDP_API UINT64 ashell_gfx_damage_generation(RdpgfxClientContext* context);
++	/** Bits 0 and 1 advertise AVC420 and AVC444/v2. Bit 2 marks a D3D11 candidate. */
++	FREERDP_API UINT32 ashell_gfx_probe(void);
+ 
+ 	struct gdi_gfx_surface
+ 	{
+@@ -64,6 +74,11 @@
+ #else
+ 	    void* reservedHEVC;
+ #endif
++		UINT16 ashellWidth;
++		UINT16 ashellHeight;
++		BOOL ashellVerified;
++		BOOL ashellNeedsRefresh;
++		BOOL ashellRefreshed;
+ 	};
+ 	typedef struct gdi_gfx_surface gdiGfxSurface;
+ 
+@@ -75,6 +90,7 @@
+ 		BYTE* data;
+ 		UINT32 scanline;
+ 		UINT32 format;
++		BOOL ashellVerified;
+ 	};
+ 	typedef struct gdi_gfx_cache_entry gdiGfxCacheEntry;
+ 
+--- a/libfreerdp/codec/h264_mf.c
++++ b/libfreerdp/codec/h264_mf.c
+@@ -31,10 +31,17 @@
+ #include <mferror.h>
+ #include <wmcodecdsp.h>
+ #include <mftransform.h>
++#include <d3d11.h>
++#include <d3d10.h>
++#include <freerdp/gdi/gfx.h>
+ 
+ #include "h264.h"
+ 
+ #define TAG FREERDP_TAG("codec")
++
++#include "h264_ashell_d3d11.h"
++
++#define ASHELL_D3D_PICTURE_TIMEOUT_MS 40u
+ 
+ static const GUID sCLSID_CMSH264DecoderMFT = {
+ 	0x62CE7E72, 0x4C71, 0x4d20, { 0xB1, 0x5D, 0x45, 0x28, 0x31, 0xA8, 0x7D, 0x9D }
+@@ -170,6 +177,12 @@
+ 	MF_YUV_LAYOUT encLayout; /* of the encoder input type */
+ 	LONGLONG decSampleTime;
+ 	BOOL hevcAudSent; /* the last input ended with the access unit delimiter of the next frame */
++	ASHELL_D3D11 d3d;
++	BOOL d3dActive;
++	BOOL avcReference;
++	BOOL mfStarted;
++	BOOL comInitialized;
++
+ 	BOOL pictureLate; /* a picture missed MF_PICTURE_TIMEOUT_MS, see mf_fetch_picture */
+ 
+ 	/* encoder state: the media types are set on the first frame and again on a size change */
+@@ -259,7 +272,8 @@
+ 		{
+ 			for (size_t x = 0; x < ARRAYSIZE(sYuvTypes); x++)
+ 			{
+-				if (IsEqualGUID(&subtype, sYuvTypes[x].subtype))
++				if ((!output || !sys->d3dActive || sYuvTypes[x].layout == MF_YUV_NV12) &&
++				    IsEqualGUID(&subtype, sYuvTypes[x].subtype))
+ 				{
+ 					rank = x;
+ 					break;
+@@ -339,6 +353,18 @@
+ 	{
+ 		sys->outputSample->lpVtbl->Release(sys->outputSample);
+ 		sys->outputSample = nullptr;
++	}
++
++	if (sys->d3dActive)
++	{
++		hr = sys->transform->lpVtbl->GetOutputStreamInfo(sys->transform, 0, &streamInfo);
++		if (FAILED(hr))
++			return hr;
++		/* Pass NULL to ProcessOutput. The transform owns the decoder textures. */
++		if (!(streamInfo.dwFlags &
++		      (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)))
++			return MF_E_INVALIDMEDIATYPE;
++		return S_OK;
+ 	}
+ 
+ 	hr = sys->MFCreateSample(&sys->outputSample);
+@@ -437,6 +463,7 @@
+ 		h264_clear_decoded(h264);
+ 
+ 	mf_unlock_buffer(&sys->lockedBuffer);
++	ashell_d3d_unmap(&sys->d3d);
+ }
+ 
+ /* Publishes the locked output buffer to h264.c, read in place: it stays locked until the next
+@@ -516,6 +543,18 @@
+ 	if (SUCCEEDED(hr) &&
+ 	    ((buffer.dwStatus & MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE) == MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE))
+ 		hr = MF_E_TRANSFORM_NEED_MORE_INPUT;
++	if (sys->d3dActive)
++	{
++		if (SUCCEEDED(hr) && buffer.pSample)
++			sys->outputSample = buffer.pSample;
++		else
++		{
++			if (buffer.pSample)
++				buffer.pSample->lpVtbl->Release(buffer.pSample);
++			if (SUCCEEDED(hr))
++				hr = MF_E_TRANSFORM_NEED_MORE_INPUT;
++		}
++	}
+ 	return hr;
+ }
+ 
+@@ -618,6 +657,83 @@
+ 		return E_UNEXPECTED;
+ 	}
+ 	return hr;
++}
++
++/* A late picture has the wrong rectangle metadata in RDPGFX. Never publish it. */
++static int mf_fetch_d3d_picture(H264_CONTEXT* h264, H264_CONTEXT_MF* sys, LONGLONG inputTime,
++                                BOOL holdsPicture)
++{
++	const UINT64 start = GetTickCount64();
++	const UINT64 deadline = start + ASHELL_D3D_PICTURE_TIMEOUT_MS;
++	const char* stage = "ProcessOutput";
++	HRESULT hr = S_OK;
++	HRESULT outputTimeHR = E_PENDING;
++	LONGLONG outputTime = 0;
++	do
++	{
++		stage = "device before ProcessOutput";
++		hr = sys->d3d.device->lpVtbl->GetDeviceRemovedReason(sys->d3d.device);
++		if (FAILED(hr))
++			break;
++		stage = "ProcessOutput";
++		hr = mf_process_output(sys);
++		if (hr == MF_E_TRANSFORM_STREAM_CHANGE)
++		{
++			stage = "stream change";
++			hr = mf_stream_change(h264, sys);
++			if (FAILED(hr))
++				break;
++			continue;
++		}
++		if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT)
++		{
++			if (!holdsPicture)
++				return 0;
++			Sleep(1);
++			continue;
++		}
++		if (FAILED(hr))
++			break;
++
++		IMFSample* sample = sys->outputSample;
++		sys->outputSample = nullptr;
++		stage = "GetSampleTime";
++		outputTimeHR = sample->lpVtbl->GetSampleTime(sample, &outputTime);
++		hr = outputTimeHR;
++		if (SUCCEEDED(hr) && (!holdsPicture || outputTime != inputTime))
++		{
++			stage = "output timestamp mismatch";
++			hr = E_UNEXPECTED;
++		}
++		if (SUCCEEDED(hr))
++		{
++			/* The type selected before the first SPS may have no dimensions yet. */
++			UINT64 frameSize = 0;
++			stage = "MF_MT_FRAME_SIZE";
++			hr = sys->outputType->lpVtbl->GetUINT64(sys->outputType, &sMF_MT_FRAME_SIZE,
++			                                        &frameSize);
++			if (SUCCEEDED(hr))
++				hr = ashell_read_nv12(h264, &sys->d3d, sample, (UINT32)(frameSize >> 32),
++				                      (UINT32)frameSize, deadline, &stage);
++		}
++		sample->lpVtbl->Release(sample);
++		if (SUCCEEDED(hr))
++			return 1;
++		/* Anything out of sequence invalidates the references for later AVC updates. */
++		break;
++	} while (GetTickCount64() < deadline);
++
++	const UINT64 elapsed = GetTickCount64() - start;
++	if (!holdsPicture && (SUCCEEDED(hr) || hr == MF_E_TRANSFORM_NEED_MORE_INPUT))
++		return 0;
++	const HRESULT deviceReason = sys->d3d.device->lpVtbl->GetDeviceRemovedReason(sys->d3d.device);
++	WLog_Print(h264->log, WLOG_WARN,
++	           "D3D11 picture stage=%s hr=0x%08" PRIX32 " waitMs=%" PRIu64 "/%u "
++	           "inputTime=%" PRId64 " outputTime=%" PRId64 " outputTimeHr=0x%08" PRIX32
++	           " deviceReason=0x%08" PRIX32,
++	           stage, (UINT32)hr, elapsed, (unsigned)ASHELL_D3D_PICTURE_TIMEOUT_MS,
++	           (INT64)inputTime, (INT64)outputTime, (UINT32)outputTimeHR, (UINT32)deviceReason);
++	return -1;
+ }
+ 
+ /* Publishes the picture ProcessOutput left in the output sample. @return FALSE on error */
+@@ -737,6 +853,18 @@
+ 			break;
+ 		}
+ 
++		if (!h264->hevc)
++		{
++			LONGLONG sampleTime = 0;
++			/* AVC updates come with rectangle metadata for this input only. */
++			if (FAILED(sys->outputSample->lpVtbl->GetSampleTime(sys->outputSample, &sampleTime)) ||
++			    sampleTime != inputTime || !wait)
++			{
++				rc = -1;
++				break;
++			}
++		}
++
+ 		/* the earlier picture is replaced */
+ 		mf_unlock_buffer(&earlier);
+ 		if (!mf_take_picture(h264, sys))
+@@ -788,6 +916,9 @@
+ 
+ 	H264_CONTEXT_MF* sys = (H264_CONTEXT_MF*)h264->pSystemData;
+ 	WINPR_ASSERT(sys);
++
++	/* For failures/no output, identify the MF backend without reporting a GPU picture. */
++	h264->lastDecode.backend = "MediaFoundation";
+ 
+ 	/* the published planes may be the output sample's buffer, which is written again below */
+ 	mf_release_picture(h264, sys);
+@@ -818,6 +949,12 @@
+ 	const BOOL holdsPicture = mf_holds_picture(src, srcLength, h264->hevc);
+ 	const LONGLONG inputTime = sys->decSampleTime;
+ 
++	/* A dependent picture on a fresh transform is an expected rejection.  Do not feed
++	 * it or spend the output deadline waiting for a reference we know is missing. */
++	if (!h264->hevc && holdsPicture && !sys->avcReference &&
++	    !ashell_avc_idr(src, srcLength, FALSE))
++		return -1;
++
+ 	HRESULT hr = sys->MFCreateMemoryBuffer(srcLength + appendLength, &inputBuffer);
+ 
+ 	if (FAILED(hr))
+@@ -891,17 +1028,31 @@
+ 		goto error;
+ 	}
+ 
+-	rc = mf_fetch_picture(h264, sys, inputTime, holdsPicture && !sys->pictureLate);
++	if (sys->d3dActive)
++		rc = mf_fetch_d3d_picture(h264, sys, inputTime, holdsPicture);
++	else
++	{
++		rc = mf_fetch_picture(h264, sys, inputTime, holdsPicture && !sys->pictureLate);
++		if (!h264->hevc && holdsPicture && rc == 0)
++			rc = -1;
++		if (rc > 0)
++			h264->lastDecode.backend = "MediaFoundation";
++	}
+ 
+ error:
+ 	if (inputSample)
+ 		inputSample->lpVtbl->Release(inputSample);
+ 	if (inputBuffer)
+ 		inputBuffer->lpVtbl->Release(inputBuffer);
++	if (rc > 0 && !h264->hevc)
++		sys->avcReference = TRUE;
+ 	if (rc < 0)
+ 	{
+-		mf_release_picture(h264, sys);
+ 		WLog_Print(h264->log, WLOG_ERROR, "decompression failed");
++		if (!h264->hevc)
++			ashell_avc_discard(h264);
++		else
++			mf_release_picture(h264, sys);
+ 	}
+ 	return rc;
+ }
+@@ -1882,6 +2033,9 @@
+ 
+ 		if (sys->transform)
+ 		{
++			if (sys->d3dActive)
++				(void)sys->transform->lpVtbl->ProcessMessage(sys->transform,
++				                                            MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+ 			sys->transform->lpVtbl->Release(sys->transform);
+ 			sys->transform = nullptr;
+ 		}
+@@ -1910,9 +2064,10 @@
+ 			sys->outputSample = nullptr;
+ 		}
+ 
++		ashell_d3d_free(&sys->d3d);
+ 		if (sys->mfplat)
+ 		{
+-			if (mf_plat_loaded(sys))
++			if (sys->mfStarted)
+ 			{
+ 				/* nothing to undo in a cleanup path, say so and go on */
+ 				const HRESULT hr = sys->MFShutdown();
+@@ -1924,9 +2079,9 @@
+ 			FreeLibrary(sys->mfplat);
+ 			sys->mfplat = nullptr;
+ 
+-			if (mf_plat_loaded(sys))
+-				CoUninitialize();
+-		}
++		}
++		if (sys->comInitialized)
++			CoUninitialize();
+ 
+ 		free(sys->encData);
+ 		free(sys);
+@@ -1980,7 +2135,7 @@
+ }
+ 
+ WINPR_ATTR_NODISCARD
+-static BOOL mf_init(H264_CONTEXT* h264)
++static BOOL mf_init_mode(H264_CONTEXT* h264, BOOL hardware)
+ {
+ 	HRESULT hr;
+ 
+@@ -1994,7 +2149,7 @@
+ 	h264->pSystemData = (void*)sys;
+ 	/* http://decklink-sdk-delphi.googlecode.com/svn/trunk/Blackmagic%20DeckLink%20SDK%209.7/Win/Samples/Streaming/StreamingPreview/DecoderMF.cpp
+ 	 */
+-	sys->mfplat = LoadLibraryA("mfplat.dll");
++	sys->mfplat = LoadLibraryExW(L"mfplat.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+ 
+ 	if (!sys->mfplat)
+ 		goto error;
+@@ -2012,18 +2167,18 @@
+ 	if (!mf_plat_loaded(sys))
+ 		goto error;
+ 
+-	CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
++	hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
++	if (FAILED(hr) && hr != RPC_E_CHANGED_MODE)
++		goto error;
++	sys->comInitialized = SUCCEEDED(hr);
++
++	hr = sys->MFStartup(MF_VERSION, 0);
++	if (FAILED(hr))
++		goto error;
++	sys->mfStarted = TRUE;
+ 
+ 	if (h264->Compressor)
+ 	{
+-		hr = sys->MFStartup(MF_VERSION, 0);
+-
+-		if (FAILED(hr))
+-		{
+-			WLog_Print(h264->log, WLOG_ERROR, "MFStartup failure: 0x%08" PRIX32 "", hr);
+-			goto error;
+-		}
+-
+ 		/* the media types need the frame size: they are set on the first frame (mf_compress).
+ 		 * Creating the encoder now lets h264_context_init() try the next subsystem when this
+ 		 * Windows has none (N editions, Server without the Media Foundation feature). */
+@@ -2036,13 +2191,6 @@
+ 	else
+ 	{
+ 		VARIANT var = WINPR_C_ARRAY_INIT;
+-		hr = sys->MFStartup(MF_VERSION, 0);
+-
+-		if (FAILED(hr))
+-		{
+-			WLog_Print(h264->log, WLOG_ERROR, "MFStartup failure: 0x%08" PRIX32 "", hr);
+-			goto error;
+-		}
+ 
+ 		if (h264->hevc)
+ 		{
+@@ -2062,6 +2210,13 @@
+ 				           hr);
+ 				goto error;
+ 			}
++		}
++
++		if (hardware)
++		{
++			if (!ashell_d3d_attach(&sys->d3d, sys->mfplat, sys->transform))
++				goto error;
++			sys->d3dActive = TRUE;
+ 		}
+ 
+ 		/* MF_LOW_LATENCY (same GUID as CODECAPI_AVLowLatencyMode) on the transform attributes:
+@@ -2136,7 +2291,7 @@
+ 		}
+ 
+ 		/* HEVC decoders only offer output types once they know the frame size */
+-		if (h264->hevc && (h264->width > 0) && (h264->height > 0))
++		if ((h264->hevc || hardware) && h264->width && h264->height)
+ 		{
+ 			const UINT64 frameSize = ((UINT64)h264->width << 32) | h264->height;
+ 			hr = sys->inputType->lpVtbl->SetUINT64(sys->inputType, &sMF_MT_FRAME_SIZE, frameSize);
+@@ -2174,6 +2329,12 @@
+ 			}
+ 
+ 			hr = mf_create_output_sample(h264, sys);
++			if (SUCCEEDED(hr) && sys->d3dActive)
++				hr = sys->transform->lpVtbl->ProcessMessage(
++				    sys->transform, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
++			if (SUCCEEDED(hr) && sys->d3dActive)
++				hr = sys->transform->lpVtbl->ProcessMessage(
++				    sys->transform, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+ 
+ 			if (FAILED(hr))
+ 			{
+@@ -2184,14 +2345,45 @@
+ 		}
+ 	}
+ 
+-	/* the decoder writes and the encoder reads I420, not the NV12 YUV buffers of HW_ACCEL */
+-	h264->hwAccel = FALSE; /* not supported */
+ 	return TRUE;
+ error:
+-	WLog_Print(h264->log, WLOG_ERROR, "mf_init failure");
++	WLog_Print(h264->log, hardware ? WLOG_DEBUG : WLOG_WARN, "MF decoder setup failed");
+ 	mf_uninit(h264);
+ 	return FALSE;
+ }
+ 
++static BOOL mf_init(H264_CONTEXT* h264)
++{
++	/* A surface reset constructs a new transform; hardware setup may safely fall back here. */
++	if (!h264->Compressor && !h264->hevc && h264->hwAccel && mf_init_mode(h264, TRUE))
++		return TRUE;
++	return mf_init_mode(h264, FALSE);
++}
++
++UINT32 ashell_gfx_probe(void)
++{
++	H264_CONTEXT h264 = WINPR_C_ARRAY_INIT;
++	h264.log = WLog_Get(TAG);
++	if (!h264.log)
++		return 0;
++
++	UINT32 flags = 0;
++	if (mf_init_mode(&h264, FALSE))
++	{
++		/* AVC444/v2 feed H.264 4:2:0 layers through the same decoder, then use
++		 * FreeRDP's separate native luma/chroma reconstruction paths. */
++		flags = 0x03u;
++		mf_uninit(&h264);
++	}
++	h264.width = 128;
++	h264.height = 128;
++	if (mf_init_mode(&h264, TRUE))
++	{
++		flags |= 0x07u;
++		mf_uninit(&h264);
++	}
++	return flags;
++}
++
+ const H264_CONTEXT_SUBSYSTEM g_Subsystem_MF = { "MediaFoundation", mf_init, mf_uninit,
+ 	                                            mf_decompress, mf_compress };
+--- a/libfreerdp/codec/CMakeLists.txt
++++ b/libfreerdp/codec/CMakeLists.txt
+@@ -303,7 +303,8 @@
+ if(WIN32 AND WITH_MEDIA_FOUNDATION)
+   include(WarnExperimental)
+   warn_experimental("Experimental encoders/decoders for H264" "-DWITH_MEDIA_FOUNDATION=OFF")
+-  set(CODEC_SRCS ${CODEC_SRCS} h264_mf.c)
++  set(CODEC_SRCS ${CODEC_SRCS} h264_mf.c h264_ashell_d3d11.h)
++  list(APPEND CODEC_LIBS ole32)
+ endif()
+ 
+ if(ANDROID AND WITH_MEDIACODEC)
+--- a/libfreerdp/codec/h264.h
++++ b/libfreerdp/codec/h264.h
+@@ -103,6 +103,9 @@
+ 		               *   one plane of interleaved U/V pairs (pYUVData[2] unused), instead of
+ 		               *   I420 */
+ 		FREERDP_DECODE_RESULT lastDecode;
++		UINT32 ashellWidth;
++		UINT32 ashellHeight;
++		BOOL ashellAvcRecovery; /**< reference and color cache are quarantined */
+ 	};
+ 
+ 	WINPR_ATTR_NODISCARD
+@@ -127,6 +130,18 @@
+ 
+ 	/** @brief Forgets the published picture, before its planes go away */
+ 	FREERDP_LOCAL void h264_clear_decoded(H264_CONTEXT* h264);
++
++	FREERDP_LOCAL BOOL ashell_full_surface(const RECTANGLE_16* rects, UINT32 count, UINT32 w,
++	                                      UINT32 h);
++	FREERDP_LOCAL BOOL ashell_avc_idr(const BYTE* data, size_t length, BOOL withParameterSets);
++	FREERDP_LOCAL void ashell_avc_discard(H264_CONTEXT* h264);
++	FREERDP_LOCAL BOOL ashell_avc444_render(YUV_CONTEXT* yuv, BYTE* const planes[3],
++	                                      const UINT32 strides[3], UINT32 height, DWORD format,
++	                                      BYTE* dst, UINT32 step, const RECTANGLE_16* rects,
++	                                      UINT32 count);
++
++	/* Create a GDI AVC surface with its decode preference and dimensions set before Init. */
++	FREERDP_LOCAL H264_CONTEXT* ashell_h264_gdi_new(UINT32 width, UINT32 height);
+ 
+ #ifdef WITH_MEDIACODEC
+ 	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_mediacodec;
+--- a/libfreerdp/codec/h264.c
++++ b/libfreerdp/codec/h264.c
+@@ -32,6 +32,7 @@
+ #include <freerdp/log.h>
+ #include <freerdp/codec/region.h>
+ #include <freerdp/codecs.h>
++#include <freerdp/gdi/region.h>
+ 
+ #include "h264.h"
+ 
+@@ -307,17 +308,99 @@
+ static void h264_last_decode_begin(H264_CONTEXT* h264)
+ {
+ 	WINPR_ASSERT(h264);
+-	const FREERDP_DECODE_RESULT result = { .status = FREERDP_DECODE_FAILED,
+-		                                   .backend =
+-		                                       h264->subsystem ? h264->subsystem->name : nullptr };
++	const char* backend = h264->subsystem ? h264->subsystem->name : nullptr;
++	if (h264->ashellAvcRecovery)
++		backend = "MediaFoundation";
++	const FREERDP_DECODE_RESULT result = { .status = FREERDP_DECODE_FAILED, .backend = backend };
+ 	h264->lastDecode = result;
+ }
+ 
++BOOL ashell_avc_idr(const BYTE* data, size_t length, BOOL withParameterSets)
++{
++	BOOL sps = FALSE;
++	BOOL pps = FALSE;
++	if (!data || length < 4)
++		return FALSE;
++
++	for (size_t i = 0; i <= length - 4; i++)
++	{
++		if (data[i] || data[i + 1] || data[i + 2] != 1)
++			continue;
++		const BYTE type = data[i + 3] & 0x1f;
++		if (type >= 1 && type <= 5)
++			return type == 5 && (!withParameterSets || (sps && pps));
++		sps |= type == 7;
++		pps |= type == 8;
++		i += 3;
++	}
++	return FALSE;
++}
++
++void ashell_avc_discard(H264_CONTEXT* h264)
++{
++	if (h264->pSystemData && h264->subsystem)
++		IFCALL(h264->subsystem->Uninit, h264);
++	h264->hwAccel = FALSE;
++	h264->ashellAvcRecovery = TRUE;
++	h264->lastDecode.backend = "MediaFoundation";
++	WLog_Print(h264->log, WLOG_WARN, "AVC references lost; awaiting independent software refresh");
++}
++
++BOOL ashell_full_surface(const RECTANGLE_16* rects, UINT32 count, UINT32 w, UINT32 h)
++{
++	if (!count || !rects || !w || !h)
++		return FALSE;
++	if (count == 1)
++		return rects[0].left == 0 && rects[0].top == 0 && rects[0].right >= w &&
++		       rects[0].bottom >= h;
++
++	/* Callers already validated rectangles against the surface and bounded the work. */
++	REGION16 region = WINPR_C_ARRAY_INIT;
++	region16_init(&region);
++	BOOL full = FALSE;
++	for (UINT32 i = 0; i < count; i++)
++	{
++		const RECTANGLE_16 clipped = { rects[i].left, rects[i].top,
++		                               (UINT16)MIN(rects[i].right, w),
++		                               (UINT16)MIN(rects[i].bottom, h) };
++		if ((clipped.left < clipped.right) && (clipped.top < clipped.bottom) &&
++		    !region16_union_rect(&region, &region, &clipped))
++			goto out;
++	}
++	UINT32 combinedCount = 0;
++	const RECTANGLE_16* combined = region16_rects(&region, &combinedCount);
++	UINT64 covered = 0;
++	for (UINT32 i = 0; i < combinedCount; i++)
++		covered += (UINT64)(combined[i].right - combined[i].left) *
++		           (combined[i].bottom - combined[i].top);
++	full = covered == (UINT64)w * h;
++out:
++	region16_uninit(&region);
++	return full;
++}
++
++static BOOL ashell_avc_restore(H264_CONTEXT* h264, const BYTE* data, UINT32 length, BOOL full)
++{
++	if (!full || !ashell_avc_idr(data, length, TRUE))
++		return FALSE;
++
++	/* A newly opened software transform needs its own parameters and reference. Reset
++	 * also retires both AVC444 plane caches before any new layer can be accepted. */
++	const BOOL ok = h264_context_reset(h264, h264->width, h264->height);
++	h264->ashellAvcRecovery = TRUE;
++	h264_last_decode_begin(h264);
++	h264->lastDecode.backend = "MediaFoundation";
++	return ok;
++}
++
+ BOOL h264_context_get_last_decode(const H264_CONTEXT* h264, FREERDP_DECODE_RESULT* result)
+ {
+ 	if (!h264 || !result)
+ 		return FALSE;
+ 	*result = h264->lastDecode;
++	if (result->status != FREERDP_DECODE_PICTURE && result->backend &&
++	    (strcmp(result->backend, "MediaFoundation-D3D11") == 0))
++		result->backend = "MediaFoundation";
+ 	return TRUE;
+ }
+ 
+@@ -350,8 +433,22 @@
+ 	if (!isRegionWorkValid(h264->log, nDstWidth, nDstHeight, regionRects, numRegionRects))
+ 		return -1017;
+ 
++	const BOOL recovering = h264->ashellAvcRecovery;
++	const UINT32 refreshWidth = h264->ashellWidth ? h264->ashellWidth : nDstWidth;
++	const UINT32 refreshHeight = h264->ashellHeight ? h264->ashellHeight : nDstHeight;
++	if (recovering &&
++	    !ashell_avc_restore(h264, pSrcData, SrcSize,
++	                        ashell_full_surface(regionRects, numRegionRects, refreshWidth,
++	                                            refreshHeight)))
++		return -1;
++
+ 	status = log_decompress(h264, pSrcData, SrcSize, regionRects, numRegionRects);
+-
++	if (recovering && status <= 0)
++	{
++		if (h264->pSystemData)
++			ashell_avc_discard(h264);
++		return -1;
++	}
+ 	if (status == 0)
+ 	{
+ 		h264->lastDecode.status = FREERDP_DECODE_NO_PICTURE;
+@@ -364,7 +461,8 @@
+ 	if (h264->yuv444)
+ 	{
+ 		if (!yuv444_planes_decode(h264, DstFormat, pDstData, nDstStep, regionRects, numRegionRects))
+-			return -1002;
++			goto conversion_failed;
++		h264->ashellAvcRecovery = FALSE;
+ 		h264->lastDecode.status = FREERDP_DECODE_PICTURE;
+ 		return 1;
+ 	}
+@@ -375,7 +473,8 @@
+ 		const UINT32 nv12Stride[2] = { h264->iStride[0], h264->iStride[1] };
+ 		if (!yuv420_context_decode_nv12(h264->yuv, pNV12, nv12Stride, h264->YUVHeight, DstFormat,
+ 		                                pDstData, nDstStep, regionRects, numRegionRects))
+-			return -1002;
++			goto conversion_failed;
++		h264->ashellAvcRecovery = FALSE;
+ 		h264->lastDecode.status = FREERDP_DECODE_PICTURE;
+ 		return 1;
+ 	}
+@@ -385,10 +484,16 @@
+ 	pYUVData[2] = h264->pYUVData[2];
+ 	if (!yuv420_context_decode(h264->yuv, pYUVData, h264->iStride, h264->YUVHeight, DstFormat,
+ 	                           pDstData, nDstStep, regionRects, numRegionRects))
+-		return -1002;
+-
++		goto conversion_failed;
++
++	h264->ashellAvcRecovery = FALSE;
+ 	h264->lastDecode.status = FREERDP_DECODE_PICTURE;
+ 	return 1;
++
++conversion_failed:
++	if (recovering)
++		ashell_avc_discard(h264);
++	return -1002;
+ }
+ 
+ WINPR_ATTR_NODISCARD
+@@ -1420,10 +1525,64 @@
+ 	if (!isRegionWorkValid(h264->log, nDstWidth, nDstHeight, auxRegionRects, numAuxRegionRect))
+ 		return -1018;
+ 
++	if (op == 0 && (!pAuxSrcData || !AuxSrcSize))
++		return -1001;
++
++	const BOOL recovering = h264->ashellAvcRecovery;
++	const UINT32 refreshWidth = h264->ashellWidth ? h264->ashellWidth : nDstWidth;
++	const UINT32 refreshHeight = h264->ashellHeight ? h264->ashellHeight : nDstHeight;
++	if (recovering &&
++	    (op != 0 ||
++	     !ashell_full_surface(auxRegionRects, numAuxRegionRect, refreshWidth, refreshHeight) ||
++	     !ashell_avc_restore(h264, pSrcData, SrcSize,
++	                         ashell_full_surface(regionRects, numRegionRects, refreshWidth,
++	                                             refreshHeight))))
++		return -1;
++
+ 	switch (op)
+ 	{
+ 		case 0: /* YUV420 in stream 1
+ 		         * Chroma420 in stream 2 */
++#ifdef WITH_MEDIA_FOUNDATION
++			if (h264->subsystem == &g_Subsystem_MF)
++			{
++				const BOOL mainOk = avc444_process_rects(
++				    h264, pSrcData, SrcSize, nullptr, DstFormat, nDstStep, nDstWidth,
++				    nDstHeight, regionRects, numRegionRects, AVC444_LUMA, &picture);
++				if (!mainOk)
++				{
++					if (h264->pSystemData)
++						ashell_avc_discard(h264);
++					break;
++				}
++				if (!picture)
++				{
++					ashell_avc_discard(h264);
++					break;
++				}
++
++				const UINT32 mainStride = h264->iYUV444Stride[0];
++				BOOL auxiliary = FALSE;
++				const BOOL auxOk = avc444_process_rects(
++				    h264, pAuxSrcData, AuxSrcSize, nullptr, DstFormat, nDstStep, nDstWidth,
++				    nDstHeight, auxRegionRects, numAuxRegionRect, chroma, &auxiliary);
++				/* Publish only after both planes are assembled in this decoder generation. */
++				if (!auxOk || !auxiliary || mainStride != h264->iYUV444Stride[0] ||
++				    !ashell_avc444_render(h264->yuv, h264->pYUV444Data, h264->iYUV444Stride,
++				                          nDstHeight, DstFormat, pDstData, nDstStep,
++				                          regionRects, numRegionRects) ||
++				    !ashell_avc444_render(h264->yuv, h264->pYUV444Data, h264->iYUV444Stride,
++				                          nDstHeight, DstFormat, pDstData, nDstStep,
++				                          auxRegionRects, numAuxRegionRect))
++				{
++					if (h264->pSystemData)
++						ashell_avc_discard(h264);
++					break;
++				}
++				status = 0;
++				break;
++			}
++#endif
+ 			if (!avc444_process_rects(h264, pSrcData, SrcSize, pDstData, DstFormat, nDstStep,
+ 			                          nDstWidth, nDstHeight, regionRects, numRegionRects,
+ 			                          AVC444_LUMA, &picture))
+@@ -1438,6 +1597,10 @@
+ 			break;
+ 
+ 		case 2: /* Chroma420 in stream 1 */
++#ifdef WITH_MEDIA_FOUNDATION
++			if (h264->subsystem == &g_Subsystem_MF && !h264->pYUV444Data[0])
++				break;
++#endif
+ 			if (!avc444_process_rects(h264, pSrcData, SrcSize, pDstData, DstFormat, nDstStep,
+ 			                          nDstWidth, nDstHeight, regionRects, numRegionRects, chroma,
+ 			                          &picture))
+@@ -1462,7 +1625,15 @@
+ 	}
+ 
+ 	if (status == 0)
++	{
++		if (picture)
++			h264->ashellAvcRecovery = FALSE;
+ 		h264->lastDecode.status = picture ? FREERDP_DECODE_PICTURE : FREERDP_DECODE_NO_PICTURE;
++	}
++#ifdef WITH_MEDIA_FOUNDATION
++	else if (op <= 2 && h264->subsystem == &g_Subsystem_MF && h264->pSystemData)
++		ashell_avc_discard(h264);
++#endif
+ 
+ #if defined(AVC444_FRAME_STAT)
+ 
+@@ -1549,6 +1720,7 @@
+ 		return FALSE;
+ 
+ 	h264->subsystem = nullptr;
++	memset(&h264->lastDecode, 0, sizeof(h264->lastDecode));
+ 	h264->yuv444 = FALSE;
+ 	h264->nv12 = FALSE;
+ 	if (!InitOnceExecuteOnce(&subsystems_once, h264_register_subsystems, nullptr, nullptr))
+@@ -1588,6 +1760,8 @@
+ 		h264->pOldYUVData[x] = nullptr;
+ 		h264->pYUV444Data[x] = nullptr;
+ 		h264->pOldYUV444Data[x] = nullptr;
++		h264->iYUV444Size[x] = 0;
++		h264->iYUV444Stride[x] = 0;
+ 	}
+ 	winpr_aligned_free(h264->lumaData);
+ 	h264->lumaData = nullptr;
+@@ -1621,6 +1795,7 @@
+ 	h264->width = width;
+ 	h264->frameWidth = width;
+ 	h264->height = height;
++	h264->ashellAvcRecovery = FALSE;
+ 
+ 	if (!h264_context_init(h264))
+ 		return FALSE;
+@@ -1633,7 +1808,8 @@
+ 	return h264_context_new_ex(Compressor, FALSE, FALSE);
+ }
+ 
+-H264_CONTEXT* h264_context_new_ex(BOOL Compressor, BOOL hevc, BOOL hevc444)
++static H264_CONTEXT* h264_context_new_internal(BOOL Compressor, BOOL hevc, BOOL hevc444,
++                                               UINT32 width, UINT32 height, BOOL preferHardware)
+ {
+ 	H264_CONTEXT* h264 = (H264_CONTEXT*)calloc(1, sizeof(H264_CONTEXT));
+ 	if (!h264)
+@@ -1647,6 +1823,10 @@
+ 	h264->hevc = hevc;
+ 	h264->hevc444 = hevc444;
+ 	h264->Compressor = Compressor;
++	h264->hwAccel = preferHardware;
++	h264->width = width;
++	h264->frameWidth = width;
++	h264->height = height;
+ 	if (Compressor)
+ 	{
+ 		/* Default compressor settings, may be changed by caller */
+@@ -1658,7 +1838,7 @@
+ 		goto fail;
+ 
+ 	h264->yuv = yuv_context_new(Compressor, 0);
+-	if (!h264->yuv)
++	if (!h264->yuv || ((width || height) && !yuv_context_reset(h264->yuv, width, height)))
+ 		goto fail;
+ 
+ 	return h264;
+@@ -1669,6 +1849,18 @@
+ 	h264_context_free(h264);
+ 	WINPR_PRAGMA_DIAG_POP
+ 	return nullptr;
++}
++
++H264_CONTEXT* h264_context_new_ex(BOOL Compressor, BOOL hevc, BOOL hevc444)
++{
++	return h264_context_new_internal(Compressor, hevc, hevc444, 0, 0, FALSE);
++}
++
++H264_CONTEXT* ashell_h264_gdi_new(UINT32 width, UINT32 height)
++{
++	if (!width || !height || width > UINT16_MAX || height > UINT16_MAX)
++		return nullptr;
++	return h264_context_new_internal(FALSE, FALSE, FALSE, width, height, TRUE);
+ }
+ 
+ void h264_context_free(H264_CONTEXT* h264)
+@@ -1802,6 +1994,12 @@
+ 		case H264_CONTEXT_OPTION_USAGETYPE:
+ 			return h264->UsageType;
+ 		case H264_CONTEXT_OPTION_HW_ACCEL:
++#if defined(WITH_MEDIA_FOUNDATION)
++			if (!h264->Compressor && h264->subsystem == &g_Subsystem_MF)
++				return (h264->lastDecode.status == FREERDP_DECODE_PICTURE) &&
++				       h264->lastDecode.backend &&
++				       (strcmp(h264->lastDecode.backend, "MediaFoundation-D3D11") == 0);
++#endif
+ 			return h264->hwAccel;
+ 		case H264_CONTEXT_OPTION_HEVC:
+ 			return h264->hevc ? 1 : 0;
+--- a/libfreerdp/gdi/gfx.c
++++ b/libfreerdp/gdi/gfx.c
+@@ -22,9 +22,11 @@
+ #include <freerdp/config.h>
+ 
+ #include "../core/update.h"
++#include "../codec/h264.h"
+ 
+ #include <winpr/assert.h>
+ #include <winpr/cast.h>
++#include <winpr/interlocked.h>
+ #include <winpr/sysinfo.h>
+ 
+ #include <freerdp/api.h>
+@@ -39,6 +41,104 @@
+ /* Maximum number of rectangles kept in gdiGfxSurface::invalidRegion before it is replaced by its
+  * bounding box. */
+ #define GDI_GFX_MAX_INVALID_RECTS 256
++
++UINT64 ashell_gfx_damage_generation(RdpgfxClientContext* context)
++{
++	if (!context)
++		return 0;
++	return (UINT64)InterlockedCompareExchange64(&context->ashellDamageGeneration, 0, 0);
++}
++
++BOOL ashell_gfx_recovered(RdpgfxClientContext* context)
++{
++	if (!context || !context->custom || !context->ashellRecoveryStarted ||
++	    !context->GetSurfaceIds || !context->GetSurfaceData)
++		return FALSE;
++
++	EnterCriticalSection(&context->mux);
++	const rdpGdi* gdi = (const rdpGdi*)context->custom;
++	BOOL recovered = FALSE;
++	UINT16* ids = nullptr;
++	UINT16 count = 0;
++	if (gdi->gfx != context || gdi->inGfxFrame || context->ashellLostSurface ||
++	    context->GetSurfaceIds(context, &ids, &count) != CHANNEL_RC_OK || !ids || !count)
++		goto out;
++
++	for (UINT16 i = 0; i < count; i++)
++	{
++		const gdiGfxSurface* surface = context->GetSurfaceData(context, ids[i]);
++		if (!surface || surface->ashellNeedsRefresh ||
++		    ((surface->outputMapped || surface->windowMapped) &&
++		     (!surface->ashellVerified || surface->mappedWidth > surface->ashellWidth ||
++		      surface->mappedHeight > surface->ashellHeight)))
++			goto out;
++	}
++	recovered = TRUE;
++out:
++	free(ids);
++	LeaveCriticalSection(&context->mux);
++	return recovered;
++}
++
++static void ashell_gfx_damage(RdpgfxClientContext* context, gdiGfxSurface* surface)
++{
++	context->ashellRecoveryStarted = TRUE;
++	surface->ashellVerified = FALSE;
++	surface->ashellNeedsRefresh = TRUE;
++	(void)InterlockedIncrement64(&context->ashellDamageGeneration);
++}
++
++/* Copies may preserve verified pixels, but cannot prove a refresh. In quarantine an
++ * unverified source must never overwrite verified pixels. Keep the destination pending
++ * because skipping the copy also leaves content the server thinks it already updated. */
++static BOOL ashell_gfx_copy_allowed(RdpgfxClientContext* context, gdiGfxSurface* dest,
++                                    BOOL verified)
++{
++	if (verified)
++		return TRUE;
++	if (!context->ashellRecoveryStarted)
++	{
++		dest->ashellVerified = FALSE;
++		return TRUE;
++	}
++	ashell_gfx_damage(context, dest);
++	return FALSE;
++}
++
++#ifdef WITH_GFX_H264
++static BOOL ashell_gfx_refresh_candidate(const gdiGfxSurface* surface,
++                                         const RDPGFX_AVC420_BITMAP_STREAM* stream)
++{
++	return ashell_avc_idr(stream->data, stream->length, TRUE) &&
++	       ashell_full_surface(stream->meta.regionRects, stream->meta.numRegionRects,
++	                           surface->ashellWidth, surface->ashellHeight);
++}
++
++static void ashell_gfx_begin_avc(gdiGfxSurface* surface)
++{
++	H264_CONTEXT* h264 = surface->h264;
++	h264->ashellWidth = surface->ashellWidth;
++	h264->ashellHeight = surface->ashellHeight;
++	if (surface->ashellNeedsRefresh && !h264->ashellAvcRecovery)
++		ashell_avc_discard(h264);
++}
++
++static void ashell_gfx_complete_avc(gdiGfxSurface* surface,
++                                     const FREERDP_DECODE_RESULT* decoded)
++{
++	if (decoded->status != FREERDP_DECODE_PICTURE)
++		return;
++	if (surface->ashellNeedsRefresh)
++	{
++		if (!decoded->backend || strcmp(decoded->backend, "MediaFoundation") != 0 ||
++		    surface->h264->ashellAvcRecovery)
++			return;
++		surface->ashellNeedsRefresh = FALSE;
++		surface->ashellRefreshed = TRUE;
++	}
++	surface->ashellVerified = TRUE;
++}
++#endif
+ 
+ #if defined(WITH_GFX_AV1) || defined(WITH_GFX_H264)
+ /* A decoder's verdict for the channel's statistics, the time includes the colour conversion */
+@@ -212,6 +312,9 @@
+ 
+ 		memset(surface->data, 0xFF, (size_t)surface->scanline * surface->height);
+ 		region16_clear(&surface->invalidRegion);
++		surface->ashellVerified = FALSE;
++		if (surface->ashellRefreshed)
++			ashell_gfx_damage(context, surface);
+ 	}
+ 
+ 	free(pSurfaceIds);
+@@ -515,6 +618,10 @@
+ 		goto fail;
+ 
+ 	status = gdi_interFrameUpdate(gdi, context);
++	if (status == CHANNEL_RC_OK && !surface->ashellNeedsRefresh && cmd->left == 0 &&
++	    cmd->top == 0 && cmd->width >= surface->ashellWidth && cmd->height >= surface->ashellHeight &&
++	    cmd->width <= surface->width && cmd->height <= surface->height)
++		surface->ashellVerified = TRUE;
+ 
+ fail:
+ 	return status;
+@@ -891,21 +998,13 @@
+ 
+ 	if (!surface->h264)
+ 	{
+-		surface->h264 = h264_context_new(FALSE);
+-
++		/* D3D11 decode is independent of the GDI compositor. */
++		surface->h264 = ashell_h264_gdi_new(surface->width, surface->height);
+ 		if (!surface->h264)
+ 		{
+ 			WLog_ERR(TAG, "unable to create h264 context");
+-			return ERROR_NOT_ENOUGH_MEMORY;
++			return ERROR_INTERNAL_ERROR;
+ 		}
+-
+-		if (!h264_context_set_option(surface->h264, H264_CONTEXT_OPTION_HW_ACCEL,
+-		                             (UINT32)freerdp_settings_get_bool(gdi->context->settings,
+-		                                                               FreeRDP_SoftwareGdi) == 0))
+-			return ERROR_INTERNAL_ERROR;
+-
+-		if (!h264_context_reset(surface->h264, surface->width, surface->height))
+-			return ERROR_INTERNAL_ERROR;
+ 	}
+ 
+ 	if (!surface->h264)
+@@ -920,12 +1019,19 @@
+ 		return ERROR_INTERNAL_ERROR;
+ 
+ 	meta = &(bs->meta);
++	ashell_gfx_begin_avc(surface);
+ 	const UINT64 startNS = winpr_GetTickCount64NS();
+ 	rc = avc420_decompress(surface->h264, bs->data, bs->length, surface->data, surface->format,
+ 	                       surface->scanline, surface->width, surface->height, meta->regionRects,
+ 	                       meta->numRegionRects);
+ 
++	FREERDP_DECODE_RESULT decoded = WINPR_C_ARRAY_INIT;
++	if (h264_context_get_last_decode(surface->h264, &decoded) &&
++	    decoded.status == FREERDP_DECODE_FAILED)
++		ashell_gfx_damage(context, surface);
+ 	gdi_report_decode(context, cmd->codecId, startNS, surface);
++	if (decoded.status == FREERDP_DECODE_NO_PICTURE)
++		return CHANNEL_RC_OK;
+ 
+ 	if (rc < 0)
+ 	{
+@@ -946,8 +1052,13 @@
+ 		goto fail;
+ 
+ 	status = gdi_interFrameUpdate(gdi, context);
++	if (status == CHANNEL_RC_OK && !surface->ashellVerified &&
++	    ashell_gfx_refresh_candidate(surface, bs))
++		ashell_gfx_complete_avc(surface, &decoded);
+ 
+ fail:
++	if (status != CHANNEL_RC_OK)
++		ashell_gfx_damage(context, surface);
+ 	return status;
+ #else
+ 	return ERROR_NOT_SUPPORTED;
+@@ -1086,20 +1197,13 @@
+ 
+ 	if (!surface->h264)
+ 	{
+-		surface->h264 = h264_context_new(FALSE);
+-
++		/* D3D11 decode is independent of the GDI compositor. */
++		surface->h264 = ashell_h264_gdi_new(surface->width, surface->height);
+ 		if (!surface->h264)
+ 		{
+ 			WLog_ERR(TAG, "unable to create h264 context");
+-			return ERROR_NOT_ENOUGH_MEMORY;
++			return ERROR_INTERNAL_ERROR;
+ 		}
+-
+-		if (!h264_context_set_option(surface->h264, H264_CONTEXT_OPTION_HW_ACCEL,
+-		                             (UINT32)freerdp_settings_get_bool(gdi->context->settings,
+-		                                                               FreeRDP_SoftwareGdi) == 0))
+-			return ERROR_INTERNAL_ERROR;
+-		if (!h264_context_reset(surface->h264, surface->width, surface->height))
+-			return ERROR_INTERNAL_ERROR;
+ 	}
+ 
+ 	if (!surface->h264)
+@@ -1117,13 +1221,20 @@
+ 	avc2 = &bs->bitstream[1];
+ 	meta1 = &avc1->meta;
+ 	meta2 = &avc2->meta;
++	ashell_gfx_begin_avc(surface);
+ 	const UINT64 startNS = winpr_GetTickCount64NS();
+ 	rc = avc444_decompress(surface->h264, bs->LC, meta1->regionRects, meta1->numRegionRects,
+ 	                       avc1->data, avc1->length, meta2->regionRects, meta2->numRegionRects,
+ 	                       avc2->data, avc2->length, surface->data, surface->format,
+ 	                       surface->scanline, surface->width, surface->height, cmd->codecId);
+ 
++	FREERDP_DECODE_RESULT decoded = WINPR_C_ARRAY_INIT;
++	if (h264_context_get_last_decode(surface->h264, &decoded) &&
++	    decoded.status == FREERDP_DECODE_FAILED)
++		ashell_gfx_damage(context, surface);
+ 	gdi_report_decode(context, cmd->codecId, startNS, surface);
++	if (decoded.status == FREERDP_DECODE_NO_PICTURE)
++		return CHANNEL_RC_OK;
+ 
+ 	if (rc < 0)
+ 	{
+@@ -1157,8 +1268,15 @@
+ 		goto fail;
+ 
+ 	status = gdi_interFrameUpdate(gdi, context);
++	if (status == CHANNEL_RC_OK && !surface->ashellVerified &&
++	    bs->LC == 0 && ashell_gfx_refresh_candidate(surface, avc1) &&
++	    ashell_full_surface(meta2->regionRects, meta2->numRegionRects,
++	                        surface->ashellWidth, surface->ashellHeight))
++		ashell_gfx_complete_avc(surface, &decoded);
+ 
+ fail:
++	if (status != CHANNEL_RC_OK)
++		ashell_gfx_damage(context, surface);
+ 	return status;
+ #else
+ 	return ERROR_NOT_SUPPORTED;
+@@ -1607,6 +1725,9 @@
+ 	WINPR_ASSERT(gdi);
+ 	WINPR_ASSERT(gdi->context);
+ 	EnterCriticalSection(&context->mux);
++	WINPR_ASSERT(context->GetSurfaceData);
++	if (context->GetSurfaceData(context, createSurface->surfaceId))
++		goto fail;
+ 	surface = (gdiGfxSurface*)calloc(1, sizeof(gdiGfxSurface));
+ 
+ 	if (!surface)
+@@ -1626,6 +1747,8 @@
+ 	}
+ 
+ 	surface->surfaceId = createSurface->surfaceId;
++	surface->ashellWidth = createSurface->width;
++	surface->ashellHeight = createSurface->height;
+ 	surface->width = gfx_align_scanline(createSurface->width, 16);
+ 	surface->height = gfx_align_scanline(createSurface->height, 16);
+ 	surface->mappedWidth = createSurface->width;
+@@ -1699,6 +1822,9 @@
+ 
+ 	if (surface)
+ 	{
++		/* A deleted unresolved surface cannot be certified by a new surface with this ID. */
++		if (surface->ashellNeedsRefresh)
++			context->ashellLostSurface = TRUE;
+ 		if (surface->windowMapped)
+ 			rc = IFCALLRESULT(CHANNEL_RC_OK, context->UnmapWindowForSurface, context,
+ 			                  surface->windowId);
+@@ -1778,6 +1904,7 @@
+ 	if (!surface)
+ 		goto fail;
+ 
++	BOOL full = FALSE;
+ 	{
+ 		const BYTE b = solidFill->fillPixel.B;
+ 		const BYTE g = solidFill->fillPixel.G;
+@@ -1796,6 +1923,9 @@
+ 			if (!intersect_rect(rect, surface, &invalidRect))
+ 				goto fail;
+ 
++			full |= invalidRect.left == 0 && invalidRect.top == 0 &&
++			        invalidRect.right >= surface->ashellWidth &&
++			        invalidRect.bottom >= surface->ashellHeight;
+ 			const UINT32 nWidth = invalidRect.right - invalidRect.left;
+ 			const UINT32 nHeight = invalidRect.bottom - invalidRect.top;
+ 
+@@ -1872,6 +2002,12 @@
+ 
+ 			const UINT32 rwidth = rect.right - rect.left;
+ 			const UINT32 rheight = rect.bottom - rect.top;
++			if (!rwidth || !rheight ||
++			    !ashell_gfx_copy_allowed(context, surfaceDst,
++			                             surfaceSrc->ashellVerified &&
++			                                 rectSrc->right <= surfaceSrc->ashellWidth &&
++			                                 rectSrc->bottom <= surfaceSrc->ashellHeight))
++				continue;
+ 			if (!freerdp_image_copy(surfaceDst->data, surfaceDst->format, surfaceDst->scanline,
+ 			                        destPt->x, destPt->y, rwidth, rheight, surfaceSrc->data,
+ 			                        surfaceSrc->format, surfaceSrc->scanline, rectSrc->left,
+@@ -1967,6 +2103,8 @@
+ 
+ 	if (!cacheEntry->data)
+ 		goto fail;
++	cacheEntry->ashellVerified = surface->ashellVerified && rect->right <= surface->ashellWidth &&
++	                             rect->bottom <= surface->ashellHeight;
+ 
+ 	if (!freerdp_image_copy_no_overlap(cacheEntry->data, cacheEntry->format, cacheEntry->scanline,
+ 	                                   0, 0, cacheEntry->width, cacheEntry->height, surface->data,
+@@ -2032,6 +2170,9 @@
+ 
+ 		const UINT32 w = rect.right - rect.left;
+ 		const UINT32 h = rect.bottom - rect.top;
++		/* Persistent imports have no provenance in this GDI pipeline. */
++		if (!ashell_gfx_copy_allowed(context, surface, cacheEntry->ashellVerified))
++			continue;
+ 		if (!freerdp_image_copy_no_overlap(surface->data, surface->format, surface->scanline,
+ 		                                   destPt->x, destPt->y, w, h, cacheEntry->data,
+ 		                                   cacheEntry->format, cacheEntry->scanline, 0, 0, nullptr,
+@@ -2407,6 +2548,8 @@
+ 	rdpContext* context = gdi->context;
+ 	rdpSettings* settings = context->settings;
+ 
++	gfx->ashellRecoveryStarted = FALSE;
++	gfx->ashellLostSurface = FALSE;
+ 	gdi->gfx = gfx;
+ 	gfx->custom = (void*)gdi;
+ 	gfx->ResetGraphics = gdi_ResetGraphics;
+--- /dev/null
++++ b/libfreerdp/codec/h264_ashell_d3d11.h
+@@ -0,0 +1,335 @@
++/* Included by h264_mf.c in the AShell Windows x64 SDK. */
++typedef struct
++{
++	HMODULE dll;
++	ID3D11Device* device;
++	ID3D11DeviceContext* context;
++	IMFDXGIDeviceManager* manager;
++	ID3D11Texture2D* staging;
++	UINT width;
++	UINT height;
++	BOOL mapped;
++	BYTE* planes;
++	size_t planesSize;
++	LUID adapter;
++	UINT64 pictures;
++} ASHELL_D3D11;
++
++static const GUID ashell_d3d_aware = {
++	0x206b4fc8, 0xfcf9, 0x4c51, { 0xaf, 0xe3, 0x97, 0x64, 0x36, 0x9e, 0x33, 0xa0 }
++};
++
++/* Interface and profile GUIDs are local so the optional DLLs stay out of the import table. */
++static const GUID ashell_iid_dxgi_device = {
++	0x54ec77fa, 0x1377, 0x44e6, { 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c }
++};
++static const GUID ashell_iid_adapter1 = {
++	0x29038f61, 0x3839, 0x4626, { 0x91, 0xfd, 0x08, 0x68, 0x79, 0x01, 0x1a, 0x05 }
++};
++static const GUID ashell_iid_multithread = {
++	0x9b7e4e00, 0x342c, 0x4106, { 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0 }
++};
++static const GUID ashell_iid_video_device = {
++	0x10ec4d5b, 0x975a, 0x4689, { 0xb9, 0xe4, 0xd0, 0xaa, 0xc3, 0x0f, 0xe3, 0x33 }
++};
++static const GUID ashell_iid_texture = {
++	0x6f15aaf2, 0xd208, 0x4e89, { 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c }
++};
++static const GUID ashell_iid_dxgi_buffer = {
++	0xe7174cfa, 0x1c9e, 0x48b1, { 0x88, 0x66, 0x62, 0x62, 0x26, 0xbf, 0xc2, 0x58 }
++};
++static const GUID ashell_h264_vld = {
++	0x1b81be68, 0xa0c7, 0x11d3, { 0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5 }
++};
++
++typedef HRESULT(WINAPI* ashell_create_manager)(UINT*, IMFDXGIDeviceManager**);
++
++static void ashell_d3d_unmap(ASHELL_D3D11* d3d)
++{
++	if (d3d->mapped)
++	{
++		d3d->context->lpVtbl->Unmap(d3d->context, (ID3D11Resource*)d3d->staging, 0);
++		d3d->mapped = FALSE;
++	}
++}
++
++static void ashell_d3d_free(ASHELL_D3D11* d3d)
++{
++	ashell_d3d_unmap(d3d);
++	if (d3d->staging)
++		d3d->staging->lpVtbl->Release(d3d->staging);
++	if (d3d->manager)
++		d3d->manager->lpVtbl->Release(d3d->manager);
++	if (d3d->context)
++		d3d->context->lpVtbl->Release(d3d->context);
++	if (d3d->device)
++		d3d->device->lpVtbl->Release(d3d->device);
++	if (d3d->dll)
++		FreeLibrary(d3d->dll);
++	free(d3d->planes);
++	ZeroMemory(d3d, sizeof(*d3d));
++}
++
++static BOOL ashell_get_hardware_adapter(ID3D11Device* device, LUID* luid)
++{
++	IDXGIDevice* dxgi = nullptr;
++	IDXGIAdapter* adapter = nullptr;
++	IDXGIAdapter1* adapter1 = nullptr;
++	DXGI_ADAPTER_DESC1 desc = WINPR_C_ARRAY_INIT;
++	BOOL result = FALSE;
++	if (SUCCEEDED(device->lpVtbl->QueryInterface(device, &ashell_iid_dxgi_device, (void**)&dxgi)) &&
++	    SUCCEEDED(dxgi->lpVtbl->GetAdapter(dxgi, &adapter)) &&
++	    SUCCEEDED(adapter->lpVtbl->QueryInterface(adapter, &ashell_iid_adapter1, (void**)&adapter1)) &&
++	    SUCCEEDED(adapter1->lpVtbl->GetDesc1(adapter1, &desc)) &&
++	    !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
++	{
++		*luid = desc.AdapterLuid;
++		result = TRUE;
++	}
++	if (adapter1)
++		adapter1->lpVtbl->Release(adapter1);
++	if (adapter)
++		adapter->lpVtbl->Release(adapter);
++	if (dxgi)
++		dxgi->lpVtbl->Release(dxgi);
++	return result;
++}
++
++static BOOL ashell_supports_nv12(ID3D11Device* device)
++{
++	ID3D11VideoDevice* video = nullptr;
++	BOOL supported = FALSE;
++	if (FAILED(device->lpVtbl->QueryInterface(device, &ashell_iid_video_device, (void**)&video)))
++		return FALSE;
++
++	D3D11_VIDEO_DECODER_DESC desc = { .Guid = ashell_h264_vld, .SampleWidth = 128,
++		                             .SampleHeight = 128, .OutputFormat = DXGI_FORMAT_NV12 };
++	UINT count = 0;
++	const HRESULT hr =
++	    video->lpVtbl->CheckVideoDecoderFormat(video, &ashell_h264_vld, DXGI_FORMAT_NV12, &supported);
++	supported = SUCCEEDED(hr) && supported &&
++	            SUCCEEDED(video->lpVtbl->GetVideoDecoderConfigCount(video, &desc, &count)) && count > 0;
++	video->lpVtbl->Release(video);
++	return supported;
++}
++
++static BOOL ashell_d3d_attach(ASHELL_D3D11* d3d, HMODULE mfplat, IMFTransform* transform)
++{
++	IMFAttributes* attributes = nullptr;
++	ID3D10Multithread* multithread = nullptr;
++	UINT32 aware = FALSE;
++	UINT token = 0;
++	BOOL result = FALSE;
++	if (FAILED(transform->lpVtbl->GetAttributes(transform, &attributes)) || !attributes)
++		goto out;
++	if (FAILED(attributes->lpVtbl->GetUINT32(attributes, &ashell_d3d_aware, &aware)) || !aware)
++		goto out;
++
++	d3d->dll = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++	if (!d3d->dll)
++		goto out;
++	const PFN_D3D11_CREATE_DEVICE create =
++	    GetProcAddressAs(d3d->dll, "D3D11CreateDevice", PFN_D3D11_CREATE_DEVICE);
++	const ashell_create_manager createManager =
++	    GetProcAddressAs(mfplat, "MFCreateDXGIDeviceManager", ashell_create_manager);
++	if (!create || !createManager ||
++	    FAILED(create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
++	                  D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr,
++	                  0, D3D11_SDK_VERSION, &d3d->device, nullptr, &d3d->context)) ||
++	    !ashell_get_hardware_adapter(d3d->device, &d3d->adapter) || !ashell_supports_nv12(d3d->device))
++		goto out;
++
++	if (FAILED(d3d->context->lpVtbl->QueryInterface(d3d->context, &ashell_iid_multithread,
++	                                               (void**)&multithread)) &&
++	    FAILED(d3d->device->lpVtbl->QueryInterface(d3d->device, &ashell_iid_multithread,
++	                                              (void**)&multithread)))
++		goto out;
++	multithread->lpVtbl->SetMultithreadProtected(multithread, TRUE);
++	if (!multithread->lpVtbl->GetMultithreadProtected(multithread) ||
++	    FAILED(createManager(&token, &d3d->manager)) ||
++	    FAILED(d3d->manager->lpVtbl->ResetDevice(d3d->manager, (IUnknown*)d3d->device, token)))
++		goto out;
++
++	result = SUCCEEDED(transform->lpVtbl->ProcessMessage(transform, MFT_MESSAGE_SET_D3D_MANAGER,
++	                                                      (ULONG_PTR)d3d->manager));
++out:
++	if (multithread)
++		multithread->lpVtbl->Release(multithread);
++	if (attributes)
++		attributes->lpVtbl->Release(attributes);
++	/* A failed attach is followed by destroying the transform before the D3D objects. */
++	return result;
++}
++
++static HRESULT ashell_staging(ASHELL_D3D11* d3d, const D3D11_TEXTURE2D_DESC* source)
++{
++	if (d3d->staging && d3d->width == source->Width && d3d->height == source->Height)
++		return S_OK;
++
++	if (d3d->staging)
++	{
++		d3d->staging->lpVtbl->Release(d3d->staging);
++		d3d->staging = nullptr;
++	}
++	D3D11_TEXTURE2D_DESC desc = { .Width = source->Width, .Height = source->Height,
++		                         .MipLevels = 1, .ArraySize = 1, .Format = DXGI_FORMAT_NV12,
++		                         .SampleDesc = { 1, 0 }, .Usage = D3D11_USAGE_STAGING,
++		                         .CPUAccessFlags = D3D11_CPU_ACCESS_READ };
++	const HRESULT hr =
++	    d3d->device->lpVtbl->CreateTexture2D(d3d->device, &desc, nullptr, &d3d->staging);
++	if (FAILED(hr))
++		return hr;
++	d3d->width = desc.Width;
++	d3d->height = desc.Height;
++	return S_OK;
++}
++
++static HRESULT ashell_read_nv12(H264_CONTEXT* h264, ASHELL_D3D11* d3d, IMFSample* sample,
++                             UINT32 width, UINT32 height, UINT64 deadline, const char** stage)
++{
++	IMFMediaBuffer* buffer = nullptr;
++	IMFDXGIBuffer* dxgi = nullptr;
++	ID3D11Texture2D* texture = nullptr;
++	ID3D11Device* owner = nullptr;
++	D3D11_TEXTURE2D_DESC desc = WINPR_C_ARRAY_INIT;
++	D3D11_MAPPED_SUBRESOURCE map = WINPR_C_ARRAY_INIT;
++	DWORD count = 0;
++	UINT index = 0;
++	*stage = "readback-device";
++	HRESULT hr = d3d->device->lpVtbl->GetDeviceRemovedReason(d3d->device);
++	if (FAILED(hr))
++		goto out;
++	*stage = "GetBufferCount";
++	hr = sample->lpVtbl->GetBufferCount(sample, &count);
++	if (FAILED(hr))
++		goto out;
++	if (count != 1)
++	{
++		hr = E_UNEXPECTED;
++		goto out;
++	}
++	*stage = "GetBufferByIndex";
++	hr = sample->lpVtbl->GetBufferByIndex(sample, 0, &buffer);
++	if (FAILED(hr))
++		goto out;
++	*stage = "IMFDXGIBuffer";
++	hr = buffer->lpVtbl->QueryInterface(buffer, &ashell_iid_dxgi_buffer, (void**)&dxgi);
++	if (FAILED(hr))
++		goto out;
++	*stage = "GetResource";
++	hr = dxgi->lpVtbl->GetResource(dxgi, &ashell_iid_texture, (void**)&texture);
++	if (FAILED(hr))
++		goto out;
++	*stage = "GetSubresourceIndex";
++	hr = dxgi->lpVtbl->GetSubresourceIndex(dxgi, &index);
++	if (FAILED(hr))
++		goto out;
++
++	texture->lpVtbl->GetDevice(texture, &owner);
++	texture->lpVtbl->GetDesc(texture, &desc);
++	if (owner != d3d->device || desc.Format != DXGI_FORMAT_NV12 || desc.SampleDesc.Count != 1 ||
++	    !(desc.BindFlags & D3D11_BIND_DECODER) || desc.MipLevels != 1 || index >= desc.ArraySize ||
++	    !width || !height || width > desc.Width || height > desc.Height ||
++	    ((desc.Width | desc.Height) & 1u))
++	{
++		*stage = "NV12 descriptor";
++		hr = E_INVALIDARG;
++		goto out;
++	}
++	*stage = "CreateTexture2D staging";
++	hr = ashell_staging(d3d, &desc);
++	if (FAILED(hr))
++		goto out;
++
++	d3d->context->lpVtbl->CopySubresourceRegion(d3d->context, (ID3D11Resource*)d3d->staging, 0,
++	                                            0, 0, 0, (ID3D11Resource*)texture, index, nullptr);
++	d3d->context->lpVtbl->Flush(d3d->context);
++	*stage = "Map staging";
++	hr = DXGI_ERROR_WAS_STILL_DRAWING;
++	while (GetTickCount64() < deadline)
++	{
++		hr = d3d->context->lpVtbl->Map(d3d->context, (ID3D11Resource*)d3d->staging, 0,
++		                                            D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
++		if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
++		{
++			Sleep(1);
++			continue;
++		}
++		if (FAILED(hr))
++			goto out;
++		d3d->mapped = TRUE;
++		break;
++	}
++	if (!d3d->mapped)
++		goto out;
++	*stage = "mapped-device";
++	hr = d3d->device->lpVtbl->GetDeviceRemovedReason(d3d->device);
++	if (FAILED(hr))
++		goto out;
++	*stage = "mapped NV12 layout";
++	if (!map.pData || map.RowPitch < desc.Width)
++	{
++		hr = E_UNEXPECTED;
++		goto out;
++	}
++
++	/* Keep the YUV444 reconstruction stride stable even when the driver changes pitch.
++	 * The SIMD converters may read whole vectors at an edge, as in the software path. */
++	const UINT32 stride = (h264->width + 63u) & ~63u;
++	const UINT32 rowBytes = (width + 1u) & ~1u;
++	const UINT32 chromaRows = (height + 1u) / 2u;
++	if (rowBytes > stride)
++	{
++		hr = E_INVALIDARG;
++		goto out;
++	}
++	const size_t lumaBytes = (size_t)stride * height;
++	const size_t size = lumaBytes + (size_t)stride * chromaRows + 64u;
++	if (size > d3d->planesSize)
++	{
++		BYTE* next = realloc(d3d->planes, size);
++		if (!next)
++		{
++			*stage = "allocate NV12 planes";
++			hr = E_OUTOFMEMORY;
++			goto out;
++		}
++		d3d->planes = next;
++		d3d->planesSize = size;
++	}
++
++	/* DXGI places UV behind all allocated luma rows, including coded-height padding. */
++	const BYTE* y = map.pData;
++	const BYTE* uv = y + (size_t)map.RowPitch * desc.Height;
++	const BYTE* sources[] = { y, uv };
++	BYTE* targets[] = { d3d->planes, d3d->planes + lumaBytes };
++	const UINT32 heights[] = { height, chromaRows };
++	for (size_t plane = 0; plane < ARRAYSIZE(sources); plane++)
++	{
++		for (UINT32 row = 0; row < heights[plane]; row++)
++		{
++			BYTE* dst = targets[plane] + (size_t)stride * row;
++			CopyMemory(dst, sources[plane] + (size_t)map.RowPitch * row, rowBytes);
++			ZeroMemory(dst + rowBytes, stride - rowBytes);
++		}
++	}
++	ZeroMemory(d3d->planes + size - 64u, 64u);
++	h264_set_decoded_nv12(h264, targets[0], stride, targets[1], stride, width, height);
++	h264->lastDecode.backend = "MediaFoundation-D3D11";
++	d3d->pictures++;
++	WLog_Print(h264->log, d3d->pictures == 1 ? WLOG_INFO : WLOG_TRACE,
++	           "D3D11 NV12 adapter=%08" PRIx32 ":%08" PRIx32 " subresource=%u pictures=%" PRIu64,
++	           (UINT32)d3d->adapter.HighPart, (UINT32)d3d->adapter.LowPart, index, d3d->pictures);
++	hr = S_OK;
++out:
++	ashell_d3d_unmap(d3d);
++	if (owner)
++		owner->lpVtbl->Release(owner);
++	if (texture)
++		texture->lpVtbl->Release(texture);
++	if (dxgi)
++		dxgi->lpVtbl->Release(dxgi);
++	if (buffer)
++		buffer->lpVtbl->Release(buffer);
++	return hr;
++}
+--- a/libfreerdp/codec/yuv.c
++++ b/libfreerdp/codec/yuv.c
+@@ -8,6 +8,7 @@
+ #include <freerdp/primitives.h>
+ #include <freerdp/log.h>
+ #include <freerdp/codec/yuv.h>
++#include "h264.h"
+ 
+ #define TAG FREERDP_TAG("codec")
+ 
+@@ -815,7 +816,6 @@
+ 	WINPR_ASSERT(iStride);
+ 	WINPR_ASSERT(pYUVDstData);
+ 	WINPR_ASSERT(iDstStride);
+-	WINPR_ASSERT(dest);
+ 	WINPR_ASSERT(regionRects || (numRegionRects == 0));
+ 
+ 	if (context->encoder)
+@@ -827,10 +827,17 @@
+ 	                      numRegionRects, nv12))
+ 		return FALSE;
+ 
+-	const BYTE* pYUVCDstData[3] = { pYUVDstData[0], pYUVDstData[1], pYUVDstData[2] };
+-
+-	return pool_decode(context, yuv444_process_work_callback, pYUVCDstData, iDstStride,
+-	                   srcYuvHeight, DstFormat, dest, nDstStep, regionRects, numRegionRects);
++	return !dest || ashell_avc444_render(context, pYUVDstData, iDstStride, srcYuvHeight,
++	                                     DstFormat, dest, nDstStep, regionRects, numRegionRects);
++}
++
++BOOL ashell_avc444_render(YUV_CONTEXT* yuv, BYTE* const planes[3], const UINT32 strides[3],
++                          UINT32 height, DWORD format, BYTE* dst, UINT32 step,
++                          const RECTANGLE_16* rects, UINT32 count)
++{
++	const BYTE* src[3] = { planes[0], planes[1], planes[2] };
++	return pool_decode(yuv, yuv444_process_work_callback, src, strides, height, format,
++	                   dst, step, rects, count);
+ }
+ 
+ BOOL yuv444_context_decode(YUV_CONTEXT* WINPR_RESTRICT context, BYTE type,
+--- a/libfreerdp/codec/test/TestFreeRDPCodecH264.c
++++ b/libfreerdp/codec/test/TestFreeRDPCodecH264.c
+@@ -20,6 +20,7 @@
+ 
+ #if defined(_WIN32) && defined(WITH_MEDIA_FOUNDATION)
+ #include <windows.h>
++#include <freerdp/gdi/gfx.h>
+ #endif
+ 
+ #if defined(WITH_MEDIA_FOUNDATION) || defined(WITH_OPENH264) || defined(WITH_VIDEO_FFMPEG) || \
+@@ -1282,12 +1283,84 @@
+ 	else if (!checkLastDecode(h264, FREERDP_DECODE_FAILED))
+ 		goto fail;
+ 
++#if defined(WITH_MEDIA_FOUNDATION)
++	/* This input is deliberately dependent; a fresh MF decoder must refuse it
++	 * without waiting for a picture or claiming any output. */
++	if (!h264_context_reset(h264, 64, 64))
++		goto fail;
++	for (size_t plane = 0; plane < 3; plane++)
++	{
++		if (h264->pYUV444Data[plane] || h264->pOldYUV444Data[plane] ||
++		    h264->iYUV444Stride[plane] || h264->iYUV444Size[plane])
++			goto fail;
++	}
++	memset(dst, 0xA5, sizeof(dst));
++	if (avc444_decompress(h264, 0, &full, 1, avc444_p, sizeof(avc444_p), &full, 1, avc444_idr,
++	                      sizeof(avc444_idr), dst, format, stride, 64, 64, codec) >= 0 ||
++	    !checkLastDecode(h264, FREERDP_DECODE_FAILED))
++		goto fail;
++	for (size_t i = 0; i < sizeof(dst); i++)
++		if (dst[i] != 0xA5)
++			goto fail;
++#endif
++
+ 	/* an op that does not exist */
+ 	if (avc444_decompress(h264, 3, &full, 1, avc444_p, sizeof(avc444_p), nullptr, 0, nullptr, 0,
+ 	                      dst, format, stride, 64, 64, codec) >= 0)
+ 		goto fail;
+ 	if (!checkLastDecode(h264, FREERDP_DECODE_FAILED))
+ 		goto fail;
++
++#if defined(WITH_MEDIA_FOUNDATION)
++	/* The main layer produces a picture; the auxiliary AUD alone cannot. Neither
++	 * layer may reach the destination. A later P-frame must still be rejected. */
++	const BYTE aud[] = { 0, 0, 1, 9, 0x10 };
++	if (avc444_decompress(h264, 0, &full, 1, avc444_idr, sizeof(avc444_idr), &full, 1,
++	                      aud, sizeof(aud), dst, format, stride, 64, 64, codec) >= 0 ||
++	    !checkLastDecode(h264, FREERDP_DECODE_FAILED) ||
++	    avc444_decompress(h264, 2, &full, 1, avc444_p, sizeof(avc444_p), nullptr, 0, nullptr, 0,
++	                      dst, format, stride, 64, 64, codec) >= 0 ||
++	    !checkLastDecode(h264, FREERDP_DECODE_FAILED))
++		goto fail;
++	for (size_t i = 0; i < sizeof(dst); i++)
++		if (dst[i] != 0xA5)
++			goto fail;
++
++	/* Same context, independent main layer with SPS/PPS followed by its dependent
++	 * auxiliary layer. Recovery must produce the same pixels as a fresh decoder. */
++	BYTE expected[sizeof(dst)] = WINPR_C_ARRAY_INIT;
++	H264_CONTEXT* fresh = h264_context_new(FALSE);
++	if (!fresh)
++		goto fail;
++	const BOOL baseline = h264_context_reset(fresh, 64, 64) &&
++	                      (avc444_decompress(fresh, 0, &full, 1, avc444_idr, sizeof(avc444_idr),
++	                                         &full, 1, avc444_p, sizeof(avc444_p), expected,
++	                                         format, stride, 64, 64, codec) == 0) &&
++	                      checkLastDecode(fresh, FREERDP_DECODE_PICTURE);
++	h264_context_free(fresh);
++	const RECTANGLE_16 tiles[] = { { 0, 0, 32, 64 }, { 32, 0, 64, 64 } };
++	FREERDP_DECODE_RESULT recovered = WINPR_C_ARRAY_INIT;
++	if (!baseline ||
++	    avc444_decompress(h264, 0, tiles, 1, avc444_idr, sizeof(avc444_idr), &full, 1, avc444_p,
++	                      sizeof(avc444_p), dst, format, stride, 64, 64, codec) >= 0 ||
++	    !checkLastDecode(h264, FREERDP_DECODE_FAILED) ||
++	    avc444_decompress(h264, 0, tiles, ARRAYSIZE(tiles), avc444_idr, sizeof(avc444_idr),
++	                      tiles, ARRAYSIZE(tiles), avc444_p, sizeof(avc444_p), dst, format, stride,
++	                      64, 64, codec) != 0 ||
++	    !checkLastDecode(h264, FREERDP_DECODE_PICTURE) ||
++	    !h264_context_get_last_decode(h264, &recovered) ||
++	    strcmp(recovered.backend, "MediaFoundation") != 0)
++		goto fail;
++	for (size_t plane = 0; plane < 3; plane++)
++	{
++		if (!h264->pYUV444Data[plane] || !h264->pOldYUV444Data[plane] ||
++		    !h264->iYUV444Stride[plane] || !h264->iYUV444Size[plane])
++			goto fail;
++	}
++	for (size_t i = 0; i < sizeof(dst); i += 4)
++		if (memcmp(&dst[i], &expected[i], 3) != 0)
++			goto fail;
++#endif
+ 
+ 	rc = TRUE;
+ fail:
+@@ -1702,6 +1775,222 @@
+ 
+ #endif
+ 
++#if defined(_WIN32) && defined(WITH_MEDIA_FOUNDATION) && defined(WITH_GFX_H264)
++typedef struct
++{
++	void* surfaces[2];
++	void* cache[2];
++} GFX_RECOVERY_FIXTURE;
++
++static void* testGetSurface(RdpgfxClientContext* gfx, UINT16 id)
++{
++	GFX_RECOVERY_FIXTURE* fixture = gfx->handle;
++	return id < ARRAYSIZE(fixture->surfaces) ? fixture->surfaces[id] : nullptr;
++}
++
++static UINT testSetSurface(RdpgfxClientContext* gfx, UINT16 id, void* data)
++{
++	GFX_RECOVERY_FIXTURE* fixture = gfx->handle;
++	if (id >= ARRAYSIZE(fixture->surfaces))
++		return ERROR_INVALID_PARAMETER;
++	fixture->surfaces[id] = data;
++	return CHANNEL_RC_OK;
++}
++
++static UINT testGetSurfaceIds(RdpgfxClientContext* gfx, UINT16** ids, UINT16* count)
++{
++	*count = 0;
++	*ids = calloc(2, sizeof(UINT16));
++	if (!*ids)
++		return ERROR_OUTOFMEMORY;
++	for (UINT16 id = 0; id < 2; id++)
++	{
++		if (testGetSurface(gfx, id))
++			(*ids)[(*count)++] = id;
++	}
++	return CHANNEL_RC_OK;
++}
++
++static void* testGetCache(RdpgfxClientContext* gfx, UINT16 id)
++{
++	GFX_RECOVERY_FIXTURE* fixture = gfx->handle;
++	return id < ARRAYSIZE(fixture->cache) ? fixture->cache[id] : nullptr;
++}
++
++static UINT testSetCache(RdpgfxClientContext* gfx, UINT16 id, void* data)
++{
++	GFX_RECOVERY_FIXTURE* fixture = gfx->handle;
++	if (id >= ARRAYSIZE(fixture->cache))
++		return ERROR_INVALID_PARAMETER;
++	fixture->cache[id] = data;
++	return CHANNEL_RC_OK;
++}
++
++static BOOL testSurfaceAvc(RdpgfxClientContext* gfx, UINT16 id, BOOL independent,
++                            RECTANGLE_16* rects, UINT32 count, FREERDP_DECODE_STATUS expected)
++{
++	RDPGFX_AVC420_BITMAP_STREAM stream = { .meta = { .numRegionRects = count, .regionRects = rects },
++	                                      .data = (BYTE*)(independent ? avc444_idr : avc444_p),
++	                                      .length = independent ? sizeof(avc444_idr) : sizeof(avc444_p) };
++	const RDPGFX_SURFACE_COMMAND command = { .surfaceId = id, .codecId = RDPGFX_CODECID_AVC420,
++	                                        .format = PIXEL_FORMAT_BGRX32, .extra = &stream };
++	gdiGfxSurface* surface = testGetSurface(gfx, id);
++	return gfx->SurfaceCommand(gfx, &command) == CHANNEL_RC_OK &&
++	       checkLastDecode(surface->h264, expected);
++}
++
++static BOOL testGfxRecovery(void)
++{
++	BOOL passed = FALSE;
++	BOOL initialized = FALSE;
++	freerdp* instance = freerdp_new();
++	GFX_RECOVERY_FIXTURE fixture = WINPR_C_ARRAY_INIT;
++	RdpgfxClientContext gfx = { .handle = &fixture, .GetSurfaceIds = testGetSurfaceIds,
++	                            .GetSurfaceData = testGetSurface, .SetSurfaceData = testSetSurface,
++	                            .GetCacheSlotData = testGetCache, .SetCacheSlotData = testSetCache };
++	rdpGdi gdi = { .inGfxFrame = TRUE, .log = WLog_Get("com.freerdp.test.gfx") };
++	/* Leave pixels on the surfaces so that the channel requires no display backend. */
++	if (!instance || !freerdp_context_new(instance))
++		goto out;
++	gdi.context = instance->context;
++	const BOOL ready = gdi_graphics_pipeline_init(&gdi, &gfx);
++	initialized = TRUE;
++	if (!ready || !gfx.SurfaceCommand || ashell_gfx_recovered(&gfx) ||
++	    ashell_gfx_damage_generation(&gfx) != 0)
++		goto out;
++
++	for (UINT16 id = 0; id < 2; id++)
++	{
++		const RDPGFX_CREATE_SURFACE_PDU create = { .surfaceId = id, .width = 64, .height = 64,
++		                                           .pixelFormat = GFX_PIXEL_FORMAT_XRGB_8888 };
++		if (gfx.CreateSurface(&gfx, &create) != CHANNEL_RC_OK)
++			goto out;
++		gdiGfxSurface* surface = testGetSurface(&gfx, id);
++		surface->h264 = h264_context_new(FALSE);
++		if (!surface->h264 || !h264_context_reset(surface->h264, 64, 64))
++			goto out;
++	}
++	gdiGfxSurface* first = testGetSurface(&gfx, 0);
++	gdiGfxSurface* second = testGetSurface(&gfx, 1);
++	RECTANGLE_16 full = { 0, 0, 64, 64 };
++	if (!testSurfaceAvc(&gfx, 0, FALSE, &full, 1, FREERDP_DECODE_FAILED) ||
++	    ashell_gfx_damage_generation(&gfx) != 1 ||
++	    !testSurfaceAvc(&gfx, 1, FALSE, &full, 1, FREERDP_DECODE_FAILED) ||
++	    ashell_gfx_damage_generation(&gfx) != 2)
++		goto out;
++
++	RECTANGLE_16 sparse[257];
++	for (UINT16 i = 0; i < ARRAYSIZE(sparse) - 1; i++)
++	{
++		const UINT16 x = (i % 32) * 2;
++		const UINT16 y = (i / 32) * 2;
++		sparse[i] = (RECTANGLE_16){ x, y, x + 1, y + 1 };
++	}
++	sparse[ARRAYSIZE(sparse) - 1] = (RECTANGLE_16){ 63, 63, 64, 64 };
++	const RDPGFX_SOLID_FILL_PDU fill = { .surfaceId = 0,
++	                                     .fillPixel = { .R = 255, .G = 0, .B = 255 },
++	                                     .fillRectCount = ARRAYSIZE(sparse), .fillRects = sparse };
++	if (gfx.SolidFill(&gfx, &fill) != CHANNEL_RC_OK ||
++	    region16_n_rects(&first->invalidRegion) != 1 ||
++	    memcmp(region16_extents(&first->invalidRegion), &full, sizeof(full)) != 0 ||
++	    !testSurfaceAvc(&gfx, 0, TRUE, sparse, ARRAYSIZE(sparse), FREERDP_DECODE_FAILED) ||
++	    !first->ashellNeedsRefresh || ashell_gfx_damage_generation(&gfx) != 3)
++		goto out;
++
++	const RDPGFX_SURFACE_TO_CACHE_PDU save = { .surfaceId = 0, .cacheKey = 1,
++	                                           .cacheSlot = 1, .rectSrc = full };
++	if (gfx.SurfaceToCache(&gfx, &save) != CHANNEL_RC_OK ||
++	    !testSurfaceAvc(&gfx, 1, TRUE, &full, 1, FREERDP_DECODE_PICTURE))
++		goto out;
++
++	/* A valid update on surface 1 cannot clear surface 0. */
++	const RDPGFX_END_FRAME_PDU end = WINPR_C_ARRAY_INIT;
++	if (gfx.EndFrame(&gfx, &end) != CHANNEL_RC_OK ||
++	    ashell_gfx_recovered(&gfx) || !second->ashellVerified)
++		goto out;
++	gdi.inGfxFrame = TRUE;
++	BYTE snapshot[4];
++	memcpy(snapshot, second->data, sizeof(snapshot));
++	RDPGFX_POINT16 point = { 0, 0 };
++	const RDPGFX_SURFACE_TO_SURFACE_PDU copy = { .surfaceIdSrc = 0, .surfaceIdDest = 1,
++	                                            .rectSrc = full, .destPtsCount = 1, .destPts = &point };
++	if (memcmp(snapshot, first->data, 3) == 0 ||
++	    gfx.SurfaceToSurface(&gfx, &copy) != CHANNEL_RC_OK ||
++	    memcmp(snapshot, second->data, sizeof(snapshot)) != 0 || !second->ashellNeedsRefresh ||
++	    ashell_gfx_damage_generation(&gfx) != 4 ||
++	    !testSurfaceAvc(&gfx, 0, TRUE, &full, 1, FREERDP_DECODE_PICTURE) ||
++	    !testSurfaceAvc(&gfx, 1, TRUE, &full, 1, FREERDP_DECODE_PICTURE) ||
++	    ashell_gfx_recovered(&gfx))
++		goto out;
++
++	if (gfx.EndFrame(&gfx, &end) != CHANNEL_RC_OK || !ashell_gfx_recovered(&gfx))
++		goto out;
++	const UINT64 recoveredGeneration = ashell_gfx_damage_generation(&gfx);
++	const RDPGFX_START_FRAME_PDU start = WINPR_C_ARRAY_INIT;
++	if (recoveredGeneration != 4 || gfx.StartFrame(&gfx, &start) != CHANNEL_RC_OK ||
++	    ashell_gfx_recovered(&gfx) || ashell_gfx_damage_generation(&gfx) != recoveredGeneration ||
++	    gfx.EndFrame(&gfx, &end) != CHANNEL_RC_OK || !ashell_gfx_recovered(&gfx) ||
++	    ashell_gfx_damage_generation(&gfx) != recoveredGeneration)
++		goto out;
++
++	/* The cached copy predates recovery. Rejection and refresh can occur in one frame. */
++	const RDPGFX_CACHE_TO_SURFACE_PDU paste = { .cacheSlot = 1, .surfaceId = 1,
++	                                            .destPtsCount = 1, .destPts = &point };
++	if (gfx.StartFrame(&gfx, &start) != CHANNEL_RC_OK ||
++	    gfx.CacheToSurface(&gfx, &paste) != CHANNEL_RC_OK ||
++	    memcmp(snapshot, second->data, sizeof(snapshot)) != 0 || ashell_gfx_recovered(&gfx) ||
++	    !second->ashellNeedsRefresh || ashell_gfx_damage_generation(&gfx) != recoveredGeneration + 1 ||
++	    !testSurfaceAvc(&gfx, 1, TRUE, &full, 1, FREERDP_DECODE_PICTURE) ||
++	    gfx.EndFrame(&gfx, &end) != CHANNEL_RC_OK || !ashell_gfx_recovered(&gfx) ||
++	    ashell_gfx_damage_generation(&gfx) != recoveredGeneration + 1)
++		goto out;
++
++	/* Replacing the slot from a verified surface preserves the result. */
++	if (gfx.SurfaceToCache(&gfx, &save) != CHANNEL_RC_OK ||
++	    gfx.CacheToSurface(&gfx, &paste) != CHANNEL_RC_OK || !ashell_gfx_recovered(&gfx) ||
++	    ashell_gfx_damage_generation(&gfx) != recoveredGeneration + 1)
++		goto out;
++
++	/* Import replaces the slot, but a persistent record contains no recovery proof. */
++	BYTE imported[4] = { 0xA5, 0xA5, 0xA5, 0xA5 };
++	const PERSISTENT_CACHE_ENTRY entry = { .key64 = 2, .width = 1, .height = 1,
++	                                       .size = sizeof(imported), .data = imported };
++	if (gfx.ImportCacheEntry(&gfx, 1, &entry) != CHANNEL_RC_OK ||
++	    gfx.CacheToSurface(&gfx, &paste) != CHANNEL_RC_OK ||
++	    memcmp(snapshot, second->data, sizeof(snapshot)) != 0 || ashell_gfx_recovered(&gfx) ||
++	    ashell_gfx_damage_generation(&gfx) != recoveredGeneration + 2)
++		goto out;
++
++	const RDPGFX_DELETE_SURFACE_PDU remove = { .surfaceId = 1 };
++	if (gfx.DeleteSurface(&gfx, &remove) != CHANNEL_RC_OK || ashell_gfx_recovered(&gfx))
++		goto out;
++	passed = TRUE;
++out:
++	if (initialized)
++	{
++		const RDPGFX_EVICT_CACHE_ENTRY_PDU evict = { .cacheSlot = 1 };
++		const UINT evicted = gfx.EvictCacheEntry(&gfx, &evict);
++		passed &= evicted == CHANNEL_RC_OK;
++		for (UINT16 id = 0; id < 2; id++)
++		{
++			const RDPGFX_DELETE_SURFACE_PDU remove = { .surfaceId = id };
++			const UINT removed = gfx.DeleteSurface(&gfx, &remove);
++			passed &= removed == CHANNEL_RC_OK;
++		}
++		gdi_graphics_pipeline_uninit(&gdi, &gfx);
++	}
++	if (instance)
++	{
++		if (instance->context)
++			freerdp_context_free(instance);
++		freerdp_free(instance);
++	}
++	if (!passed)
++		(void)fprintf(stderr, "[%s] GDI recovery provenance check failed\n", __func__);
++	return passed;
++}
++#endif
++
+ WINPR_ATTR_NODISCARD
+ int TestFreeRDPCodecH264(int argc, char* argv[])
+ {
+@@ -1718,6 +2007,12 @@
+ 		PIXEL_FORMAT_ABGR32, PIXEL_FORMAT_ARGB32, PIXEL_FORMAT_XBGR32, PIXEL_FORMAT_XRGB32,
+ 		PIXEL_FORMAT_BGRA32, PIXEL_FORMAT_RGBA32, PIXEL_FORMAT_BGRX32, PIXEL_FORMAT_RGBX32,
+ 	};
++
++#if defined(_WIN32) && defined(WITH_MEDIA_FOUNDATION) && defined(WITH_GFX_H264)
++	if (argc == 2 && strcmp(argv[1], "--ashell-gfx-recovery") == 0)
++		return (testLastDecodeAvc444(RDPGFX_CODECID_AVC444) &&
++		        testLastDecodeAvc444(RDPGFX_CODECID_AVC444v2) && testGfxRecovery()) ? 0 : -1;
++#endif
+ 
+ 	if (argc == 3)
+ 	{
+@@ -1776,6 +2071,10 @@
+ 	    !testLastDecodeAvc444(RDPGFX_CODECID_AVC444v2))
+ 		return -1;
+ 
++#if defined(_WIN32) && defined(WITH_MEDIA_FOUNDATION) && defined(WITH_GFX_H264)
++	if (!testGfxRecovery())
++		return -1;
++#endif
+ 	if (!testDecodeAvc444(RDPGFX_CODECID_AVC444) || !testDecodeAvc444(RDPGFX_CODECID_AVC444v2))
+ 		return -1;
+ 	if (!testDecodeRegionLimits() || !testDecodeRegionLimitsAvc444(RDPGFX_CODECID_AVC444) ||

@@ -7,14 +7,14 @@ const tools = [
   ["files", RiFolderOpenLine], ["clipboard", RiFileCopyLine], ["hostInfo", RiInformationLine],
   ["display", RiBarChartLine], ["actions", RiKeyboardLine], ["settings", RiSettingsLine],
 ] as const
-defineProps<{ panel: string; disabled: boolean; controller: boolean }>()
+defineProps<{ panel: string; disabled: boolean; controller: boolean; actionsEnabled: boolean }>()
 const emit = defineEmits<{ select: [name: string]; close: [] }>()
 </script>
 
 <template>
   <nav :aria-label="t('rdp.toolbar')" @keydown.esc.prevent.stop="emit('close')">
     <button v-for="[name, icon] in tools" :key="name" type="button"
-      :disabled="disabled || (!controller && name !== 'hostInfo' && name !== 'display')"
+      :disabled="name === 'actions' ? !actionsEnabled : disabled || (!controller && name !== 'hostInfo' && name !== 'display')"
       :aria-label="t('rdp.' + name)" :title="t('rdp.' + name)" :aria-expanded="panel === name"
       @click="emit('select', name)">
       <component :is="icon" aria-hidden="true" />

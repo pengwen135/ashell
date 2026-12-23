@@ -2,16 +2,79 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { fits, nativeRect, NativeSurface, validPresentation } from "../rdpNative.ts"
 import { bounded, gpuRenderer, webPaths } from "../rdpWeb.ts"
+import { frameBudget } from "../rdpFrame.ts"
 
 const binding = { sid: "s", controlToken: "test", viewId: "v" }
 const rect = { x: 10, y: 20, width: 800, height: 600 }
 const tile = { x: 10, y: 20, width: 1, height: 1, codec: 0, bytes: Uint8Array.of(1,2,3,255) }
 const frame = { epoch: 1, seq: 2, full: false, parts: [tile, { ...tile, x: 11 }] }
 
+test("tile processing yields to pending work only after exhausting its time slice",async()=>{
+  let now=0
+  const checkpoint=frameBudget(()=>now)
+  assert.equal(checkpoint(),undefined)
+  now=3
+  assert.equal(checkpoint(),undefined)
+  now=4
+  const pending=checkpoint()
+  assert.ok(pending instanceof Promise)
+  now=20
+  await pending
+  assert.equal(checkpoint(),undefined)
+})
+
 test("native geometry rejects clipping, hidden and non-finite rectangles", () => {
   assert.ok(fits(rect, rect))
   for (const change of [{ x: 9.9 }, { width: 0 }, { height: 601 }, { y: NaN }])
     assert.equal(fits({ ...rect, ...change }, rect), false)
+})
+
+test("only the current visible floating tool can reserve a CSS rectangle at fractional DPI",t=>{
+  const bounds=({x,y,width,height})=>({x,y,width,height,left:x,top:y,right:x+width,bottom:y+height})
+  const workspace={getBoundingClientRect:()=>bounds({x:0,y:0,width:900,height:650})}
+  const viewport={getBoundingClientRect:()=>bounds(rect),closest:()=>workspace}
+  const picture={getBoundingClientRect:()=>bounds(rect),contains:node=>node===picture}
+  const hole={x:590.25,y:4,width:290.5,height:630}
+  const panel={parentElement:workspace,isConnected:true,matches:s=>s==="aside[data-rdp-tools]",
+    getClientRects:()=>[bounds(hole)],getBoundingClientRect:()=>bounds(hole),contains:node=>node===panel}
+  const overlays=[panel]
+  const document={querySelectorAll:()=>overlays,elementFromPoint:x=>x>=hole.x?panel:picture}
+  Object.assign(globalThis,{document,innerWidth:900,innerHeight:650,getComputedStyle:()=>({visibility:"visible"})})
+  t.after(()=>{for(const k of ["document","innerWidth","innerHeight","getComputedStyle"])delete globalThis[k]})
+  assert.equal(nativeRect(picture,viewport),null)
+  assert.deepEqual(nativeRect(picture,viewport,panel),{...rect,overlayRect:hole})
+  overlays.push({contains:()=>false,getBoundingClientRect:()=>bounds({x:100,y:80,width:20,height:20})})
+  assert.equal(nativeRect(picture,viewport,panel),null)
+  overlays.pop()
+  panel.parentElement={}
+  assert.equal(nativeRect(picture,viewport,panel),null)
+  panel.parentElement=workspace
+  hole.width=Infinity
+  assert.equal(nativeRect(picture,viewport,panel),null)
+})
+
+test("overlay layout is deduplicated, clears by omission and fails back on rejection",async()=>{
+  const calls=[], changes=[]
+  let accept=true
+  const surface=new NativeSurface({
+    layout:async layout=>{calls.push(layout);return accept},
+    detach:async()=>{calls.push("detach");return true},
+  },mode=>changes.push(mode))
+  const overlayRect={x:610,y:20,width:200,height:600}
+  const place=hole=>surface.place(binding,hole?{...rect,overlayRect:hole}:rect,1.25)
+  await place()
+  await place(overlayRect)
+  await place({...overlayRect})
+  await place({...overlayRect,x:609})
+  await place()
+  assert.deepEqual(changes,["switch","native"])
+  assert.deepEqual(calls.map(c=>c.overlayRect?.x),[undefined,610,609,undefined])
+  assert.equal("overlayRect" in calls.at(-1),false)
+  accept=false
+  await place(overlayRect)
+  assert.equal(surface.active,false)
+  assert.equal(calls.at(-1),"detach")
+  assert.equal(changes.at(-1),"failed")
 })
 
 test("a docked sidebar at fractional DPI leaves the entire split picture hittable", t=>{
@@ -77,6 +140,28 @@ test("native fit keeps fractional CSS edges but rejects clipping and scrollbars"
   viewport.clientWidth = viewport.offsetWidth
   document.elementFromPoint = (x, y) => x === 1039 && y === 739 ? null : picture
   assert.equal(nativeRect(picture, viewport), null)
+})
+
+test("fullscreen exit and confirmation overlays leave geometry unchanged and fall back only on overlap",t=>{
+  const box={...rect,left:10,top:20,right:810,bottom:620}
+  const picture={getBoundingClientRect:()=>box,contains:node=>node===picture}
+  const viewport={getBoundingClientRect:()=>box}
+  const overlays=[]
+  const document={fullscreenElement:{contains:()=>true},elementFromPoint:()=>picture,
+    querySelectorAll:selector=>{assert.match(selector,/\[data-rdp-tools\]/);return overlays}}
+  Object.assign(globalThis,{document,innerWidth:820,innerHeight:640,getComputedStyle:()=>({visibility:"visible"})})
+  t.after(()=>{for(const key of ["document","innerWidth","innerHeight","getComputedStyle"])delete globalThis[key]})
+  const before=nativeRect(picture,viewport)
+  assert.deepEqual(before,rect)
+  const exit={left:387,right:433,width:46,top:0,bottom:18,height:18}
+  overlays.push({contains:()=>false,getBoundingClientRect:()=>exit})
+  assert.deepEqual(nativeRect(picture,viewport),before)
+  exit.height=exit.bottom=35
+  assert.equal(nativeRect(picture,viewport),null)
+  Object.assign(exit,{left:14,right:380,width:366,top:580,bottom:616,height:36})
+  assert.equal(nativeRect(picture,viewport),null)
+  overlays.pop()
+  assert.deepEqual(nativeRect(picture,viewport),before)
 })
 
 test("only latest native revision wins and DPI does not scale CSS coordinates twice", async () => {

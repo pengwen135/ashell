@@ -2,6 +2,7 @@
 
 #include "native.h"
 #include <winpr/wtsapi.h>
+#include <winpr/sysinfo.h>
 
 enum { ASH_BLOCK = 65536, ASH_MAX_LIST = 4 + 64 * 592, ASH_MAX_LOCKS = 4096 };
 enum { ASH_NEGOTIATION = 1, ASH_PUBLICATION = 2 };
@@ -58,6 +59,8 @@ static void retire(ash_session* s, BOOL notify)
             send_list_data(c, NULL, 0);
         else if (f->pending)
             send_content(c, f->pending_stream, NULL, 0);
+        for (UINT32 i = 0; i < f->queued; ++i)
+            send_content(c, f->reads[i].stream, NULL, 0);
         if (f->locked)
         {
             CLIPRDR_UNLOCK_CLIPBOARD_DATA u = { 0 };
@@ -76,6 +79,8 @@ static void retire(ash_session* s, BOOL notify)
         f->proof = ASH_UNKNOWN;
     }
     f->pending = 0;
+    f->queued = 0;
+    f->read_until = 0;
     f->stream = 0;
     f->locked = f->peer_locked = f->require_lock = f->published = f->described = FALSE;
     clear_mail(f);
@@ -322,6 +327,16 @@ BOOL ash_files_requested(ash_session* s, UINT32 format)
     return TRUE;
 }
 
+static void start_read(ash_files* f, ash_peer_read q)
+{
+    f->mail.event = f->pending = q.event;
+    f->pending_stream = q.stream;
+    f->mail.index = q.index;
+    f->mail.offset = q.offset;
+    f->mail.length = f->expected = q.length;
+    f->read_until = q.expires;
+}
+
 static UINT server_read(CliprdrClientContext* c, const CLIPRDR_FILE_CONTENTS_REQUEST* r)
 {
     ash_session* s = c->custom;
@@ -331,29 +346,32 @@ static UINT server_read(CliprdrClientContext* c, const CLIPRDR_FILE_CONTENTS_REQ
     {
         const BOOL size = r->dwFlags == FILECONTENTS_SIZE;
         const BOOL valid = size ? (r->cbRequested == 8 && !r->nPositionLow) :
-                           (r->dwFlags == FILECONTENTS_RANGE && r->cbRequested && r->cbRequested <= ASH_BLOCK);
-        if (valid && !r->common.msgFlags && !r->nPositionHigh && f->published && f->described &&
-            !f->poison && !f->pending && !f->mail.event && r->listIndex < 64 &&
-            r->common.dataLen == (r->haveClipDataId ? 28u : 24u) &&
-            (r->haveClipDataId ? (f->peer_locked && f->peer_id == r->clipDataId) : !f->require_lock))
+                           (r->dwFlags == FILECONTENTS_RANGE);
+        BOOL duplicate = f->pending && f->pending != ASH_FILE_NEED_LIST &&
+                         f->pending_stream == r->streamId;
+        for (UINT32 i = 0; i < f->queued; ++i)
+            duplicate |= f->reads[i].stream == r->streamId;
+        if (duplicate)
         {
-            f->mail.event = f->pending = size ? ASH_FILE_NEED_SIZE : ASH_FILE_NEED_RANGE;
-            f->pending_stream = r->streamId;
-            f->mail.index = r->listIndex;
-            f->mail.offset = r->nPositionLow;
-            f->mail.length = r->cbRequested;
-            f->expected = r->cbRequested;
+            retire(s, TRUE);
+            advance(s, TRUE);
+        }
+        else if (valid && !r->common.msgFlags && !r->nPositionHigh && f->published && f->described &&
+                 !f->poison && f->queued < ASH_READ_QUEUE && r->listIndex < 64 &&
+                 (f->pending ? f->pending != ASH_FILE_NEED_LIST : !f->mail.event) &&
+                 r->common.dataLen == (r->haveClipDataId ? 28u : 24u) &&
+                 (r->haveClipDataId ? (f->peer_locked && f->peer_id == r->clipDataId) : !f->require_lock))
+        {
+            ash_peer_read q = { r->streamId, r->listIndex, r->nPositionLow, r->cbRequested,
+                                size ? ASH_FILE_NEED_SIZE : ASH_FILE_NEED_RANGE,
+                                GetTickCount64() + 10000 };
+            if (f->pending)
+                f->reads[f->queued++] = q;
+            else
+                start_read(f, q);
         }
         else
-        {
-            if (f->pending && f->pending != ASH_FILE_NEED_LIST && f->pending_stream == r->streamId)
-            {
-                retire(s, TRUE);
-                advance(s, TRUE);
-            }
-            else
-                send_content(c, r->streamId, NULL, 0);
-        }
+            send_content(c, r->streamId, NULL, 0);
     }
     LeaveCriticalSection(&s->lock);
     return CHANNEL_RC_OK;
@@ -477,6 +495,11 @@ ash_file_snapshot ash_file_poll(ash_session* s, uint8_t* data, size_t capacity)
 {
     EnterCriticalSection(&s->lock);
     ash_files* f = &s->files;
+    if (f->read_until && GetTickCount64() >= f->read_until)
+    {
+        retire(s, TRUE);
+        advance(s, TRUE);
+    }
     ash_file_snapshot p = f->mail;
     p.revision = f->revision;
     p.failed = f->failed;
@@ -581,7 +604,7 @@ static int fetch_content(ash_session* s, int op, UINT32 index, UINT32 offset, UI
 static int reply(ash_session* s, const BYTE* bytes, size_t len)
 {
     ash_files* f = &s->files;
-    if (!f->published || !f->pending || len > ASH_BLOCK)
+    if (!f->published || !f->pending || (len && !bytes) || len > 4u * 1024 * 1024)
         return 0;
     int kind = f->pending;
     if (kind == ASH_FILE_NEED_LIST)
@@ -594,8 +617,19 @@ static int reply(ash_session* s, const BYTE* bytes, size_t len)
     }
     if (len > f->expected || (kind == ASH_FILE_NEED_SIZE && len != 8))
         return 0;
+    if (GetTickCount64() >= f->read_until)
+        return 0;
     f->pending = 0;
-    return send_content(s->clip, f->pending_stream, bytes ? bytes : (const BYTE*)"", (UINT32)len);
+    f->read_until = 0;
+    if (!send_content(s->clip, f->pending_stream, bytes ? bytes : (const BYTE*)"", (UINT32)len))
+        return 0;
+    if (f->queued)
+    {
+        start_read(f, f->reads[0]);
+        --f->queued;
+        memmove(f->reads, f->reads + 1, f->queued * sizeof(f->reads[0]));
+    }
+    return 1;
 }
 
 int ash_file_action(ash_session* s, uint32_t revision, int op, uint32_t index,

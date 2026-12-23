@@ -1,7 +1,7 @@
 //! DirectComposition visuals above the existing WebView2 child windows.
 //! Visuals are not HWNDs. They cannot take focus, capture or hit-test mouse
 //! messages, including across WebView2 process/thread boundaries.
-use super::super::flow::Header;
+use super::super::{flow::Header, shared::Job};
 use super::cursor::{self, Draw, Link};
 use super::{Binding, Frame, Layout, Rect, Session, WindowKey};
 use rdp_renderer::{Completion, Gpu, Screen, Tile};
@@ -126,6 +126,28 @@ struct Pane {
     visual: IDCompositionVisual,
     rect: Rect,
     shown: bool,
+    clip: Option<u32>,
+}
+
+impl Pane {
+    fn clip(&mut self, width: Option<u32>) -> windows::core::Result<()> {
+        use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+        // SAFETY: called on the owning STA with a live pane-local rectangle.
+        unsafe {
+            if let Some(width) = width {
+                self.visual.SetClip2(&D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: width as f32,
+                    bottom: self.rect.height as f32,
+                })?;
+            } else {
+                self.visual.SetClip(None)?;
+            }
+        }
+        self.clip = width;
+        Ok(())
+    }
 }
 
 struct Scene {
@@ -243,16 +265,33 @@ impl Scene {
                 visual,
                 rect,
                 shown: false,
+                clip: None,
             })
         }
     }
 
-    fn present(&mut self, id: u64, header: Header, tiles: &[Tile]) -> Option<Completion> {
+    fn present(
+        &mut self,
+        id: u64,
+        header: Header,
+        tiles: &[Tile],
+        job: Option<&Job>,
+    ) -> Option<Completion> {
         let pane = self.panes.get_mut(&id)?;
-        let completion = pane
-            .screen
-            .present(header.epoch, header.seq, header.base, header.full, tiles)
-            .ok()?;
+        let completion = if let Some(job) = job {
+            pane.screen.present_shared(
+                &job.slot,
+                header.epoch,
+                header.seq,
+                header.base,
+                header.full,
+                &job.rects,
+            )
+        } else {
+            pane.screen
+                .present(header.epoch, header.seq, header.base, header.full, tiles)
+        }
+        .ok()?;
         unsafe {
             if !pane.shown {
                 self.root.AddVisual(&pane.visual, true, None).ok()?;
@@ -512,6 +551,19 @@ pub(super) async fn layout(
     };
     let events = events.clone();
     let worker_gpu = gpu.clone();
+    let allocate = {
+        let state = session.lock();
+        pending(&state) && state.native.is_none() && state.shared.texture.enabled
+    };
+    let texture = if allocate {
+        let gpu = gpu.clone();
+        tokio::task::spawn_blocking(move || gpu.shared_texture(source))
+            .await
+            .ok()
+            .and_then(Result::ok)
+    } else {
+        None
+    };
     let ui_session = session.clone();
     let focus_window = win.clone();
     let result = on_ui(&win, move |controller| {
@@ -553,16 +605,35 @@ pub(super) async fn layout(
             }
             return Some(Placement::Hidden);
         };
+        let clip = match layout.overlay_rect {
+            Some(p) => match super::geometry::right_clip(
+                rect,
+                [p.x, p.y, p.width, p.height],
+                view.scale,
+                view.bounds,
+            ) {
+                Some(width) => Some(width),
+                None => return Some(Placement::OverlayUnsupported),
+            },
+            None => None,
+        };
         Scene::with(window, view.hwnd, |scene| {
             if let Some(pane) = old.and_then(|id| scene.panes.get_mut(&id)) {
-                if pane.rect != rect {
+                let changed = pane.rect != rect;
+                if changed {
                     pane.screen.resize(rect.width, rect.height).ok()?;
                     unsafe {
                         pane.visual.SetOffsetX2(rect.x as f32).ok()?;
                         pane.visual.SetOffsetY2(rect.y as f32).ok()?;
-                        scene.device.Commit().ok()?;
                     }
                     pane.rect = rect;
+                }
+                if changed || pane.clip != clip {
+                    if let Err(e) = pane.clip(clip) {
+                        return clip_failure(clip, e.code().0 as u32);
+                    }
+                    unsafe { scene.device.Commit().ok()? };
+                    log::trace!("RDP DComp overlay clipped={}", clip.is_some());
                 }
                 let mut state = ui_session.lock();
                 if !current(&state) {
@@ -572,7 +643,10 @@ pub(super) async fn layout(
                 state.apply_pointer(&layout, focused);
                 return Some(Placement::Updated);
             }
-            let pane = scene.build(&gpu, rect, source)?;
+            let mut pane = scene.build(&gpu, rect, source)?;
+            if let Err(e) = pane.clip(clip) {
+                return clip_failure(clip, e.code().0 as u32);
+            }
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
             let (frames, rx) = mpsc::channel(1);
             let mut state = ui_session.lock();
@@ -581,10 +655,18 @@ pub(super) async fn layout(
             }
             state.layout_pending = None;
             state.native = Some(Binding { window, id, frames });
+            state.shared.texture.retire();
+            if allocate && texture.is_none() {
+                state.shared.texture.failure = Some("device");
+            }
+            state.shared.texture.slot = texture;
             let changes = Link::bind(&mut state)?;
             if ui_session.refresh(&mut state).is_err() || !state.bound(id) {
                 state.drop_native();
                 return None;
+            }
+            if state.pacing.enabled {
+                ui_session.publish_pacing(&mut state);
             }
             state.apply_pointer(&layout, focused);
             drop(state);
@@ -624,17 +706,36 @@ pub(super) async fn layout(
             true
         }
         Some(Placement::Hidden) => false,
+        Some(Placement::OverlayUnsupported) => {
+            let mut state = session.lock();
+            if pending(&state) {
+                session.fallback(&mut state, "overlay");
+                state.shared.texture.failure = Some("overlay");
+                session.publish_pacing(&mut state);
+            }
+            false
+        }
         None => {
             let mut state = session.lock();
             if pending(&state) {
                 session.fallback(&mut state, "composition");
+                state.shared.texture.failure = Some("device");
+                session.publish_pacing(&mut state);
             }
             false
         }
     }
 }
 
+fn clip_failure(clip: Option<u32>, code: u32) -> Option<Placement> {
+    // E_NOTIMPL, E_NOINTERFACE, E_INVALIDARG, DXGI_ERROR_UNSUPPORTED.
+    // Removing a clip and device/commit failures are composition failures.
+    (clip.is_some() && matches!(code, 0x80004001 | 0x80004002 | 0x80070057 | 0x887a0004))
+        .then_some(Placement::OverlayUnsupported)
+}
+
 enum Placement {
+    OverlayUnsupported,
     Hidden,
     Updated,
     Start {
@@ -721,6 +822,23 @@ impl Worker {
     async fn draw(&self, frame: Frame, header: Header) -> Option<()> {
         // Raw shared parts already own validated Bytes. Only PNG decoding
         // needs a blocking worker.
+        let job = if frame.parts.is_empty() {
+            let session = self.session.upgrade()?;
+            let job = session
+                .lock()
+                .shared
+                .texture
+                .take(self.id, header.epoch, header.seq)?;
+            let slot = job.slot.clone();
+            tokio::task::spawn_blocking(move || slot.wait_ready(header.seq))
+                .await
+                .ok()?
+                .ok()?;
+            Some(job)
+        } else {
+            None
+        };
+        let draw_job = job.clone();
         let raw = frame.parts.iter().all(|part| part.codec == 0);
         let decode = move || {
             frame
@@ -749,13 +867,19 @@ impl Worker {
             if !view.visible() {
                 return None;
             }
-            Scene::with(window, view.hwnd, |scene| scene.present(id, header, &tiles))
+            Scene::with(window, view.hwnd, |scene| {
+                scene.present(id, header, &tiles, draw_job.as_ref())
+            })
         })
         .await?;
         tokio::task::spawn_blocking(move || completion.wait())
             .await
             .ok()?
-            .ok()
+            .ok()?;
+        if let Some(job) = job {
+            self.session.upgrade()?.release_texture(&job)?;
+        }
+        Some(())
     }
 
     async fn rebuild(&mut self, rx: &mut mpsc::Receiver<Frame>) -> Option<()> {
@@ -771,13 +895,18 @@ impl Worker {
             // published full frame that raced an asynchronous rebuild.
             super::discard_queued(rx);
             session.refresh(&mut state).ok()?;
+            state.shared.texture.failure = Some("device");
+            session.publish_pacing(&mut state);
         }
         let (id, source, window) = (self.id, self.source, self.window);
-        let rect = on_ui(&self.win, move |controller| {
+        let (rect, clip) = on_ui(&self.win, move |controller| {
             current_window(controller, window)?;
-            let rect = SCENES
-                .with(|cell| Some(cell.try_borrow().ok()?.get(&window)?.panes.get(&id)?.rect))?;
-            discard(window, id).then_some(rect)
+            let geometry = SCENES.with(|cell| {
+                let scenes = cell.try_borrow().ok()?;
+                let pane = scenes.get(&window)?.panes.get(&id)?;
+                Some((pane.rect, pane.clip))
+            })?;
+            discard(window, id).then_some(geometry)
         })
         .await?;
         let replacement = gpu().await?;
@@ -790,7 +919,8 @@ impl Worker {
                 return None;
             }
             Scene::with(window, view.hwnd, |scene| {
-                let pane = scene.build(&replacement, rect, source)?;
+                let mut pane = scene.build(&replacement, rect, source)?;
+                pane.clip(clip).ok()?;
                 let session = weak.upgrade()?;
                 let state = session.lock();
                 if !state.bound(id) {
@@ -885,6 +1015,20 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+    #[test]
+    fn only_unsupported_panel_clips_are_recoverable() {
+        for code in [0x80004001, 0x80004002, 0x80070057, 0x887a0004] {
+            assert!(matches!(
+                clip_failure(Some(320), code),
+                Some(Placement::OverlayUnsupported)
+            ));
+            assert!(clip_failure(None, code).is_none());
+        }
+        for code in [0x887a0005, 0x887a0006, 0x887a0007, 0x80004005] {
+            assert!(clip_failure(Some(320), code).is_none());
+        }
+    }
 
     #[tokio::test]
     async fn frame_and_cursor_can_progress_while_other_fence_is_pending() {
@@ -995,6 +1139,7 @@ mod tests {
                         full: seq == 1,
                     },
                     std::slice::from_ref(tile),
+                    None,
                 )
             })
             .unwrap()

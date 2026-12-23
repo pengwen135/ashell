@@ -409,6 +409,21 @@ impl Session {
             };
         }
         match kind {
+            "frameMode" => {
+                let mode = super::pacing::mode(&p).ok_or_else(invalid)?;
+                if !state.pacing.enabled
+                    || state.revoked
+                    || state.moving()
+                    || state.detached.is_some()
+                    || state.certificate.is_some()
+                    || *self.stop.borrow()
+                {
+                    return Err(denied());
+                }
+                self.commands
+                    .try_send(json!({"type":kind,"payload":{"mode":mode}}))
+                    .map_err(|_| denied())
+            }
             "audioVolume" => {
                 let volume = number(&p, "volume")
                     .filter(|v| fields == 1 && *v <= 100)
@@ -698,6 +713,8 @@ impl Session {
                 )
             ))]
             "sharedFrame" | "sharedBound" | "sharedFailed" => self.receive_shared(kind, p).await?,
+            #[cfg(all(windows, feature = "desktop"))]
+            "textureFrame" | "textureFailed" => self.receive_texture(kind, p)?,
             "certificate" => self.certificate(p).await?,
             "cursor" => self.receive_cursor(p),
             #[cfg(feature = "desktop")]
@@ -733,6 +750,7 @@ impl Session {
                 }
                 let mut state = self.lock();
                 if kind == "ready" {
+                    state.pacing.enabled = p["framePacingV1"] == super::ipc::PACING;
                     state.audio = (state.audio_requested
                         && p["audioPlaybackV1"] == super::ipc::AUDIO_V1)
                         .then(|| {
@@ -805,6 +823,15 @@ impl Session {
                             kind,
                             caps.payload(self.sharing.for_view(!state.guest)),
                         );
+                    }
+                }
+            }
+            "frameState" => {
+                let mut state = self.lock();
+                if state.pacing.enabled {
+                    if let Some(snapshot) = super::pacing::snapshot(p) {
+                        state.pacing.snapshot = Some(snapshot);
+                        self.publish_pacing(&mut state);
                     }
                 }
             }
@@ -892,7 +919,8 @@ impl Session {
                 }
             }
             "error" => {
-                self.lock().remember = None;
+                let mut state = self.lock();
+                state.remember = None;
                 // Never relay a raw helper diagnostic, it may contain a private path.
                 let code = p["code"]
                     .as_str()
@@ -902,11 +930,18 @@ impl Session {
                             && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                     })
                     .unwrap_or("RDP_HELPER_ERROR");
-                self.emit(
-                    &self.lock(),
-                    kind,
-                    json!({"code":code,"message":"RDP connection or operation failed"}),
-                );
+                let mut message = "RDP connection or operation failed";
+                if code == "RDP_AVC_RECOVERY_FAILED"
+                    && !state.closed
+                    && !state.revoked
+                    && state.size.is_some()
+                {
+                    if let Some(key) = state.pacing.retry.take() {
+                        key.arm();
+                        message = "Graphics recovery failed. Reconnect within 10 minutes to try once without AVC.";
+                    }
+                }
+                self.emit(&state, kind, json!({"code":code,"message":message}));
             }
             "closed" => self.finish(),
             _ => {}

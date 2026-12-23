@@ -1,4 +1,7 @@
 use super::{cursor::Layer, Error, Result, Sprite, Tile};
+#[cfg(windows)]
+#[path = "texture.rs"]
+pub(crate) mod texture;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -74,8 +77,13 @@ pub struct Gpu {
     failed: Arc<AtomicBool>,
 }
 
+#[cfg(windows)]
+type Receipt = Arc<AtomicBool>;
+#[cfg(not(windows))]
+type Receipt = w::SubmissionIndex;
+
 /// Wait on the decode worker, never on the window thread or under the session mutex.
-pub struct Completion(Arc<Gpu>, w::SubmissionIndex, std::time::Duration);
+pub struct Completion(Arc<Gpu>, Receipt, std::time::Duration);
 
 impl Completion {
     /// CPU time spent enqueuing texture writes. GPU completion is a separate fence.
@@ -88,7 +96,26 @@ impl Completion {
     pub fn wait(self) -> Result<()> {
         let Self(gpu, index, _) = self;
         gpu.checked(|| {
+            #[cfg(not(windows))]
             let _ = gpu.device.poll(w::Maintain::WaitForSubmissionIndex(index));
+            #[cfg(windows)]
+            {
+                // Dropping a timed-out spawn_blocking future does not stop a
+                // blocking poll. Drive callbacks without waiting on a lost GPU.
+                let start = std::time::Instant::now();
+                while !index.load(Ordering::Acquire) {
+                    gpu.check()?;
+                    let _ = gpu.device.poll(w::Maintain::Poll);
+                    if index.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if start.elapsed() >= std::time::Duration::from_secs(4) {
+                        gpu.failed.store(true, Ordering::Release);
+                        return Err(Error::Device);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
             Ok(())
         })
     }
@@ -569,7 +596,18 @@ impl Desktop {
                 layer.draw(&mut pass);
             }
         }
-        let index = gpu.queue.submit([encoder.finish()]);
+        let submission = gpu.queue.submit([encoder.finish()]);
+        #[cfg(not(windows))]
+        let index = submission;
+        #[cfg(windows)]
+        let index = {
+            let _ = submission;
+            let done = Arc::new(AtomicBool::new(false));
+            let signal = done.clone();
+            gpu.queue
+                .on_submitted_work_done(move || signal.store(true, Ordering::Release));
+            done
+        };
         gpu.check()?;
         Ok(Completion(gpu.clone(), index, upload))
     }

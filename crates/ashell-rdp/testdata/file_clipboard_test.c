@@ -10,6 +10,7 @@ void ash_clear_text(ash_session* s)
 
 static UINT32 locked, unlocked, requested, descriptor, answered, result, acknowledgments;
 static CLIPRDR_FILE_CONTENTS_REQUEST last_read;
+static UINT32 answer_size;
 
 static UINT mock_lock(CliprdrClientContext* c, const CLIPRDR_LOCK_CLIPBOARD_DATA* r)
 {
@@ -65,6 +66,7 @@ static UINT mock_data(CliprdrClientContext* c, const CLIPRDR_FILE_CONTENTS_RESPO
 {
     assert(c && r->requestedData && r->common.dataLen == r->cbRequested + 4);
     answered = r->streamId;
+    answer_size = r->cbRequested;
     result = r->common.msgFlags;
     return CHANNEL_RC_OK;
 }
@@ -252,12 +254,30 @@ int main(void)
     req.clipDataId = 74;
     req.dwFlags = FILECONTENTS_RANGE;
     req.cbRequested = 65537;
-    assert(c.ServerFileContentsRequest(&c, &req) == CHANNEL_RC_OK && result == CB_RESPONSE_FAIL);
+    assert(c.ServerFileContentsRequest(&c, &req) == CHANNEL_RC_OK);
+    req.streamId = 10;
+    req.nPositionLow = 3;
+    req.cbRequested = 0;
+    assert(c.ServerFileContentsRequest(&c, &req) == CHANNEL_RC_OK);
+    assert(snapshot(&s).length == 65537 && s.files.queued == 1);
+    assert(ash_file_action(&s, s.files.revision, ASH_FILE_REPLY, 0, 0, 0, (const BYTE*)"abc", 3));
+    assert(answered == 9 && answer_size == 3 && result == CB_RESPONSE_OK);
+    assert(snapshot(&s).offset == 3 && !s.files.queued);
+    assert(ash_file_action(&s, s.files.revision, ASH_FILE_REPLY, 0, 0, 0, NULL, 0));
+    assert(answered == 10 && !answer_size && result == CB_RESPONSE_OK);
+    req.nPositionLow = 0;
     req.cbRequested = 3;
     assert(c.ServerFileContentsRequest(&c, &req) == CHANNEL_RC_OK);
     assert(snapshot(&s).event == ASH_FILE_NEED_RANGE);
+    for (UINT32 i = 0; i <= ASH_READ_QUEUE; ++i)
+    {
+        req.streamId++;
+        assert(c.ServerFileContentsRequest(&c, &req) == CHANNEL_RC_OK);
+    }
+    assert(s.files.queued == ASH_READ_QUEUE && answered == req.streamId && result == CB_RESPONSE_FAIL);
     old = s.files.revision;
     assert(action(&s, ASH_FILE_RESET) == 1 && result == CB_RESPONSE_FAIL);
+    assert(!s.files.queued && !s.files.read_until && answered == req.streamId - 1);
     assert(!ash_file_action(&s, old, ASH_FILE_REPLY, 0, 0, 0, buffer, 3));
     assert(snapshot(&s).to == ASH_UNKNOWN && snapshot(&s).from == ASH_UNKNOWN);
     assert(!action(&s, ASH_FILE_OFFER));
@@ -271,6 +291,27 @@ int main(void)
     assert(action(&s, ASH_FILE_OFFER) == 1 && !snapshot(&s).published);
     assert(c.ServerFormatListResponse(&c, &ok) == CHANNEL_RC_OK);
     assert(snapshot(&s).to == ASH_ALLOWED && snapshot(&s).published);
+    req.haveClipDataId = FALSE;
+    req.common.dataLen = 24;
+    for (int timeout = 0; timeout < 2; ++timeout)
+    {
+        assert(ash_files_requested(&s, descriptor) && snapshot(&s).event == ASH_FILE_NEED_LIST);
+        assert(ash_file_action(&s, s.files.revision, ASH_FILE_REPLY, 0, 0, 0, buffer, 596));
+        old = s.files.revision;
+        assert(c.ServerFileContentsRequest(&c, &req) == CHANNEL_RC_OK);
+        assert(snapshot(&s).event == ASH_FILE_NEED_RANGE);
+        if (timeout)
+            s.files.read_until = 1;
+        else
+            assert(c.ServerFileContentsRequest(&c, &req) == CHANNEL_RC_OK);
+        assert(snapshot(&s).failed && result == CB_RESPONSE_FAIL && old != s.files.revision);
+        assert(!ash_file_action(&s, old, ASH_FILE_REPLY, 0, 0, 0, buffer, 3));
+        if (!timeout)
+        {
+            assert(action(&s, ASH_FILE_OFFER) == 1);
+            assert(c.ServerFormatListResponse(&c, &ok) == CHANNEL_RC_OK);
+        }
+    }
     negotiate(&s, flags);
     assert(c.ServerFormatListResponse(&c, &ok) == CHANNEL_RC_OK);
     assert(action(&s, ASH_FILE_OFFER) == 1);

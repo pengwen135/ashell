@@ -218,7 +218,13 @@ impl State {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         ))]
-        self.shared.retire();
+        {
+            #[cfg(windows)]
+            if self.native.is_some() && self.pacing.enabled {
+                self.pacing.dirty = true;
+            }
+            self.shared.retire();
+        }
         // Closing the queue also wakes the worker when the desktop is idle.
         #[cfg(any(test, feature = "desktop"))]
         self.flow.discard_successor();
@@ -403,8 +409,11 @@ impl Session {
     }
 
     pub(super) fn fallback(&self, state: &mut State, reason: &'static str) {
-        if state.drop_native().is_some() {
+        let detached = state.drop_native().is_some();
+        if detached || reason == "overlay" {
             self.emit(state, "nativeFallback", json!({"reason":reason}));
+        }
+        if detached {
             let _ = self.refresh(state);
         }
     }
@@ -491,7 +500,15 @@ impl Session {
                 let mut payload = json!({
                     "epoch":epoch, "seq":seq, "full":full, "backend":backend
                 });
-                if let Some(perf) = perf {
+                if let Some(mut perf) = perf {
+                    if let Some(rtt) = state
+                        .pacing
+                        .snapshot
+                        .as_ref()
+                        .and_then(|p| p["rttMs"].as_u64())
+                    {
+                        perf["rttMs"] = rtt.into();
+                    }
                     payload["perf"] = perf;
                 }
                 if state.offers_native_cursor() {
@@ -525,7 +542,19 @@ pub struct Layout {
     revision: u64,
     cursor_version: Option<u32>,
     pointer: Option<Pointer>,
+    #[cfg(windows)]
+    overlay_rect: Option<Overlay>,
     visible: bool,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+#[cfg(all(windows, any(test, feature = "desktop")))]
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Overlay {
     x: f64,
     y: f64,
     width: f64,

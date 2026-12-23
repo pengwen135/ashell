@@ -4,6 +4,7 @@ import { isWeb } from "@/utils/platform"
 
 export interface RdpControl { sid: string; controlToken: string }
 export interface RdpCapabilities {
+  framePacingV1?: boolean; nativeOverlayV1?: boolean
   audioPlaybackV1?: boolean; audioInitV1?: boolean; clipboardBoundaryV1?: boolean
   hostIdentityCheck?: boolean; textPasteV1?: boolean; textPasteConfirmV1?: boolean
   directoryMappingVersion?: number; directoryMappingReadOnly?: boolean; directoryMappingWrite?: boolean
@@ -42,7 +43,7 @@ export async function streamUrl() {
 
 export const rdp = {
   capabilities: () => request<RdpCapabilities>(root + "/capabilities", { headers: noStore }),
-  create: (json: { hostId: number; width: number; height: number; password?: string; audioVolume?: number; expectedHost?: { addr: string; port: string; username: string; domain: string }; sharing: Sharing }) =>
+  create: (json: { hostId: number; width: number; height: number; password?: string; audioVolume?: number; frameMode?: "auto" | "30" | "60"; expectedHost?: { addr: string; port: string; username: string; domain: string }; sharing: Sharing }) =>
     request<RdpControl & { ticket: string }>(root + "/sessions", { method: "POST", json, headers: noStore }),
   ticket: (c: RdpControl, viewId: string, generation = 1, purpose: "resume" | "handover" = "resume") =>
     request<{ ticket: string; generation?: number; expiresIn?: number }>(path(c) + "/tickets", {

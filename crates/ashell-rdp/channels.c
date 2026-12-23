@@ -273,7 +273,9 @@ static void channel_up(void* ctx, const ChannelConnectedEventArgs* e)
     if (!e->pInterface)
         return;
     EnterCriticalSection(&s->lock);
-    if (strcmp(e->name, DISP_DVC_CHANNEL_NAME) == 0)
+    if (strcmp(e->name, RDPGFX_DVC_CHANNEL_NAME) == 0)
+        ash_gfx_connect(s, e->pInterface);
+    else if (strcmp(e->name, DISP_DVC_CHANNEL_NAME) == 0)
     {
         s->max_area = 0;
         s->display = e->pInterface;
@@ -300,7 +302,10 @@ static void channel_down(void* ctx, const ChannelDisconnectedEventArgs* e)
 {
     ash_session* s = ctx;
     EnterCriticalSection(&s->lock);
-    if (strcmp(e->name, DISP_DVC_CHANNEL_NAME) == 0)
+    if (strcmp(e->name, RDPGFX_DVC_CHANNEL_NAME) == 0 &&
+        (!e->pInterface || e->pInterface == s->gfx))
+        ash_gfx_disconnect(s);
+    else if (strcmp(e->name, DISP_DVC_CHANNEL_NAME) == 0)
     {
         s->display = NULL;
         s->max_area = 0;

@@ -10,6 +10,8 @@ use bytes::Bytes;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{io, sync::Arc, time::Instant};
+#[cfg(windows)]
+mod texture;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -17,6 +19,8 @@ use std::{
     os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     ptr::{null, null_mut},
 };
+#[cfg(windows)]
+pub(super) use texture::Job;
 #[cfg(unix)]
 pub(super) use unix::prepare_child;
 #[cfg(unix)]
@@ -38,6 +42,8 @@ use windows_sys::Win32::{
 pub(super) struct Link {
     #[cfg(windows)]
     child: Option<OwnedHandle>,
+    #[cfg(windows)]
+    pub(super) texture: texture::Transport,
     #[cfg(unix)]
     child: Option<std::os::unix::net::UnixDatagram>,
     #[cfg(unix)]
@@ -59,6 +65,8 @@ impl Link {
         #[cfg(windows)]
         {
             self.negotiated = ready["sharedFrames"] == 1;
+            self.texture.enabled =
+                self.negotiated && self.pipeline && ready["textureV1"] == "ashell-dx-shared-v1";
         }
         #[cfg(unix)]
         {
@@ -110,6 +118,8 @@ impl Link {
     }
     pub(super) fn retire(&mut self) {
         self.active = None;
+        #[cfg(windows)]
+        self.texture.retire();
     }
 
     pub(super) fn start(
@@ -126,6 +136,8 @@ impl Link {
             .as_ref()
             .is_some_and(|m| m.id == id && m.size == size)
         {
+            #[cfg(windows)]
+            self.texture.retire();
             return Ok(("sharedRefresh", json!({"id":id,"epoch":epoch})));
         }
         if self.in_transit.is_some() {
@@ -144,6 +156,16 @@ impl Link {
         };
         self.active = Some(Arc::new(slot));
         self.in_transit = Some(id);
+        #[cfg(windows)]
+        if let Some(bind) = self.texture.bind(
+            self.child.as_ref().ok_or_else(bad)?,
+            id,
+            epoch,
+            size,
+            handle,
+        ) {
+            return Ok(("textureBind", bind));
+        }
         #[cfg(windows)]
         return Ok((
             "sharedBind",
@@ -461,6 +483,12 @@ impl Session {
             {
                 self.fallback(&mut state, "shared_sequence");
                 return Ok(());
+            }
+            #[cfg(windows)]
+            if payload["epoch"].as_u64() == state.flow.epoch().map(u64::from) {
+                if state.shared.texture.slot.is_some() {
+                    state.shared.texture.retire();
+                }
             }
             (m, state.flow.epoch())
         };

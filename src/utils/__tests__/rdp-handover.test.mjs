@@ -45,6 +45,8 @@ function setup(standalone = false, handover = true, clipboardDirections, desktop
     ...diagnosticsHelpers,...protocol,...channels, defineProps:()=>props,defineEmits:()=>()=>{},useI18n:()=>({t:k=>k}),
     ...fileClipboard,
     readDisplay:()=>options.display,
+    readFrameMode:()=>options.frames?.mode ?? "auto",
+    saveFrameMode:(key,mode)=>{options.frames?.writes.push({key,mode});return true},
     saveDisplay:(_key,_profile,value)=>{options.writes?.push(value);return true},
     desktopPreferences:()=>options.desktop ?? {automatic:protocol.sharingDefaults(false),audible:100,muted:false,decided:false},
     saveDesktopPreference:(_,field,value)=>{
@@ -84,12 +86,13 @@ function setup(standalone = false, handover = true, clipboardDirections, desktop
       },
     },
   }
+  if (options.now) bindings.performance={now:options.now}
   if (clipboard) Object.assign(bindings, {
     ref:vueRef, shallowRef, computed, watch, useHostStore:()=>options.store ?? ({findHost:()=>undefined}),
   })
   const view = new Function(...Object.keys(bindings),code+
     ";const directory={mappingCaps,mappingMode,mappingStage,chooseMapping,resetMapping,boundMode,mappingPeer,mappingRevoker,mappingController,mappingBound,mappingHint};"+
-    "const audioControls={original,viewportChanged,audioSupported,audioAvailable,audioEnabled,audioWaiting,volume,setVolume,toggleMute,pinHint,automaticChoice,pictureBoundary,automaticKeys,chooseTool,toolRail,toolsTarget,quickAction,canAct,milliseconds};"+
+    "const audioControls={endRemoteCopy,remoteMenu,relayIme,changeRelayIme,pictureDrag,pictureDragging,root,toolbarPointer,holdExit,hideExitSoon,fullscreen,fullscreenChange,freezeSize,canTransfer,transferWindow,changeScale,actionsEnabled,floatingTools,copyPrompt,frameMode,frameState,pendingMode,changeFrameMode,canPace,original,viewportChanged,audioSupported,audioAvailable,audioEnabled,audioWaiting,volume,setVolume,toggleMute,pinHint,automaticChoice,pictureBoundary,deferPaste,automaticKeys,chooseTool,toolRail,toolsTarget,quickAction,canAct,milliseconds};"+
     ";return {audioControls,toolbar,toolbarKey,full,revealed,panel,copyOffer,manualPaste,confirmCopy,beginCopy,pasteGesture,changeOptions,needPassword,password,canResume,reopen,canClose,reconnectSharing,link,size,directory,nativeCopyConfirmation,fileStageLabel,fileAction,fileState,fileGrants,filePeer,fileAllowed,fileCanOperate,fileSupportV1,hasFileClip,fileClipHint,sharingState,drop,nativeDrop,fileRevoker,reconnect,clip,toggle,notice,sendText,caps,profile,remote,resizeEnabled,rdp,detail,canRemember,filesRevision,pathAccess,driveStatus,driveBlocked,revokeText,inbound,outbound,login,decision,move,screen,files,control,preview,send,onSynced,phase,moved,interactive,requestReturn,drive,toRemote,fromRemote,pairing,resume,disconnect,pagehide}")(...Object.values(bindings))
   view.screen.value = {
     pasteFocused:()=>true,focusInput(){},release(){},snapshot(){},reset(...args){calls.push(["reset",...args])},
@@ -114,17 +117,18 @@ function setup(standalone = false, handover = true, clipboardDirections, desktop
 }
 
 async function displaySession(display) {
-  const writes=[], creates=[], timers=[]
+  const writes=[], creates=[], timers=[], restores=[]
   const ui=setup(false,true,true,false,{},{
     writes,creates,display,host:{rdp_profile:protocol.defaultProfile()},
     ready:display ? {width:display.width,height:display.height} : size,
-    setTimeout(fn,ms){if(ms===650) timers.push(fn);return 0},
+    setTimeout(fn,ms){if(ms===650) timers.push(fn);if(ms===450) restores.push(fn);return 0},
   })
   Object.assign(ui.win,{innerWidth:1500,innerHeight:900})
   await ui.start()
   ui.ws.event("capabilities",{dynamicResolution:true})
   ui.viewportChanged(1400,800)
   return {...ui,writes,creates,settle(){for(const fn of timers.splice(0)) fn()},
+    restore(){restores.at(-1)()},
     resize(width){ui.win.innerWidth=width;ui.events.dispatchEvent(new Event("resize"))}}
 }
 
@@ -609,6 +613,76 @@ test("native opener refuses a private reply for another target before issuing a 
 })
 
 const nativeCaps={available:true,handover:true,nativeWindow:true,renderers:["canvas2d","native-wgpu"]}
+test("frame pacing gates creation and live controls and remembers only a confirmed choice",async()=>{
+  for(const enabled of [undefined,false,true]){
+    const frames={mode:"30",writes:[]}, creates=[], timers=[]
+    const ui=setup(false,true,true,true,{}, {frames,creates,setTimeout(fn,ms){
+      if(ms===5000)timers.push(fn)
+      return 0
+    }})
+    ui.rdp.capabilities=async()=>({...nativeCaps,framePacingV1:enabled})
+    await ui.start()
+    assert.equal(Object.hasOwn(creates[0],"frameMode"),!!enabled)
+    assert.equal(ui.canPace.value,!!enabled)
+    ui.changeFrameMode(60)
+    ui.props.obstructed=true
+    ui.changeFrameMode("60")
+    ui.props.obstructed=false
+    assert.equal(ui.ws.sent.some(m=>m.type==="frameMode"),false)
+    ui.changeFrameMode("60")
+    assert.deepEqual(ui.ws.sent.filter(m=>m.type==="frameMode").map(m=>m.payload),enabled?[{mode:"60"}]:[])
+    if(enabled){
+      assert.equal(creates[0].frameMode,"30")
+      ui.ws.event("frameState",{mode:"30",targetFps:24,codec:"avc420",rttMs:4})
+      assert.equal(ui.frameState.value.codec,"avc420")
+      assert.equal(ui.pendingMode.value,"60")
+      assert.deepEqual(frames.writes,[])
+      ui.ws.event("frameState",{mode:"60",targetFps:45})
+      assert.equal(ui.frameState.value.targetFps,45)
+      assert.equal(ui.frameState.value.codec,undefined)
+      assert.equal(ui.frameState.value.rttMs,undefined)
+      assert.equal(ui.pendingMode.value,undefined)
+      assert.equal(frames.writes[0].mode,"60")
+      assert.match(frames.writes[0].key,/^ashell\.rdp\.sharing\.v1\.[a-f0-9]{64}$/)
+      ui.changeFrameMode("auto")
+      timers.at(-1)()
+      assert.equal(ui.notice.value,"rdp.frameUnconfirmed")
+      ui.ws.event("frameState",{mode:"auto",targetFps:30})
+      assert.equal(frames.writes.length,1)
+    }
+    ui.unmount()
+  }
+})
+
+test("frame pacing follows the controller across handover without replaying commands",async()=>{
+  const frames={mode:"30",writes:[]}
+  const home=setup(false,true,true,true,undefined,{frames}),guest=setup(true,true,true,true,undefined,{frames})
+  home.rdp.capabilities=guest.rdp.capabilities=async()=>({...nativeCaps,framePacingV1:true})
+  await home.start()
+  home.ws.event("frameState",{mode:"60",targetFps:50})
+  home.move()
+  await guest.mounted()
+  await home.open.approve(home.port,guest.target)
+  guest.port.onmessage({data:home.messages[0]})
+  guest.ws.onopen()
+  guest.ws.event("ready",ready)
+  assert.equal(guest.frameMode.value,"60")
+  guest.changeFrameMode("30")
+  guest.ws.event("frameState",{mode:"30",targetFps:30})
+  assert.equal(guest.frameState.value,undefined)
+  guest.ack()
+  guest.ws.event("ownership",grant,2)
+  guest.ws.event("frameState",{mode:"30",targetFps:30},1)
+  assert.equal(guest.frameState.value,undefined)
+  guest.ws.event("frameState",{mode:"60",targetFps:48},2)
+  assert.equal(guest.frameState.value.targetFps,48)
+  assert.deepEqual(guest.ws.sent.map(m=>m.type),["attach","ack"])
+  guest.changeFrameMode("auto")
+  guest.ws.event("frameState",{mode:"auto",targetFps:60},2)
+  assert.deepEqual(frames.writes,[{key:home.messages[0].preferenceId,mode:"auto"}])
+  guest.ws.event("ownership",{active:false},3)
+  assert.equal(guest.frameState.value,undefined)
+})
 async function previewGuest(patch={},desktop=true,clipboard) {
   const guest=setup(true,true,undefined,desktop,clipboard)
   guest.rdp.capabilities=async()=>({...nativeCaps,...patch})
@@ -1200,27 +1274,28 @@ test("revocation needs focus, confirmation and successful close, not just a sock
 const fileV1={fileClipboardVersion:1,fileClipboardToRemote:true,fileClipboardFromRemote:true}
 const fileSignals={fileClipboardToRemote:"allowed",fileClipboardFromRemote:"allowed"}
 const fileOffer={offerId:"f".repeat(32),count:1,bytesTotal:3,names:["报告.txt"]}
-async function boundaryHome(consent=true){
+async function boundaryHome(consent=true,publish,options={}){
   const calls=[],files=[]
   const desktop={automatic:protocol.sharingDefaults(false),decided:false,muted:false,audible:50}
   const local={sequence:1,kind:"text"}
   const ui=setup(false,true,true,true,{
     boundary:{async invoke(command,args){
       calls.push({command,...args})
-      if(args.action==="snapshot")return {sequence:local.sequence,kind:local.kind}
+      if(args.action==="snapshot")return local.snapshot ?? {sequence:local.sequence,kind:local.kind}
       if(args.sequence!==local.sequence)throw Error("changed")
-      if(args.action==="read")return local.pending ?? {...local,text:"local"}
+      if(args.action==="read")return local.pending ?? {sequence:local.sequence,kind:local.kind,text:"local"}
       local.kind="own"
       local.sequence++
       return {...local}
     }},
     files:{async invoke(command,args){
       files.push({command,...args})
-      if(command==="rdp_file_clipboard_prepare")return fileOffer
+      if(command==="rdp_file_clipboard_prepare")return options.prepare ? options.prepare(args) : fileOffer
+      if(publish)return publish(args)
       return {offerId:args.offerId,direction:args.direction,
         status:args.direction==="toRemote"?"offered":"clipboardReady"}
     }},
-  },{desktop,preferences:protocol.sharingDefaults(),host:{has_password:true}})
+  },{desktop,preferences:protocol.sharingDefaults(),host:{has_password:true},setTimeout:options.setTimeout,now:options.now})
   ui.rdp.capabilities=async()=>({...nativeCaps,...fileV1,clipboardBoundaryV1:true,textClipboard:true,clipboardDirections:true})
   await ui.mounted()
   assert.equal(ui.phase.value,"credentials")
@@ -1323,6 +1398,356 @@ test("a retired read cannot send after a panel, loss of focus, revocation or han
     await run
     assert.equal(ui.ws.sent.some(m=>m.type==="clipboard"),false)
     ui.unmount()
+  }
+})
+
+test("immediate Explorer paste waits for the exact current offer and never replays after interruption",async()=>{
+  for(const mode of ["snapshot","commit","blur","changed","expired","bad","revoked","panel","handover"]){
+    const pending=Promise.withResolvers()
+    const {ui,local,files,desktop}=await boundaryHome(true,()=>pending.promise)
+    Object.assign(local,{kind:"files",sequence:2})
+    let count=0
+    const operation=ui.pictureBoundary("enter")
+    const press=()=>assert.equal(ui.deferPaste(()=>count++),true)
+    if(mode==="snapshot")press()
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(ui.fileState.value.stage,"committing")
+    if(mode!=="snapshot")press()
+    assert.equal(count,0)
+    if(mode==="blur"){ui.doc.hasFocus=()=>false;ui.events.dispatchEvent(new Event("blur"))}
+    if(mode==="changed")local.sequence++
+    if(mode==="expired")ui.ws.event("fileClipboardEnded",{offerId:fileOffer.offerId,reason:"expired"})
+    if(mode==="revoked")desktop.automatic.fileToRemote=false
+    if(mode==="panel")ui.toggle("files")
+    if(mode==="handover")ui.pairing.value=true
+    pending.resolve({offerId:mode==="bad"?"0".repeat(32):fileOffer.offerId,direction:"toRemote",status:"offered"})
+    await operation
+    assert.equal(count,mode==="snapshot"||mode==="commit"?1:0,mode)
+    assert.equal(files.length,2)
+    if(mode==="blur")assert.equal(ui.fileState.value.stage,"offered")
+    if(mode==="expired")assert.equal(ui.fileState.value.stage,"expired")
+    if(mode==="bad"){
+      assert.equal(ui.notice.value,"rdp.filePublishFailed")
+      press()
+      assert.equal(count,0)
+    }
+    ui.unmount()
+  }
+})
+
+test("same file sequence after failure, cancellation or stale publication cannot paste earlier A",async()=>{
+  for(const mode of ["prepare","bad","canceled","expired","revoked","late","source","success"]){
+    const pending=Promise.withResolvers()
+    const a="a".repeat(32),b="b".repeat(32)
+    const {ui,local,files,desktop}=await boundaryHome(true,args=>args.offerId===a?
+      {offerId:a,direction:"toRemote",status:"offered"}:pending.promise,{
+      prepare:args=>args.sequence===3 && mode==="prepare"?null:{...fileOffer,offerId:args.sequence===2?a:b},
+    })
+    Object.assign(local,{kind:"files",sequence:2})
+    await ui.pictureBoundary("enter")
+    assert.equal(ui.fileState.value.offer.offerId,a)
+    assert.equal(ui.fileState.value.localSequence,2)
+    await ui.pictureBoundary("leave")
+    local.sequence=3
+    const publishing=ui.pictureBoundary("enter")
+    let count=0
+    const press=()=>assert.equal(ui.deferPaste(()=>count++),true,mode)
+    press()
+    await new Promise(resolve=>setImmediate(resolve))
+    if(mode==="late")await ui.pictureBoundary("cancel")
+    if(mode==="canceled")ui.ws.event("fileClipboardEnded",{offerId:b,reason:"canceled"})
+    pending.resolve({offerId:mode==="bad"?a:b,direction:"toRemote",status:"offered"})
+    await publishing
+    const initial=["expired","revoked","source","success"].includes(mode)?1:0
+    assert.equal(count,initial,mode)
+    await ui.pictureBoundary("cancel")
+    if(mode==="expired")ui.ws.event("fileClipboardEnded",{offerId:b,reason:"expired"})
+    if(mode==="revoked")desktop.automatic.fileToRemote=false
+    if(mode==="source")local.kind="own"
+    const again=ui.pictureBoundary("enter")
+    press()
+    await again
+    press()
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(count,initial+(mode==="success"?2:0),mode)
+    assert.equal(files.filter(c=>c.command==="rdp_file_clipboard_prepare").length,2)
+    assert.equal(ui.ws.sent.some(m=>m.type==="key"),false)
+    ui.unmount()
+  }
+})
+
+test("dismissed or expired remote menu cannot bypass a failed file replacement on reentry",async()=>{
+  for(const evidence of ["none","text","files"]){
+    let now=100,raw=0
+    const {ui,local,calls,files}=await boundaryHome(true,undefined,{
+      now:()=>now,prepare:args=>args.sequence===2?fileOffer:null,
+    })
+    Object.assign(local,{sequence:2,kind:"files"})
+    await ui.pictureBoundary("enter")
+    assert.equal(ui.fileState.value.stage,"offered")
+    await ui.pictureBoundary("leave")
+    local.sequence=3
+    await ui.pictureBoundary("enter")
+    assert.equal(ui.fileState.value.stage,"empty")
+    await ui.pictureBoundary("leave")
+    await ui.pictureBoundary("enter")
+    const press=()=>ui.deferPaste(()=>raw++)
+    const before=calls.length
+    ui.remoteMenu()
+    ui.ws.event("capabilities",fileSignals)
+    assert.equal(press(),true)
+    now+=10000
+    assert.equal(press(),true)
+    ui.ws.event("capabilities",fileSignals)
+    assert.equal(press(),true)
+    ui.remoteMenu()
+    if(evidence==="text")ui.ws.event("clipboard",{text:"remote B"})
+    if(evidence==="files"){
+      ui.ws.event("capabilities",{fileClipboardFromRemote:"unknown"})
+      ui.ws.event("capabilities",fileSignals)
+    }
+    assert.equal(press(),evidence==="none")
+    assert.equal(raw,0)
+    assert.equal(calls.length,before)
+    assert.equal(files.filter(c=>c.command==="rdp_file_clipboard_prepare").length,2)
+    ui.unmount()
+  }
+})
+
+test("file paste revalidates receipt and clipboard sequence after entering and before dispatch",async()=>{
+  for(const mode of ["changed","ended","revoked","peer","replacement","focus","retired"]){
+    const {ui,local,desktop}=await boundaryHome()
+    Object.assign(local,{kind:"files",sequence:2})
+    await ui.pictureBoundary("enter")
+    const check=Promise.withResolvers()
+    local.snapshot=check.promise
+    let resumed=0
+    assert.equal(ui.deferPaste(()=>resumed++),true)
+    if(mode==="ended")ui.ws.event("fileClipboardEnded",{offerId:fileOffer.offerId,reason:"changed"})
+    if(mode==="peer"){
+      ui.ws.event("capabilities",{fileClipboardToRemote:"denied"})
+      ui.ws.event("capabilities",fileSignals)
+    }
+    if(mode==="replacement")ui.fileState.value={...ui.fileState.value}
+    if(mode==="revoked")desktop.automatic.fileToRemote=false
+    if(mode==="focus")ui.screen.value.pasteFocused=()=>false
+    if(mode==="retired")await ui.pictureBoundary("cancel")
+    check.resolve({sequence:mode==="changed"?3:2,kind:"files"})
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(resumed,0,mode)
+    assert.equal(ui.ws.sent.some(m=>m.type==="key"),false)
+    ui.unmount()
+  }
+})
+
+test("immediate mixed clipboard text uses one confirmed paste and no raw V or duplicate announcement",async()=>{
+  for(const mode of ["ok","legacy","blur","timeout","failure","revoke","changed","late","gesture","leave"]){
+    const timers=[]
+    const {ui,local,desktop}=await boundaryHome(true,undefined,{setTimeout(fn,ms){
+      if(ms>0 && ms<=5000)timers.push(fn)
+      return 0
+    }})
+    Object.assign(ui.caps.value,{textPasteV1:true,textPasteConfirmV1:mode!=="legacy"})
+    local.sequence=2
+    let valid=true,raw=0
+    const operation=ui.pictureBoundary("enter")
+    assert.equal(ui.deferPaste(()=>raw++,()=>valid),true)
+    await operation
+    const messages=()=>ui.ws.sent.slice(1).map(m=>[m.type,m.payload])
+    const sent=["textPaste",{id:1,text:"local",confirm:true}]
+    assert.deepEqual(messages(),mode==="legacy"?[]:[sent],mode)
+    if(mode==="timeout")timers.at(-1)()
+    if(mode==="failure")ui.ws.event("textPasteResult",{id:1,ok:false})
+    if(mode==="gesture")valid=false
+    if(mode==="changed")local.sequence=3
+    if(mode==="revoke")desktop.automatic.toRemote=false
+    if(mode==="leave")await ui.pictureBoundary("leave")
+    if(mode==="blur"){ui.doc.hasFocus=()=>false;ui.events.dispatchEvent(new Event("blur"))}
+    const check=Promise.withResolvers()
+    if(mode==="late")local.snapshot=check.promise
+    for(const id of [2,1,1])ui.ws.event("textPasteReady",{id})
+    if(mode==="late"){
+      await ui.pictureBoundary("cancel")
+      check.resolve({sequence:2,kind:"text"})
+    }
+    await new Promise(resolve=>setImmediate(resolve))
+    ui.ws.event("textPasteResult",{id:1,ok:true})
+    ui.ws.event("textPasteReady",{id:1})
+    assert.equal(raw,0,mode)
+    const expected=mode==="legacy"?[]:mode==="failure"?[sent]:
+      [sent,[mode==="ok"?"textPasteCommit":"textPasteCancel",{id:1}]]
+    assert.deepEqual(messages(),expected,mode)
+    ui.unmount()
+  }
+})
+
+test("delayed automatic text paste waits for confirmation on first visit and same-sequence reentry",async()=>{
+  for(const mode of ["first","reenter","during-reentry","blur","revoked","changed","legacy","menu"]){
+    const {ui,local,calls,desktop}=await boundaryHome()
+    Object.assign(ui.caps.value,{textPasteV1:true,textPasteConfirmV1:mode!=="legacy"})
+    local.sequence=2
+    await ui.pictureBoundary("enter")
+    const sent=()=>ui.ws.sent.slice(1).map(m=>[m.type,m.payload])
+    const announcement=["clipboard",{text:"local"}]
+    assert.deepEqual(sent(),mode==="legacy"?[announcement]:[],mode)
+    assert.equal(calls.filter(c=>c.action==="read").length,mode==="legacy"?1:0)
+    let raw=0
+    const press=()=>ui.deferPaste(()=>raw++)
+    if(mode==="legacy")assert.equal(press(),true)
+    let entering
+    if(["reenter","during-reentry","legacy"].includes(mode)){
+      await ui.pictureBoundary("leave")
+      entering=ui.pictureBoundary("enter")
+      if(mode!=="during-reentry")await entering
+    }
+    if(mode==="menu")ui.remoteMenu()
+    if(mode==="revoked")desktop.automatic.toRemote=false
+    if(mode==="changed")local.sequence++
+    assert.equal(press(),true,mode)
+    await entering
+    await new Promise(resolve=>setImmediate(resolve))
+    const request=["textPaste",{id:1,text:"local",confirm:true}]
+    const blocked=["revoked","changed","menu"].includes(mode)
+    const expected=mode==="legacy"?[announcement]:blocked?[]:[request]
+    assert.deepEqual(sent(),expected,mode)
+    if(mode==="revoked"||mode==="menu")assert.equal(calls.some(c=>c.action==="read"),false)
+    if(mode==="blur"){ui.doc.hasFocus=()=>false;ui.events.dispatchEvent(new Event("blur"))}
+    ui.ws.event("textPasteReady",{id:1})
+    ui.ws.event("textPasteReady",{id:1})
+    await new Promise(resolve=>setImmediate(resolve))
+    if(!blocked && mode!=="legacy")expected.push([mode==="blur"?"textPasteCancel":"textPasteCommit",{id:1}])
+    assert.deepEqual(sent(),expected,mode)
+    assert.equal(raw,0)
+    if(["first","reenter","during-reentry"].includes(mode)){
+      ui.ws.event("textPasteResult",{id:1,ok:true})
+      assert.equal(press(),false)
+    }
+    ui.unmount()
+  }
+})
+
+test("explicit remote copy supersedes deferred local text beyond 10001ms and same-sequence reentry",async()=>{
+  for(const restore of ["new sequence","end remote copy"]){
+    let now=100
+    const {ui,local,calls}=await boundaryHome(true,undefined,{now:()=>now})
+    Object.assign(ui.caps.value,{textPasteV1:true,textPasteConfirmV1:true})
+    if(restore==="end remote copy")ui.fromRemote.value=false
+    local.sequence=2
+    await ui.pictureBoundary("enter")
+    // Ctrl+C, Ctrl+X and Ctrl+Insert share this event. No inbound notification.
+    ui.beginCopy()
+    const reads=()=>calls.filter(c=>c.action==="read").map(c=>c.sequence)
+    const messages=()=>ui.ws.sent.slice(1).map(m=>m.type)
+    let resumed=0
+    const press=()=>ui.deferPaste(()=>resumed++)
+    now+=10001
+    assert.equal(press(),false)
+    ui.remoteMenu()
+    now+=10001
+    assert.equal(press(),false)
+    await ui.pictureBoundary("leave")
+    const entering=ui.pictureBoundary("enter")
+    assert.equal(press(),true)
+    await entering
+    assert.equal(resumed,1)
+    assert.equal(press(),false)
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.deepEqual(reads(),[])
+    assert.deepEqual(messages(),[])
+    assert.equal(ui.manualPaste.value,true)
+    if(restore==="new sequence"){
+      await ui.pictureBoundary("leave")
+      local.sequence++
+    }else{
+      ui.toggle("clipboard")
+      ui.endRemoteCopy()
+      assert.equal(ui.manualPaste.value,false)
+    }
+    await ui.pictureBoundary("enter")
+    assert.equal(press(),true)
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.deepEqual(reads(),[local.sequence])
+    assert.deepEqual(messages(),["textPaste"])
+    ui.ws.event("textPasteReady",{id:1})
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.deepEqual(messages(),["textPaste","textPasteCommit"])
+    assert.equal(resumed,1)
+    ui.unmount()
+  }
+})
+
+test("explicit remote copy cancels a pending local text request and ignores late ready",async()=>{
+  let now=0
+  const {ui,local,calls}=await boundaryHome(true,undefined,{now:()=>now})
+  Object.assign(ui.caps.value,{textPasteV1:true,textPasteConfirmV1:true})
+  local.sequence=2
+  await ui.pictureBoundary("enter")
+  assert.equal(ui.deferPaste(()=>assert.fail("unexpected V")),true)
+  await new Promise(resolve=>setImmediate(resolve))
+  ui.beginCopy()
+  assert.deepEqual(ui.ws.sent.slice(1).map(m=>[m.type,m.payload.id]),[["textPaste",1],["textPasteCancel",1]])
+  now+=10001
+  ui.ws.event("textPasteReady",{id:1})
+  assert.equal(ui.deferPaste(()=>assert.fail("unexpected replay")),false)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(calls.filter(c=>c.action==="read").length,1)
+  assert.equal(ui.ws.sent.length,3)
+  ui.unmount()
+})
+
+test("canceled automatic text cannot grant raw V on reentry or commit a retired request",async()=>{
+  for(const stage of ["read","ready","result"]){
+    const {ui,local}=await boundaryHome()
+    Object.assign(ui.caps.value,{textPasteV1:true,textPasteConfirmV1:true})
+    local.sequence=2
+    await ui.pictureBoundary("enter")
+    const read=Promise.withResolvers()
+    if(stage==="read")local.pending=read.promise
+    let raw=0
+    const press=()=>assert.equal(ui.deferPaste(()=>raw++),true)
+    const tick=()=>new Promise(resolve=>setImmediate(resolve))
+    const types=()=>ui.ws.sent.slice(1).map(m=>[m.type,m.payload.id])
+    press()
+    await tick()
+    const expected=stage==="read"?[]:[["textPaste",1]]
+    assert.deepEqual(types(),expected)
+    if(stage==="result"){
+      ui.ws.event("textPasteReady",{id:1})
+      await tick()
+      expected.push(["textPasteCommit",1])
+    }
+    await ui.pictureBoundary("cancel")
+    if(stage!=="read")expected.push(["textPasteCancel",1])
+    delete local.pending
+    await ui.pictureBoundary("enter")
+    read.resolve({kind:"text",sequence:2,text:"retired"})
+    await tick()
+    assert.deepEqual(types(),expected)
+    press()
+    await tick()
+    const id=stage==="read"?1:2
+    expected.push(["textPaste",id])
+    if(id===2){
+      ui.ws.event("textPasteReady",{id:1})
+      ui.ws.event("textPasteResult",{id:1,ok:true})
+    }
+    assert.deepEqual(types(),expected)
+    assert.equal(ui.ws.sent.at(-1).payload.text,"local")
+    ui.ws.event("textPasteReady",{id})
+    await tick()
+    assert.deepEqual(types(),[...expected,["textPasteCommit",id]])
+    assert.equal(raw,0)
+    ui.unmount()
+  }
+})
+
+test("remote input, mapping denial and file clipboard stages have separate bilingual guidance",()=>{
+  for(const locale of [zh,en]){
+    for(const key of ["remoteImeHint","localImeHint","mappingDenied","driveAccessHint",
+      "filePasteFailed","filePrepareFailed","filePublishFailed"])assert.ok(locale[key],key)
+    assert.match(locale.remoteImeHint,/Windows/)
+    assert.match(locale.mappingDenied,/AShellDir/)
+    assert.notEqual(locale.filePrepareFailed,locale.filePublishFailed)
   }
 })
 
@@ -1545,6 +1970,18 @@ test("the active RDP tab floats tools over its workspace and keeps the inline ra
     assert.ok(zh[key]&&en[key])
   }
   const view=component("RdpView")
+  assert.doesNotMatch(view,/class="bar"|\.bar\s*\{/)
+  assert.match(view,/\.exit-float \{[^}]*position: absolute;[^}]*50%/)
+  assert.match(view,/@picture-drag="pictureDrag"/)
+  assert.match(view,/class="exit-float"[^>]*:class="\{ dragging: pictureDragging \}"/)
+  assert.match(view,/\.exit-float\.dragging, \.exit-float\.dragging \* \{[^}]*pointer-events: none;[^}]*opacity: 0/)
+  assert.match(view,/\.prompts\.floating \{[^}]*position: absolute/)
+  assert.match(view,/v-if="full && revealed"[^>]*data-rdp-tools[^>]*@pointerdown\.stop[^>]*@wheel\.prevent\.stop/)
+  const actions=view.split('v-if="panel === \'actions\'"')[1].split('v-if="panel === \'display\'"')[0]
+  assert.match(actions,/standalone && !direct && !control[\s\S]*:disabled="!relayIme" @change="changeRelayIme"/)
+  for(const control of ["changeScale","fullscreen","toggleMute","setVolume","transferWindow","quickAction"])
+    assert.ok(actions.includes(control))
+  assert.match(view,/v-if="panel === 'display'"[\s\S]*screen\?\.statusText[\s\S]*display\.fps/)
   assert.doesNotMatch(view,/:panel-open="!!panel"/)
   assert.match(view,/class="workspace">\s*<RdpScreen/)
   assert.match(view,/\.workspace \{ display: flex/)
@@ -1552,6 +1989,7 @@ test("the active RDP tab floats tools over its workspace and keeps the inline ra
   assert.match(view,/\naside \{[^}]*position: absolute;[^}]*max-width: calc\(100% - var\(--rail, 0px\)\)/)
   assert.match(view,/aside\.beside-rail \{ --rail: 44px;/)
   assert.match(view,/:floating-tools="floatingTools"/)
+  assert.match(view,/:overlay-panel="!isWeb && caps\?\.nativeOverlayV1 === true \? panelBody : undefined"/)
   assert.match(view,/<aside v-show="floatingTools"[^>]*@pointerdown\.stop[^>]*@wheel\.stop[^>]*@keydown\.stop @keyup\.stop @paste\.stop/)
   assert.match(view,/LocalPane .*standalone :terminal-actions="false"/)
 })
@@ -1630,6 +2068,136 @@ test("quick actions require a synced, unobstructed current controller and cannot
   ui.props.active=false
   ui.quickAction("lock")()
   assert.deepEqual(sent,["lock","secure"])
+  ui.unmount()
+})
+
+test("fullscreen preserves fit and original across resize, delayed observer and keyboard exit",async()=>{
+  for(const scale of ["fit","original"]){
+    const ui=await displaySession({...size,scale})
+    ui.settle()
+    ui.resize(1600)
+    assert.equal(ui.resizeEnabled.value,true)
+    ui.root.value={requestFullscreen(){ui.doc.fullscreenElement=this}}
+    ui.doc.exitFullscreen=()=>{ui.doc.fullscreenElement=null}
+    ui.toolbarKey({altKey:true,code:"F10",preventDefault(){},stopPropagation(){}})
+    assert.equal(ui.panel.value,"actions")
+    await ui.fullscreen()
+    assert.equal(ui.full.value,true)
+    assert.equal(ui.panel.value,"")
+    ui.resize(1920)
+    ui.viewportChanged(1876,1080)
+    ui.restore()
+    ui.toolbarPointer({buttons:0,clientX:960,clientY:2})
+    assert.equal(ui.revealed.value,true)
+    ui.send("resize",{width:1876,height:1080})
+    ui.toolbarKey({code:"Escape",preventDefault(){},stopPropagation(){}})
+    await Promise.resolve()
+    assert.equal(ui.full.value,false)
+    assert.equal(ui.revealed.value,false)
+    assert.equal(ui.freezeSize.value,true)
+    ui.resize(1600)
+    ui.viewportChanged(1400,800)
+    ui.send("resize",{width:1400,height:800})
+    ui.restore()
+    ui.settle()
+    assert.equal(ui.original.value,scale==="original")
+    assert.equal(ui.freezeSize.value,false)
+    assert.deepEqual(ui.writes,[])
+    assert.equal(ui.ws.sent.some(m=>m.type==="resize"),false)
+    ui.unmount()
+  }
+})
+
+test("only top center reveals exit, drag never focuses it, hover and focus keep it open",async()=>{
+  const timers=[]
+  const ui=setup(false,true,true,false,undefined,{setTimeout(fn,ms){
+    if(ms===650)timers.push(fn)
+    return timers.length
+  }})
+  await ui.start()
+  ui.win.innerWidth=360
+  ui.full.value=true
+  let pinned=false
+  ui.toolbar.value={matches:selector=>{assert.equal(selector,":hover,:focus-within");return pinned},
+    querySelectorAll(){assert.fail("pointer must not take focus")}}
+  const move=(clientX,clientY,buttons=0)=>ui.toolbarPointer({clientX,clientY,buttons})
+  move(5,1)
+  move(180,50)
+  move(180,2,1)
+  assert.equal(ui.revealed.value,false)
+  move(180,4)
+  assert.equal(ui.revealed.value,true)
+  ui.pictureDrag(true)
+  move(180,2,1)
+  timers.at(-1)()
+  assert.equal(ui.pictureDragging.value,true)
+  assert.equal(ui.revealed.value,true)
+  ui.pictureDrag(false)
+  assert.equal(ui.pictureDragging.value,false)
+  pinned=true
+  timers.at(-1)()
+  assert.equal(ui.revealed.value,true)
+  pinned=false
+  move(320,180)
+  timers.at(-1)()
+  assert.equal(ui.revealed.value,false)
+  assert.deepEqual(ui.ws.sent.map(m=>m.type),["attach"])
+  ui.unmount()
+})
+
+test("quick actions allow reclaim but no remote command in preview or after transfer",async()=>{
+  const guest=await previewGuest()
+  guest.chooseTool("actions")
+  assert.equal(guest.floatingTools.value,true)
+  assert.equal(guest.canTransfer.value,false)
+  guest.transferWindow()
+  guest.quickAction("secure")()
+  assert.deepEqual(guest.ws.sent.map(m=>m.type),["attach"])
+  guest.ack()
+  guest.ws.event("ownership",grant,2)
+  assert.equal(guest.canTransfer.value,true)
+  await guest.requestReturn()
+  assert.equal(guest.ws.sent.at(-1).type,"return")
+  const home=setup(false,true,true,true,{})
+  await home.start()
+  home.ws.event("ownership",{active:false},2)
+  home.chooseTool("actions")
+  assert.equal(home.floatingTools.value,true)
+  assert.equal(home.canAct.value,false)
+  assert.equal(home.canTransfer.value,true)
+  home.screen.value.combo=()=>assert.fail("no remote commands after transfer")
+  home.quickAction("lock")()
+  home.props.obstructed=true
+  home.transferWindow()
+  assert.equal(home.ws.sent.some(m=>m.type==="reclaim"),false)
+  home.props.obstructed=false
+  home.transferWindow()
+  assert.equal(home.ws.sent.at(-1).type,"reclaim")
+  home.unmount()
+})
+
+test("floating copy confirmation survives a renderer switch but cannot commit while recovering",async()=>{
+  const writes=[]
+  const ui=setup(false,true,true,false,{read:()=>assert.fail(),write:async text=>writes.push(text)})
+  await ui.start(true)
+  ui.ws.event("capabilities",{textClipboard:true})
+  ui.ws.event("clipboard",{text:"first"})
+  ui.beginCopy()
+  const first=ui.copyOffer.value.serial
+  ui.onSynced(false)
+  assert.equal(ui.freezeSize.value,true)
+  await ui.confirmCopy(first)
+  ui.ws.event("clipboard",{text:"second"})
+  const second=ui.copyOffer.value.serial
+  ui.onSynced(true)
+  await ui.confirmCopy(first)
+  assert.deepEqual(writes,[])
+  await ui.confirmCopy(second)
+  assert.deepEqual(writes,["second"])
+  ui.beginCopy()
+  ui.onSynced(false)
+  ui.props.active=false
+  assert.equal(ui.copyOffer.value,undefined)
   ui.unmount()
 })
 
@@ -3598,6 +4166,34 @@ test("control diagnostics follow only the current socket, independently of first
   assert.equal(ui.ws.sent.length,1)
   ui.unmount()
   assert.equal(ui.link.value,"socketClosed")
+})
+
+test("legacy relay guest may switch local IME without gaining controller privileges",async()=>{
+  const ui=setup(true,false,true,false,{})
+  let changes=0
+  ui.screen.value.toggleIme=()=>changes++
+  await ui.mounted()
+  ui.changeRelayIme()
+  ui.port.onmessage({data:{type:"size",...size}})
+  ui.onSynced(true)
+  ui.chooseTool("actions")
+  assert.equal(ui.relayIme.value,true)
+  ui.changeRelayIme()
+  assert.equal(changes,1)
+  assert.equal(ui.canAct.value,false)
+  assert.equal(ui.control.value,undefined)
+  ui.quickAction("secure")()
+  ui.chooseTool("clipboard")
+  assert.equal(ui.panel.value,"actions")
+  ui.props.obstructed=true
+  ui.changeRelayIme()
+  ui.props.obstructed=false
+  ui.port.onmessage({data:{type:"return"}})
+  ui.changeRelayIme()
+  assert.equal(changes,1)
+  assert.equal(ui.sockets.length,0)
+  assert.ok(ui.messages.every(m=>["return","releaseAll"].includes(m.type)))
+  ui.unmount()
 })
 
 test("legacy guest observes only relay traffic and sizes, late messages cannot reopen it",async()=>{

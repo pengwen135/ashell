@@ -284,6 +284,9 @@ impl Link {
         let _ = (reason, cancel);
         #[cfg(feature = "desktop")]
         if let Some(a) = self.active.take() {
+            if reason == "failed" {
+                a.trace_failure(cancel);
+            }
             if cancel && a.sent {
                 self.barrier = Some(json!({"type":"fileClipboardCancel",
                     "payload":{"epoch":self.epoch,"offerId":a.id}}));

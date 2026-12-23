@@ -277,6 +277,7 @@ impl Session {
         }
         self.emit(state, "handoverFailed", json!({}));
         self.publish_audio(state);
+        self.publish_pacing(state);
         self.reset_files(state);
         #[cfg(feature = "desktop")]
         self.replay_mapping(state);
@@ -386,6 +387,7 @@ impl Session {
         }
         self.publish_cursor(state);
         self.publish_audio(state);
+        self.publish_pacing(state);
         Ok(())
     }
 
@@ -398,6 +400,7 @@ impl Session {
             self.reset_files(&mut state);
             self.emit(&state, "handoverFailed", json!({}));
             self.publish_audio(&mut state);
+            self.publish_pacing(&mut state);
             #[cfg(feature = "desktop")]
             self.replay_mapping(&state);
         } else if state.view.as_ref().is_some_and(|v| v.key == key) {
@@ -473,6 +476,11 @@ impl Session {
                 "nativeCursor" => false,
                 "clipboard" => !state.revoked && !state.moving() && !state.text_denied(),
                 "textPasteReady" => self.paste_ready_current(&state, &event["payload"]),
+                "frameState" => {
+                    !state.revoked
+                        && !state.moving()
+                        && state.graphics_snapshot().as_ref() == Some(&event["payload"])
+                }
                 "audioState" => {
                     !state.revoked
                         && !state.moving()

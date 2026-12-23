@@ -51,6 +51,7 @@ int ash_audio_update(ash_session* s, int volume)
 
 static BOOL pre_connect(freerdp* f)
 {
+    ash_gfx_network((ash_session*)f->context);
     /* freerdp_connect resets its internal abort event before PreConnect. */
     return !goCancelled(((ash_session*)f->context)->token);
 }
@@ -151,6 +152,15 @@ static BOOL resize_desktop(rdpContext* ctx)
     return FALSE;
 }
 
+static void post_disconnect(freerdp* f)
+{
+    ash_session* s = (ash_session*)f->context;
+    ash_gfx_disconnect(s);
+    if (s->context.autodetect)
+        s->context.autodetect->NetworkCharacteristicsResult = s->net_result;
+    gdi_free(f);
+}
+
 static BOOL post_connect(freerdp* f)
 {
     rdpContext* ctx = f->context;
@@ -213,7 +223,7 @@ ash_session* ash_new(uintptr_t token, const char* home, const char* config, cons
     f->PreConnect = pre_connect;
     f->LoadChannels = load_channels;
     f->PostConnect = post_connect;
-    f->PostDisconnect = gdi_free;
+    f->PostDisconnect = post_disconnect;
     f->VerifyX509Certificate = verify_certificate;
     f->Redirect = reject_redirect;
     return s;
@@ -221,7 +231,7 @@ ash_session* ash_new(uintptr_t token, const char* home, const char* config, cons
 
 int ash_configure(ash_session* s, const char* host, int port, const char* user,
                   const char* domain, const char* password, int width, int height,
-                  const char* drive, int to_remote, int from_remote, int file_to, int file_from)
+                  const char* drive, int to_remote, int from_remote, int file_to, int file_from, int disable_avc)
 {
     rdpSettings* settings = s->context.settings;
 #define SET(type, key, value) \
@@ -261,8 +271,19 @@ int ash_configure(ash_session* s, const char* host, int port, const char* user,
     SET(uint32, LargePointerFlag, LARGE_POINTER_FLAG_96x96);
     SET(bool, AsyncChannels, FALSE);
     SET(bool, UnicodeInput, TRUE);
+    s->graphics.probe = disable_avc ? 0 : ash_gfx_probe();
+    const BOOL avc420 = (s->graphics.probe & 1) != 0;
+    const BOOL avc444 = avc420 && (s->graphics.probe & 2);
+#ifdef CHANNEL_RDPGFX_CLIENT
+    SET(bool, SupportGraphicsPipeline, TRUE);
+#else
     SET(bool, SupportGraphicsPipeline, FALSE);
-    SET(bool, NetworkAutoDetect, FALSE);
+#endif
+    SET(bool, GfxH264, avc420);
+    SET(bool, GfxAVC444, avc444);
+    SET(bool, GfxAVC444v2, avc444);
+    SET(uint32, GfxCapsFilter, disable_avc ? ash_gfx_no_avc_filter() : ash_gfx_filter(avc444));
+    SET(bool, NetworkAutoDetect, TRUE);
     SET(bool, SupportHeartbeatPdu, FALSE);
     SET(bool, SupportMultitransport, FALSE);
     SET(bool, SupportMultitransportUdp, FALSE);
@@ -357,7 +378,7 @@ void ash_wake(ash_session* s)
         SetEvent(s->input_event);
 }
 
-int ash_poll(ash_session* s)
+int ash_poll(ash_session* s, uint32_t wait_ms)
 {
     HANDLE events[MAXIMUM_WAIT_OBJECTS];
     rdpContext* ctx = &s->context;
@@ -370,7 +391,7 @@ int ash_poll(ash_session* s)
     const BOOL wake = s->input_event && n < MAXIMUM_WAIT_OBJECTS;
     if (wake)
         events[n] = s->input_event;
-    DWORD result = WaitForMultipleObjects(n + wake, events, FALSE, wake ? 8 : 2);
+    DWORD result = WaitForMultipleObjects(n + wake, events, FALSE, wake ? wait_ms : (wait_ms < 2 ? wait_ms : 2));
     if (wake && result == WAIT_OBJECT_0 + n)
     {
         ResetEvent(s->input_event);

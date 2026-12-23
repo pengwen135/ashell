@@ -536,6 +536,9 @@ impl Tree {
         let (status, mut p) = match self.operate(q.handle, &q.action, &active) {
             Ok(data) => ("ok", data),
             Err(e) => {
+                if !matches!(e, Error::End | Error::NotFound) {
+                    log::trace!("RDP AShellDir op={} status={}", q.action.name(), e.status());
+                }
                 if e == Error::Changed {
                     self.handles.remove(&q.handle);
                 }

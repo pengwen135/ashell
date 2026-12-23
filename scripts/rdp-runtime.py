@@ -20,10 +20,32 @@ SOURCE = r"""
 #include <winpr/custom-crypto.h>
 #include <openssl/provider.h>
 #include <openssl/ssl.h>
+#ifdef ASHELL_PROBE_RDPGFX
+#include <freerdp/client/channels.h>
+#include <freerdp/gdi/gfx.h>
+#if ASHELL_GFX_V1 != 1 || ASHELL_GFX_RECOVERY_V1 != 1 || ASHELL_GFX_DAMAGE_V1 != 1
+#error Expected the patched FreeRDP SDK
+#endif
+#endif
 
 #define CHECK(test) do { if (!(test)) { fprintf(stderr, "Runtime check failed: %s\n", #test); return 1; } } while (0)
 
 int main(void) {
+#ifdef ASHELL_PROBE_RDPGFX
+    CHECK(freerdp_channels_load_static_addin_entry("rdpgfx", NULL, NULL,
+                                                  FREERDP_ADDIN_CHANNEL_DYNAMIC));
+    CHECK(!ashell_gfx_recovered(NULL));
+    CHECK(ashell_gfx_damage_generation(NULL) == 0);
+    puts("Verified built-in RDPGFX client entry and recovery query");
+    /* A machine without Media Foundation or a hardware device must still load this SDK. */
+    for (unsigned attempt = 0; attempt < 2; attempt++) {
+        const UINT32 caps = ashell_gfx_probe();
+        CHECK(!(caps & ~7u));
+        CHECK(!(caps & 2u) || (caps & 1u));
+        CHECK(!(caps & 4u) || (caps & 1u));
+        printf("AVC capability probe: 0x%x\n", (unsigned)caps);
+    }
+#endif
     CHECK(winpr_InitializeSSL(WINPR_SSL_INIT_DEFAULT));
     CHECK(OPENSSL_version_major() == OPENSSL_VERSION_MAJOR);
     CHECK(OPENSSL_version_minor() == OPENSSL_VERSION_MINOR);
@@ -71,17 +93,21 @@ def probe(stage, sdk, deps, cross):
         src.write_text(SOURCE, encoding="ascii")
         binary = folder / ("probe" + api["EXE"])
         flags = []
+        graphics = []
         if WIN:
             for name in [*api["windows_dlls"]("aarch64" if cross else api["ARCH"]), api["PROVIDER"]]:
                 (folder / name).parent.mkdir(exist_ok=True)
                 shutil.copyfile(stage / name, folder / name)
             flags = ["-D__STDC_NO_THREADS__=1", "-lsecur32"]
+            if not cross and api["ARCH"] == "x86_64":
+                graphics = ["-DASHELL_PROBE_RDPGFX", "-I" + str(sdk / "include/freerdp3"),
+                            "-lfreerdp-client3", "-lfreerdp3"]
         else:
             shutil.copytree(stage / "rdp-lib", base / ("Frameworks" if MAC else "rdp-lib"))
             flags = ["-Wl,-headerpad_max_install_names"] if MAC else ["-Wl,-rpath,$ORIGIN/rdp-lib"]
         subprocess.run([os.environ.get("CC", "cc"), src, "-o", binary,
                         "-I" + str(sdk / "include/winpr3"), "-I" + str(deps / "include"),
-                        "-L" + str(sdk / "lib"), "-L" + str(deps / "lib"),
+                        "-L" + str(sdk / "lib"), "-L" + str(deps / "lib"), *graphics,
                         "-lwinpr3", "-lssl", "-lcrypto", *flags], check=True)
         api["machine"](binary, "aarch64" if cross else api["ARCH"])
         if cross:

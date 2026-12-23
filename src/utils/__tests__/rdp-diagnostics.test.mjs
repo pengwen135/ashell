@@ -1,8 +1,71 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { presentationStats, nativePerf, capabilityReason, nativeReason, presentationRate } from "../rdpDiagnostics.ts"
+import { frameSnapshot, readFrameMode, saveFrameMode } from "../rdpDiagnostics.ts"
+import { preferenceKey } from "../rdp.ts"
 import zh from "../../locales/zh-CN/rdp.ts"
 import en from "../../locales/en-US/rdp.ts"
+
+test("frame preferences isolate accounts and hosts and tolerate unavailable storage",async t=>{
+  const previous=Object.getOwnPropertyDescriptor(globalThis,"localStorage")
+  const data=new Map()
+  Object.defineProperty(globalThis,"localStorage",{configurable:true,value:{
+    getItem:key=>data.get(key),setItem:(key,value)=>data.set(key,value),
+  }})
+  t.after(()=>{
+    if(previous)Object.defineProperty(globalThis,"localStorage",previous)
+    else delete globalThis.localStorage
+  })
+  const host={protocol:"rdp",id:1,addr:"example.test",port:"3389",username:"alice"}
+  const key=await preferenceKey(host)
+  assert.equal(saveFrameMode(key,"60"),true)
+  assert.equal(readFrameMode(key),"60")
+  assert.equal(data.has(key),false)
+  for(const change of [{username:"bob"},{id:2},{rdp_profile:{domain:"office"}}])
+    assert.equal(readFrameMode(await preferenceKey({...host,...change})),"auto")
+  assert.equal(saveFrameMode(key,30),false)
+  data.set(key+".frame.v1","120")
+  assert.equal(readFrameMode(key),"auto")
+  Object.defineProperty(globalThis,"localStorage",{configurable:true,get(){throw Error("blocked")}})
+  assert.equal(readFrameMode(key),"auto")
+  assert.equal(saveFrameMode(key,"30"),false)
+})
+
+test("frameState admits only measured graphics fields and localized fallback codes",()=>{
+  const base={mode:"auto",targetFps:42}
+  for(const fallbackReason of ["sdk","server","device","adapter","transport","overlay"]){
+    const state={...base,codec:"avc444",decoder:"hardware",sharedTexture:false,rttMs:0,fallbackReason}
+    assert.deepEqual(frameSnapshot({...state,handle:"private"}),state)
+    const key="graphicsFallback_"+fallbackReason
+    assert.ok(en[key] && zh[key] && en[key]!==zh[key])
+  }
+  for(const change of [{mode:30},{mode:"30"},{targetFps:0},{targetFps:61},{targetFps:NaN}])
+    assert.equal(frameSnapshot({...base,...change}),undefined)
+  const invalid=frameSnapshot({...base,codec:"private",decoder:true,sharedTexture:1,rttMs:-1,fallbackReason:"__proto__"})
+  assert.deepEqual(JSON.parse(JSON.stringify(invalid)),base)
+})
+
+test("presentation interval and per-stage P95 exclude interruptions and absent measurements",()=>{
+  let time=0
+  const meter=presentationStats(()=>time)
+  assert.equal(meter.snapshot().timing.interval.p95Ms,undefined)
+  meter.presented("native")
+  for(let i=1;i<=20;i++){
+    time+=i
+    meter.native({queueMs:i*2,drawMs:i*3})
+    meter.presented("native")
+  }
+  meter.interrupt()
+  time+=30000
+  meter.canvasDraw(5)
+  meter.presented("canvas")
+  const {timing,local}=meter.snapshot()
+  assert.deepEqual(timing.interval,{count:20,samples:20,p95Ms:19})
+  assert.equal(timing.nativeQueue.p95Ms,38)
+  assert.equal(timing.nativeDraw.p95Ms,57)
+  assert.equal(timing.canvasDraw.p95Ms,5)
+  assert.deepEqual(local.native,{})
+})
 
 test("FPS is presentations per elapsed second, including idle windows and partial timer ticks",()=>{
   let now=1000

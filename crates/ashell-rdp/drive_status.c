@@ -312,6 +312,26 @@ static BOOL deny_exchange(ash_session* s, const BYTE* p, size_t n)
     }
 }
 
+/* drive_process_irp_create in 3.35 seeks and writes for ANY nonzero
+ * AllocationSize, even on FILE_OPEN. A read-only open of an existing
+ * object must never allocate. Only discard an in-budget hint or the
+ * all-ones unspecified value, never a writer's reservation. */
+static BOOL exchange_read_hint(const ash_session* s, const BYTE* p, size_t n, size_t total)
+{
+    if (n < 56 || total < 56 || le32(p) != 0x49524472 || !s->drive_id ||
+        s->drive_state != ASH_ALLOWED || s->drive_mode == 2 ||
+        le32(p + 4) != s->drive_id || (s->mapping.configured &&
+        le32(p + 4) == s->mapping.device.id) || le32(p + 8) ||
+        le32(p + 16) != IRP_MJ_CREATE || le32(p + 20) || le32(p + 44) != 1 ||
+        (le32(p + 24) & ~0x801200a9u) || (le32(p + 36) & ~0xb7u) ||
+        (le32(p + 40) & ~7u) || (le32(p + 48) & ~0x487du) ||
+        le32(p + 52) != total - 56 || (le32(p + 52) & 1))
+        return FALSE;
+    const UINT32 lo = le32(p + 28), hi = le32(p + 32);
+    return (lo == UINT32_MAX && hi == UINT32_MAX) ||
+           (!hi && lo && lo <= s->drive_file_limit);
+}
+
 static BOOL receive_channel(freerdp* f, UINT16 id, const BYTE* data, size_t size,
                             UINT32 flags, size_t total)
 {
@@ -349,6 +369,17 @@ static BOOL receive_channel(freerdp* f, UINT16 id, const BYTE* data, size_t size
         p = s->drive_prefix;
         n = s->drive_prefix_used;
         s->drive_prefix_used = 0;
+    }
+    if (exchange_read_hint(s, p, n, total))
+    {
+        /* Reuse the split-header path. The channel owns the original data. */
+        if (!take)
+        {
+            take = n = need;
+            memcpy(s->drive_prefix, data, n);
+            p = s->drive_prefix;
+        }
+        memset(s->drive_prefix + 28, 0, 8);
     }
     if (deny_exchange(s, p, n))
     {

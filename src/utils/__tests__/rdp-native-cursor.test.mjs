@@ -232,7 +232,7 @@ const setup=readFileSync(new URL("../../components/RdpScreen.vue",import.meta.ur
   .replaceAll('import("@tauri-apps/api/core")',"Promise.resolve(core)")
 async function screen(binding,first=true,nextLayout=()=>true,render=async()=>{}){
   let time=0
-  const instance={},acks=[]
+  const instance={},acks=[],detaches=[]
   const props={visible:true,active:true,relay:false,obstructed:false,link:"socketOpen"}
   const layouts=[], sent=[], messages=[], attributes=new Set(), watchers=[]
   let hit=rect
@@ -255,15 +255,16 @@ async function screen(binding,first=true,nextLayout=()=>true,render=async()=>{})
     nativePoint:(element,w,h,client)=>doc.hasFocus() && doc.elementFromPoint()===element ?
       protocol.position(element.getBoundingClientRect(),w,h,client.x,client.y,false):undefined,
     core:{invoke:async(command,args)=>{
-      if(command==="rdp_native_detach") return true
+      if(command==="rdp_native_detach"){detaches.push(args);return true}
       assert.equal(command,"rdp_native_layout")
       layouts.push(args.layout)
       return layouts.length===1 ? first : nextLayout(args.layout)
     }},
   }
-  const gestures=[]
+  const gestures=[],drags=[]
   const crossings=[]
   instance.$emit=(name,type,payload)=>{
+    if(name==="pictureDrag")drags.push(type)
     if(name==="boundary")crossings.push(type)
     if(["copying","remoteMenu","paste"].includes(name)) gestures.push(name)
     if(name!=="send")return
@@ -272,8 +273,10 @@ async function screen(binding,first=true,nextLayout=()=>true,render=async()=>{})
     if(type==="ack")acks.push(payload.seq)
   }
   const ui=new Function(...Object.keys(imports),stripTypeScriptTypes(setup)+
-    ";return {ime,finishComposition,layoutInput,combo,crossPicture,lostCapture,scheduleResize,pointer,key,paste,input,snapshot,sampleRate,diagnostics,statusText,reasons,place,canvas,viewport,vw,vh,reset,accept,backend,nativePresented,nativeCursor,nativeFallback,blurPicture,trackPointer,retireNative,refresh}")(...Object.values(imports))
+    ";return {style,ime,finishComposition,layoutInput,combo,crossPicture,lostCapture,scheduleResize,pointer,key,paste,input,snapshot,sampleRate,diagnostics,statusText,reasons,place,canvas,viewport,vw,vh,reset,accept,backend,nativePresented,nativeCursor,nativeFallback,blurPicture,trackPointer,retireNative,refresh}")(...Object.values(imports))
   ui.crossings=crossings
+  ui.drags=drags
+  ui.detaches=detaches
   ui.canvas.value=picture
   ui.viewport.value={}
   ui.vw.value=320
@@ -353,6 +356,183 @@ test("only validated native completions contribute perf and a covered pane promo
   assert.deepEqual(ui.snapshot().local.native,{})
 })
 
+test("native overlay preserves DX12, cursor clipping and frame counts until another obstruction",async t=>{
+  const {frame}=clock(t)
+  const ui=await screen(owner)
+  ui.nativePresented(full,owner)
+  const overlayRect={x:200,y:15,width:130,height:240}
+  ui.props.dynamic=true
+  ui.props.overlayPanel={}
+  ui.props.floatingTools=true
+  ui.setHit({...rect,overlayRect})
+  await ui.place()
+  ui.enter()
+  await frame()
+  assert.deepEqual(ui.layouts.at(-1).overlayRect,overlayRect)
+  assert.deepEqual(ui.layouts.at(-1).pointer,{epoch:7,x:6,y:10})
+  assert.equal(ui.snapshot().timing.interval.count,0)
+  ui.nativePresented({...full,full:false,seq:2},owner)
+  ui.props.floatingTools=false
+  ui.setHit(rect)
+  await ui.place()
+  assert.equal("overlayRect" in ui.layouts.at(-1),false)
+  assert.equal(ui.diagnostics.value.path,"Native wgpu · DX12")
+  assert.equal(ui.snapshot().timing.interval.count,1)
+  assert.deepEqual(ui.sent,[])
+  ui.props.floatingTools=true
+  ui.setHit(null)
+  await ui.place()
+  await ui.accept(canvasFrame(8,3))
+  assert.equal(ui.diagnostics.value.overlayCanvas,true)
+  assert.deepEqual(ui.acks,[3])
+})
+
+test("rejected native overlay keeps Canvas live and permits unclipped DX12 on close",async t=>{
+  clock(t)
+  const ui=await screen(owner,true,layout=>!layout.overlayRect)
+  ui.nativePresented(full,owner)
+  ui.props.floatingTools=true
+  ui.props.overlayPanel={}
+  ui.setHit({...rect,overlayRect:{x:220,y:15,width:110,height:240}})
+  await ui.place()
+  await ui.place()
+  assert.equal(ui.layouts.length,2)
+  await ui.accept(canvasFrame(8,2))
+  assert.equal(ui.diagnostics.value.path,"Canvas 2D")
+  assert.deepEqual(ui.sent,["ack"])
+  ui.props.floatingTools=false
+  ui.setHit(rect)
+  await ui.place()
+  ui.nativePresented({...full,epoch:9,seq:3},owner)
+  assert.equal(ui.diagnostics.value.path,"Native wgpu · DX12")
+})
+
+test("overlay fallback before or after IPC permits recovery and late notices spare restored DX12",async t=>{
+  clock(t)
+  for(const order of ["event-first","ipc-first","late","event-only"]){
+    const gate=Promise.withResolvers()
+    const ui=await screen(owner,true,layout=>layout.overlayRect?gate.promise:true)
+    ui.nativePresented(full,owner)
+    ui.props.floatingTools=true
+    ui.props.overlayPanel={}
+    ui.setHit({...rect,overlayRect:{x:220,y:15,width:110,height:240}})
+    const pending=ui.place()
+    await tick()
+    assert.ok(ui.layouts.at(-1).overlayRect)
+    if(order==="event-first")ui.nativeFallback("overlay")
+    gate.resolve(order==="event-only")
+    await pending
+    if(order==="ipc-first" || order==="event-only")ui.nativeFallback("overlay")
+    await tick()
+    await ui.place()
+    await ui.accept(canvasFrame(8,2))
+    assert.equal(ui.diagnostics.value.path,"Canvas 2D",order)
+    assert.deepEqual(ui.acks,[2])
+    assert.equal(ui.layouts.length,2)
+    ui.props.floatingTools=false
+    ui.setHit(rect)
+    await ui.place()
+    ui.nativePresented({...full,epoch:9,seq:3},owner)
+    ui.nativeFallback("overlay")
+    await ui.place()
+    assert.equal(ui.diagnostics.value.path,"Native wgpu · DX12",order)
+    assert.equal(ui.layouts.length,3)
+    ui.nativeFallback("device_lost")
+    await tick()
+    await ui.place()
+    await ui.accept(canvasFrame(10,4))
+    assert.equal(ui.diagnostics.value.path,"Canvas 2D")
+    assert.equal(ui.layouts.length,3)
+  }
+})
+
+test("closing during a pending overlay layout retires stale rejection and fallback",async t=>{
+  clock(t)
+  for(const early of [true,false]){
+    const gate=Promise.withResolvers()
+    const ui=await screen(owner,true,layout=>layout.overlayRect?gate.promise:true)
+    ui.nativePresented(full,owner)
+    ui.props.floatingTools=true
+    ui.props.overlayPanel={}
+    ui.setHit({...rect,overlayRect:{x:220,y:15,width:110,height:240}})
+    const opening=ui.place()
+    await tick()
+    if(early)ui.nativeFallback("overlay")
+    ui.props.floatingTools=false
+    ui.setHit(rect)
+    const closing=ui.place()
+    if(!early)ui.nativeFallback("overlay")
+    gate.resolve(false)
+    await Promise.all([opening,closing])
+    ui.nativePresented({...full,epoch:9,seq:3},owner)
+    assert.equal(ui.layouts.length,3)
+    assert.equal(ui.layouts.at(-1).overlayRect,undefined)
+    assert.equal(ui.diagnostics.value.path,"Native wgpu · DX12")
+    assert.deepEqual(ui.sent,[])
+  }
+})
+
+test("picture drag crosses revealed fullscreen exit until final up or capture loss",async t=>{
+  clock(t)
+  const ui=await screen(undefined)
+  await ui.accept(canvasFrame(1,1))
+  ui.props.transientOverlay=true
+  ui.canvas.value.setPointerCapture=()=>{}
+  ui.input.value=ui.doc.activeElement={focus(){}}
+  ui.doc.elementFromPoint=x=>x===200 || (x===170 && !ui.drags.at(-1))?{}:ui.canvas.value
+  const mouse=(clientX,type="pointermove",buttons=1)=>ui.pointer({
+    type,clientX,clientY:25,button:0,buttons,pointerId:4,preventDefault(){}})
+  mouse(170,"pointerdown")
+  assert.deepEqual(ui.drags,[])
+  mouse(40,"pointerdown")
+  mouse(170)
+  mouse(170,"pointerup",0)
+  mouse(170,"pointerdown")
+  assert.deepEqual(ui.drags,[true,false])
+  assert.deepEqual(ui.messages.map(([type,p])=>p.flags??type),["ack",0x9000,0x800,0x1000])
+  mouse(40,"pointerdown")
+  ui.lostCapture({pointerId:4})
+  assert.deepEqual(ui.drags,[true,false,true,false])
+  mouse(40,"pointerdown")
+  mouse(200)
+  assert.deepEqual(ui.drags,[true,false,true,false,true,false])
+  assert.equal(ui.sent.filter(type=>type==="releaseAll").length,2)
+})
+
+test("fullscreen exit preserves picture scale, blocks covered input and suppresses pending resize",async t=>{
+  const {expire}=clock(t)
+  const ui=await screen(owner)
+  ui.nativePresented(full,owner)
+  ui.props.dynamic=true
+  ui.props.original=true
+  const before=ui.style.value
+  assert.deepEqual(before,{width:"640px",height:"480px"})
+  ui.scheduleResize()
+  ui.props.freezeSize=ui.props.transientOverlay=true
+  await expire()
+  ui.setHit(null)
+  await ui.place()
+  await ui.accept(canvasFrame(8,2))
+  await ui.accept(canvasFrame(8,3,2))
+  ui.doc.elementFromPoint=(x,y)=>x>=145 && x<=195 && y<45?{}:ui.canvas.value
+  const wheel=x=>ui.pointer({clientX:x,clientY:25,deltaX:0,deltaY:120})
+  wheel(170)
+  wheel(90)
+  assert.deepEqual(ui.sent,["ack","ack","mouse"])
+  ui.props.transientOverlay=false
+  assert.deepEqual(ui.style.value,before)
+  ui.setHit(rect)
+  await ui.place()
+  ui.nativePresented({...full,epoch:9,seq:4},owner)
+  ui.props.freezeSize=false
+  ui.scheduleResize()
+  await expire()
+  assert.deepEqual(ui.style.value,before)
+  assert.equal(ui.props.original,true)
+  assert.equal(ui.diagnostics.value.path,"Native wgpu · DX12")
+  assert.deepEqual(ui.sent,["ack","ack","mouse"])
+})
+
 test("floating tools switch DX12 to live Canvas without resizing and restore native on close",async t=>{
   const {expire}=clock(t)
   const ui=await screen(owner)
@@ -383,11 +563,70 @@ test("floating tools switch DX12 to live Canvas without resizing and restore nat
   assert.equal(ui.sent.at(-1),"resize")
 })
 
+test("remote IME starts with physical keys, no local commits and a clean switch back to local input",async t=>{
+  clock(t)
+  const ui=await screen(undefined)
+  await ui.accept(canvasFrame(1,1))
+  const api=ui.instance.$.exposed
+  const field=ui.input.value=ui.doc.activeElement={value:"",readOnly:true}
+  assert.equal(api.localIme.value,false)
+  const key=(type,code,key=code)=>ui.key({type,code,key,keyCode:229,isTrusted:true,preventDefault(){}})
+  for(const code of ["KeyN","KeyI","ArrowLeft","Enter","Tab"]){
+    key("keydown",code)
+    key("keyup",code)
+  }
+  ui.ime.start()
+  ui.finishComposition({data:"你"})
+  assert.deepEqual(ui.messages.slice(1),["KeyN","KeyI","ArrowLeft","Enter","Tab"]
+    .flatMap(code=>[true,false].map(down=>["key",protocol.scan(code,down)])))
+  key("keydown","ShiftLeft")
+  api.toggleIme()
+  assert.equal(field.readOnly,false)
+  assert.equal(ui.sent.at(-1),"releaseAll")
+  ui.ime.start()
+  assert.equal(ui.ime.composing,true)
+  api.toggleIme()
+  ui.finishComposition({data:"late"})
+  key("keyup","ShiftLeft")
+  assert.equal(field.readOnly,true)
+  assert.equal(ui.sent.at(-1),"releaseAll")
+  assert.equal(ui.sent.includes("text"),false)
+})
+
+test("file paste waits for publication and balances Ctrl even after V and Ctrl are released",async t=>{
+  clock(t)
+  for(const mode of ["held","released","blur","switch","edit"]){
+    const ui=await screen(undefined)
+    await ui.accept(canvasFrame(1,1))
+    ui.input.value=ui.doc.activeElement={value:""}
+    let resume,valid
+    ui.props.deferPaste=(fn,current)=>{resume=fn;valid=current;return true}
+    const key=(type,code)=>ui.key({type,code,key:code,ctrlKey:true,isTrusted:true,preventDefault(){}})
+    key("keydown","ControlLeft")
+    key("keydown","KeyV")
+    key("keyup","KeyV")
+    assert.deepEqual(ui.sent,["ack","key"])
+    if(mode!=="held")key("keyup","ControlLeft")
+    if(mode==="blur")ui.blurPicture()
+    if(mode==="switch")ui.instance.$.exposed.toggleIme()
+    if(mode==="edit")key("keydown","KeyA")
+    assert.equal(valid(),mode==="held"||mode==="released")
+    resume()
+    assert.equal(valid(),false)
+    resume()
+    if(mode==="held")key("keyup","ControlLeft")
+    const keys=ui.messages.filter(([type])=>type==="key").map(([,p])=>[p.scanCode,p.down])
+    if(mode==="held"||mode==="released")assert.deepEqual(keys.slice(-4),[[29,true],[47,true],[47,false],[29,false]])
+    else assert.equal(keys.some(([code])=>code===47),false)
+  }
+})
+
 test("IME position is set before focus, follows layout and scrolling, never follows hover or drag",async t=>{
   clock(t)
   const ui=await screen(undefined)
   await ui.accept(canvasFrame(1,1))
   const focuses=[],style={}
+  ui.instance.$.exposed.toggleIme()
   const field={style,value:"",focus(options){
     focuses.push({...style,...options})
     ui.doc.activeElement=field
@@ -431,6 +670,7 @@ test("dynamic resolution waits for composition to finish and uses the latest doc
   const {expire}=clock(t)
   const ui=await screen(undefined)
   await ui.accept(canvasFrame(1,1))
+  ui.instance.$.exposed.toggleIme()
   ui.input.value=ui.doc.activeElement={value:"pin"}
   ui.props.dynamic=true
   ui.ime.start()
@@ -1027,6 +1267,77 @@ test("a complete frame arriving before bind failure is preserved without another
   await ui.accept(canvasFrame(1,1))
   bind.resolve(false)
   await tick()
+  assert.deepEqual(ui.sent,["ack"])
+})
+
+test("server resize retires identical native geometry and fences late layout and presentation",async t=>{
+  clock(t)
+  for(const stale of [false,true]){
+    const gate=Promise.withResolvers()
+    const ui=await screen(owner,true,layout=>layout.width===310?gate.promise:true)
+    ui.nativePresented(full,owner)
+    if(stale){
+      ui.setHit({...rect,width:310})
+      void ui.place()
+      await tick()
+      ui.setHit(rect)
+    }
+    ui.reset(640,480,false,{...owner})
+    await tick()
+    gate.resolve(false)
+    await tick()
+    await ui.place()
+    assert.equal(ui.layouts.length,stale?3:2)
+    assert.equal(ui.layouts.at(-1).width,rect.width)
+    assert.ok(ui.layouts.at(-1).revision>ui.layouts.at(-2).revision)
+    assert.deepEqual(ui.detaches,[])
+    ui.nativePresented({...full,seq:2},owner)
+    assert.equal(ui.diagnostics.value.picture,"pictureRecovering")
+    ui.nativePresented({...full,epoch:8,seq:3},owner)
+    assert.equal(ui.diagnostics.value.path,"Native wgpu · DX12")
+    assert.deepEqual(ui.sent,[])
+  }
+})
+
+test("same-size resize fallback requests one full Canvas frame unless already received",async t=>{
+  clock(t)
+  for(const mode of ["rejected","early","covered"]){
+    const gate=Promise.withResolvers()
+    const ui=await screen(owner,true,()=>gate.promise)
+    ui.nativePresented(full,owner)
+    if(mode==="covered")ui.setHit(null)
+    ui.reset(640,480,false,owner)
+    await tick()
+    assert.equal(ui.layouts.length,mode==="covered"?1:2)
+    if(mode==="early")await ui.accept(canvasFrame(8,2))
+    gate.resolve(false)
+    await tick()
+    await ui.place()
+    await ui.place()
+    assert.deepEqual(ui.sent,mode==="early"?["ack"]:["refresh"],mode)
+    assert.equal(ui.detaches.length,mode==="covered"?0:1)
+    await ui.accept(canvasFrame(7,1))
+    if(mode!=="early")await ui.accept(canvasFrame(8,2))
+    assert.deepEqual(ui.acks,[2])
+    assert.equal(ui.diagnostics.value.path,"Canvas 2D")
+    assert.deepEqual(ui.sent,mode==="early"?["ack"]:["refresh","ack"])
+  }
+})
+
+test("resize fences an in-flight Canvas draw before the new epoch can ACK",async t=>{
+  clock(t)
+  const slow=Promise.withResolvers(),started=Promise.withResolvers()
+  const ui=await screen(undefined,true,undefined,async frame=>{
+    if(frame.seq===1){started.resolve();await slow.promise}
+  })
+  const old=ui.accept(canvasFrame(1,1))
+  await started.promise
+  ui.reset(640,480,false)
+  await tick()
+  await ui.accept(canvasFrame(2,2))
+  slow.resolve()
+  await old
+  assert.deepEqual(ui.acks,[2])
   assert.deepEqual(ui.sent,["ack"])
 })
 

@@ -1,4 +1,5 @@
 """One Windows x64 package round trip and one pre-auth certificate rejection."""
+import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -41,7 +42,11 @@ def tree(folder):
             if p.is_file()}
 
 
-def snapshot():
+def snapshot(sdk_work, reference_stage):
+    check((sdk_work / "sdk/ashell-freerdp-sdk.json").is_file(),
+          "use --sdk-work and --reference-stage from a fresh patched Windows x64 helper build")
+    reference = reference_stage / "rdp-manifest.json"
+    check(reference.is_file(), "missing reference stage manifest")
     parent = BASE / "ops-packaged"
     parent.mkdir(exist_ok=True)
     work = Path(tempfile.mkdtemp(dir=parent, prefix="run-"))
@@ -58,17 +63,15 @@ def snapshot():
     shutil.copytree(ROOT / crate, work / crate)
     sources = tree(work / crate)
     (work / "sources.json").write_text(json.dumps(sources, indent=2))
+    shutil.copyfile(reference, work / "rdp-reference-manifest.json")
     (work / "scripts/rdp-loopback").mkdir(parents=True)
     for name in ("rdp-build.py", "rdp-stage.py", "rdp-runtime.py", "rdp-ucrt64.sha256",
+                 "rdp-freerdp-3.35.0-win-x64.patch",
                  "rdp-loopback/peer.c", "rdp-loopback/channels.h", "rdp-loopback/run.py",
                  "rdp-loopback/packaged.py"):
         shutil.copyfile(ROOT / "scripts" / name, work / "scripts" / name)
-    source = BASE / "ops-runtime/sdkwork"
     for name in ("sdk", "ucrt64"):
-        shutil.copytree(source / name, work / "sdkwork" / name)
-    license_dir = work / "sdkwork/freerdp-3.35.0"
-    license_dir.mkdir()
-    shutil.copyfile(source / "freerdp-3.35.0/LICENSE", license_dir / "LICENSE")
+        shutil.copytree(sdk_work / name, work / "sdkwork" / name)
     with (work / "build.log").open("wb") as log:
         sp.run([sys.executable, "-B", "scripts/rdp-build.py", "helper", "--work", "sdkwork",
                 "--stage", "stage", "--reuse-sdk"], cwd=work, env=env, check=True,
@@ -80,7 +83,7 @@ def snapshot():
 def package():
     stage = ROOT / "stage"
     archive = ROOT / "ashell-rdp-windows-x64.zip"
-    baseline = json.loads((BASE / "ops-runtime/final/rdp-manifest.json").read_text())
+    baseline = json.loads((ROOT / "rdp-reference-manifest.json").read_text())
     actual = json.loads((stage / "rdp-manifest.json").read_text())
     for field in ("go", "freerdp", "host", "openssl"):
         check(actual[field] == baseline[field], "different release SDK")
@@ -285,11 +288,15 @@ def once(receive, files):
 
 
 if __name__ == "__main__":
-    check(sys.platform == "win32" and not sys.argv[1:] and not os.environ.get("CI"),
-          "local Windows only, no arguments")
+    check(sys.platform == "win32" and not os.environ.get("CI"), "local Windows only")
     if not ROOT.is_relative_to((BASE / "ops-packaged").resolve()):
-        snapshot()
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument("--sdk-work", type=Path, default=BASE / "ops-runtime/sdkwork")
+        parser.add_argument("--reference-stage", type=Path, default=BASE / "ops-runtime/final")
+        args = parser.parse_args()
+        snapshot(args.sdk_work.resolve(), args.reference_stage.resolve())
         sys.exit(0)
+    check(not sys.argv[1:], "snapshot child takes no arguments")
     files = package()
     reader = prepare_server()
     try:
