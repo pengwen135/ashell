@@ -23,7 +23,7 @@ func (d *pasteMock) key(code int, ext, down bool) bool {
 	return d.recordedInput.key(code, ext, down)
 }
 
-func (d *pasteMock) pasteBegin(b []byte) bool {
+func (d *pasteMock) pasteBegin(b []byte, _ bool) bool {
 	if d.fail {
 		return false
 	}
@@ -307,6 +307,211 @@ func TestExpiredPasteInQueueAndDelayedReady(t *testing.T) {
 	s.pollPaste(d, now, 2)
 	if len(d.keys) != 0 || len(s.out) != 0 {
 		t.Fatal("late ready")
+	}
+}
+
+func TestPublishOnlyAfterFormatACK(t *testing.T) {
+	s := newSession(connect{TextToRemote: true})
+	defer s.cancel()
+	s.screen.enabled = true
+	d := new(pasteMock)
+	s.screen.w, s.screen.h = 200, 200
+	for id := uint64(1); id <= 2; id++ {
+		s.enqueueInput(command{Type: "textPublish", ID: id, Text: "文\n字"})
+		s.enqueueInput(command{Type: "mouse", Flags: 0x9000})
+		if !s.drain(d) || d.status != 1 || !slices.Equal(d.clip, clipboardBytes("文\r\n字")) {
+			t.Fatal("menu click canceled publication")
+		}
+		s.pollPaste(d, time.Now(), id)
+		s.pollPaste(d, time.Now(), 0)
+		if len(s.out) != 0 || s.pasteReady.Load() != 0 {
+			t.Fatal("early receipt")
+		}
+		d.status = 2
+		s.pollPaste(d, time.Now(), 0)
+		s.pollPaste(d, time.Now(), id)
+		expectPaste(t, s, id, "textPublished", true)
+		if len(d.keys) != 0 || len(s.out) != 0 || d.status != 0 {
+			t.Fatal("publication injected input or reused ACK")
+		}
+	}
+}
+
+func TestPublishSupersededAndCancelled(t *testing.T) {
+	for _, reason := range []string{"timeout", "reset", "claim", "negative", "denied"} {
+		t.Run(reason, func(t *testing.T) {
+			s := newSession(connect{TextToRemote: true})
+			defer s.cancel()
+			s.screen.enabled = true
+			d := new(pasteMock)
+			now := time.Now()
+			s.startPaste(d, command{Type: "textPublish", ID: 1, Text: "old"}, now)
+			s.startPaste(d, command{Type: "textPublish", ID: 2, Text: "new"}, now)
+			expectPaste(t, s, 1, "textPublished", false)
+			d.status = 2
+			switch reason {
+			case "timeout":
+				now = now.Add(3 * time.Second)
+			case "reset":
+				s.enqueueInput(command{Type: "textReset", ID: 3})
+			case "claim":
+				d.onClaim = func() { s.enqueueInput(command{Type: "releaseAll"}) }
+			case "negative":
+				d.status = -1
+			case "denied":
+				s.textToRemote = false
+			}
+			s.pollPaste(d, now, 0)
+			expectPaste(t, s, 2, "textPublished", false)
+			if len(d.keys) != 0 || len(s.out) != 0 {
+				t.Fatal("late grant")
+			}
+		})
+	}
+}
+
+func TestRemoteOfferRetiresBothSidesOfInputQueue(t *testing.T) {
+	s := newSession(connect{TextFromRemote: true, TextToRemote: true})
+	defer s.cancel()
+	s.screen.enabled = true
+	seq := uint32(19)
+	s.clipSequence = func() uint32 { return seq }
+	d := new(pasteMock)
+	for id := uint64(1); id <= 3; id++ {
+		if id == 2 {
+			s.observeRemote(&remoteOffer{1, seq})
+		}
+		if id == 3 {
+			seq++
+		}
+		if !s.enqueueInput(command{Type: "textPublish", ID: id, Text: "same"}) {
+			t.Fatal("queue rejected input")
+		}
+	}
+	for id := uint64(1); id <= 2; id++ {
+		s.startPaste(d, <-s.in, time.Now())
+		expectPaste(t, s, id, "textPublished", false)
+		if len(d.clip) != 0 {
+			t.Fatal("old request borrowed the newer Windows sequence")
+		}
+	}
+	s.startPaste(d, <-s.in, time.Now())
+	if s.paste.id != 3 || len(d.clip) == 0 {
+		t.Fatal("fresh publication rejected")
+	}
+}
+
+func TestRemoteOfferBlocksOldPublishBeforeBody(t *testing.T) {
+	s := newSession(connect{TextFromRemote: true, TextToRemote: true})
+	defer s.cancel()
+	s.screen.enabled = true
+	seq := uint32(7)
+	s.clipSequence = func() uint32 { return seq }
+	d := new(pasteMock)
+	s.enqueueInput(command{Type: "textPublish", ID: 1, Text: "A"})
+	s.clipOffer.Store(&remoteOffer{1, seq})
+	s.startPaste(d, <-s.in, time.Now())
+	var notice struct {
+		Type    string
+		Payload map[string]uint32
+	}
+	if len(s.out) != 2 || json.Unmarshal((<-s.out).event, &notice) != nil || notice.Type != "clipboardOffer" ||
+		len(notice.Payload) != 2 || notice.Payload["sequence"] != seq || notice.Payload["offer"] != 1 {
+		t.Fatal("missing announcement before stale publication receipt")
+	}
+	expectPaste(t, s, 1, "textPublished", false)
+	s.drainClipboard()
+	if len(s.out) != 0 || len(d.clip) != 0 || s.paste.id != 0 {
+		t.Fatal("queued local copy superseded the menu offer")
+	}
+	s.queueRemote(1, clipboardBytes("B"))
+	s.startPaste(d, command{Type: "textPublish", ID: 2, Text: "A"}, time.Now())
+	expectPaste(t, s, 2, "textPublished", false)
+	s.drainClipboard()
+	var body struct {
+		Type    string
+		Payload struct{ Text string }
+	}
+	if len(s.out) != 1 || len(d.clip) != 0 || json.Unmarshal((<-s.out).event, &body) != nil ||
+		body.Type != "clipboard" || body.Payload.Text != "B" {
+		t.Fatal("remote body lost before delivery")
+	}
+	seq++
+	s.startPaste(d, command{Type: "textPublish", ID: 3, Text: "A"}, time.Now())
+	if len(d.clip) == 0 || s.paste.id != 3 {
+		t.Fatal("new copy of the same text was blocked")
+	}
+	d.status = 2
+	s.pollPaste(d, time.Now(), 0)
+	expectPaste(t, s, 3, "textPublished", true)
+}
+
+func TestClipboardOfferBoundBeforeDelayedBody(t *testing.T) {
+	s := newSession(connect{TextFromRemote: true})
+	defer s.cancel()
+	seq := uint32(5)
+	s.clipSequence = func() uint32 { return seq }
+	b := clipboardBytes("same")
+	check := func(kind string, generation uint64, sequence uint32) {
+		t.Helper()
+		var e struct {
+			Type    string
+			Payload struct {
+				Offer    uint64
+				Sequence uint32
+				Text     string
+			}
+		}
+		if len(s.out) == 0 || json.Unmarshal((<-s.out).event, &e) != nil ||
+			e.Type != kind || e.Payload.Offer != generation || e.Payload.Sequence != sequence ||
+			(kind == "clipboard") != (e.Payload.Text == "same") {
+			t.Fatal("wrong offer or payload")
+		}
+	}
+	s.clipOffer.Store(&remoteOffer{1, seq})
+	seq++
+	s.queueRemote(1, b)
+	s.drainClipboard()
+	check("clipboardOffer", 1, 5)
+	s.clipOffer.Store(&remoteOffer{2, seq})
+	s.queueRemote(2, b)
+	seq++
+	s.drainClipboard()
+	check("clipboardOffer", 2, 6)
+	if len(s.out) != 0 {
+		t.Fatal("old response rebound to new local copy")
+	}
+	for _, id := range []uint64{3, 4} {
+		s.clipOffer.Store(&remoteOffer{id, seq})
+		s.queueRemote(id-1, b)
+		s.queueRemote(id, b)
+		s.drainClipboard()
+		check("clipboardOffer", id, seq)
+		check("clipboard", id, seq)
+	}
+	s.clipOffer.Store(&remoteOffer{5, seq})
+	s.queueRemote(5, b)
+	s.clipOffer.Store(&remoteOffer{6, 0})
+	s.drainClipboard()
+	check("clipboardOffer", 6, 0)
+	if len(s.out) != 0 {
+		t.Fatal("filtered list retained stale text")
+	}
+}
+
+func TestNewLocalCopyRetiresRemoteInbox(t *testing.T) {
+	s := newSession(connect{TextFromRemote: true})
+	defer s.cancel()
+	s.queueClipboard(clipboardBytes("old"))
+	s.clearClipboardInbox()
+	s.drainClipboard()
+	if len(s.out) != 0 {
+		t.Fatal("superseded response")
+	}
+	s.queueClipboard(clipboardBytes("old"))
+	s.drainClipboard()
+	if len(s.out) != 1 {
+		t.Fatal("fresh same-text offer dropped")
 	}
 }
 

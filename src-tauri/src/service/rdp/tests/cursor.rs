@@ -1378,6 +1378,13 @@ async fn confirmed_paste_requires_matching_live_ready() {
             .unwrap(),
         )
     };
+    send("owner", 1, "textPublish", json!({"id":1,"text":"legacy"})).unwrap();
+    let Output::Json(legacy) = out.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(legacy["type"], "textPublished");
+    assert_eq!(legacy["payload"], json!({"id":1,"ok":false}));
+    assert!(cmd.try_recv().is_err());
     let start = |id: u32| {
         send(
             "owner",
@@ -1632,6 +1639,745 @@ async fn paste_receipts_require_live_grant_and_exact_request() {
     assert!(!s.paste_write_allowed(&old));
     event(&s, "textPasteResult", json!({"id":4,"ok":true})).await;
     assert!(out.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn text_publish_requires_foreground_read_and_exact_ack() {
+    let (mut s, mut cmd, mut out) = fixture();
+    Arc::get_mut(&mut s).unwrap().sharing = Sharing {
+        text_to_remote: true,
+        text_from_remote: true,
+        explicit: true,
+        ..Default::default()
+    };
+    s.lock().text_listener = true;
+    event(
+        &s,
+        "ready",
+        json!({"width":200,"height":200,
+        "textPasteV1":ipc::PASTE_V1,"textClipboardSyncV1":ipc::SYNC_V1}),
+    )
+    .await;
+    event(&s, "capabilities", json!({"textClipboard":true})).await;
+    frame(&s, "owner", 1, 1).await;
+    while out.try_recv().is_ok() {}
+    assert_eq!(cmd.try_recv().unwrap()["type"], "ack");
+    let publish = |id: u32, text: &str| {
+        s.input(
+            "owner",
+            serde_json::from_value(json!({
+                "version":1,"sid":s.sid,"viewId":"primary","generation":1,"requestId":id,
+                "type":"textPublish","payload":{"id":id,"text":text}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    let mut receive = |kind: &str, payload: Value| {
+        let Output::Json(v) = out.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(v["type"], kind);
+        assert_eq!(v["payload"], payload);
+        v
+    };
+    let read = |seq| {
+        let mut state = s.lock();
+        state.paste.simulated_focus = Some((1, seq));
+        s.record_read(&mut state, seq, "same");
+    };
+    read(4);
+    s.local_change();
+    let hint = receive("localClipboardChanged", json!({}));
+    assert!(s.event_current("owner", &hint));
+    assert!(!s.event_current("other", &hint));
+    publish(1, "different");
+    receive("textPublished", json!({"id":1,"ok":false}));
+    publish(2, "same");
+    let stale = cmd.try_recv().unwrap();
+    read(5);
+    assert!(!s.paste_write_allowed(&stale));
+    receive("textPublished", json!({"id":2,"ok":false}));
+    publish(3, "same");
+    event(&s, "textPublished", json!({"id":3,"ok":true})).await;
+    let command = cmd.try_recv().unwrap();
+    assert_eq!(command["type"], "textPublish");
+    assert!(s.paste_write_allowed(&command));
+    assert!(!s.paste_write_allowed(&command));
+    event(&s, "textPasteReady", json!({"id":3})).await;
+    event(&s, "textPasteResult", json!({"id":3,"ok":true})).await;
+    assert!(cmd.try_recv().is_err());
+    read(6);
+    publish(4, "same");
+    receive("textPublished", json!({"id":3,"ok":false}));
+    assert!(s.paste_write_allowed(&cmd.try_recv().unwrap()));
+    for id in [3, 4, 4] {
+        event(&s, "textPublished", json!({"id":id,"ok":true})).await;
+    }
+    let published = receive("textPublished", json!({"id":4,"ok":true}));
+    assert!(s.event_current("owner", &published));
+    publish(5, "same");
+    receive("textPublished", json!({"id":5,"ok":false}));
+    for offer in 1..=2 {
+        event(&s, "clipboardOffer", json!({"offer":offer,"sequence":6})).await;
+        let offer_notice = receive("remoteTextOffer", json!({"sequence":6}));
+        assert!(s.event_current("owner", &offer_notice));
+        assert!(!s.event_current("other", &offer_notice));
+        event(
+            &s,
+            "clipboard",
+            json!({"offer":offer,"sequence":6,"text":"same"}),
+        )
+        .await;
+        receive("clipboard", json!({"text":"same"}));
+    }
+    assert!(!s.event_current("owner", &published));
+    read(7);
+    publish(6, "same");
+    let stale = cmd.try_recv().unwrap();
+    s.lock().paste.simulated_focus = Some((2, 7));
+    assert!(!s.paste_write_allowed(&stale));
+    receive("textPublished", json!({"id":6,"ok":false}));
+    read(8);
+    publish(7, "same");
+    assert!(s.paste_write_allowed(&cmd.try_recv().unwrap()));
+    event(&s, "capabilities", json!({"textClipboard":false})).await;
+    receive("textPublished", json!({"id":7,"ok":false}));
+    let reset = cmd.try_recv().unwrap();
+    assert_eq!(reset["type"], "textReset");
+    event(&s, "textPublished", json!({"id":7,"ok":true})).await;
+    let Output::Json(caps) = out.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(caps["type"], "capabilities");
+    event(&s, "textResetDone", reset["payload"].clone()).await;
+    event(&s, "capabilities", json!({"textClipboard":true})).await;
+    let Output::Json(caps) = out.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(caps["type"], "capabilities");
+    read(9);
+    publish(8, "same");
+    let superseded = cmd.try_recv().unwrap();
+    event(&s, "clipboardOffer", json!({"offer":3,"sequence":9})).await;
+    assert!(!s.paste_write_allowed(&superseded));
+    assert!(!s.take_remote_write(&mut s.lock(), 1, 3, 9, "new remote"));
+    read(9);
+    publish(9, "same");
+    assert!(cmd.try_recv().is_err());
+    event(
+        &s,
+        "clipboard",
+        json!({"offer":3,"sequence":9,"text":"new remote"}),
+    )
+    .await;
+    let Output::Json(offer) = out.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(offer["type"], "remoteTextOffer");
+    assert_eq!(offer["payload"], json!({"sequence":9}));
+    assert!(s.event_current("owner", &offer));
+    let Output::Json(cancelled) = out.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(cancelled["type"], "textPublished");
+    assert_eq!(cancelled["payload"], json!({"id":8,"ok":false}));
+    let Output::Json(blocked) = out.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(blocked["type"], "textPublished");
+    assert_eq!(blocked["payload"], json!({"id":9,"ok":false}));
+    let Output::Json(remote) = out.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(remote["type"], "clipboard");
+    assert!(s.event_current("owner", &remote));
+    read(10);
+    assert!(!s.event_current("owner", &remote));
+    assert!(!s.event_current("owner", &offer));
+    publish(10, "same");
+    assert!(s.paste_write_allowed(&cmd.try_recv().unwrap()));
+    event(&s, "clipboardOffer", json!({"offer":4,"sequence":10})).await;
+    let Output::Json(next) = out.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(next["type"], "remoteTextOffer");
+    let Output::Json(retired) = out.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(retired["type"], "textPublished");
+    assert_eq!(retired["payload"], json!({"id":10,"ok":false}));
+    event(&s, "textPublished", json!({"id":10,"ok":true})).await;
+    assert!(out.try_recv().is_err() && cmd.try_recv().is_err());
+    read(11);
+    publish(11, "same");
+    assert!(s.paste_write_allowed(&cmd.try_recv().unwrap()));
+    event(
+        &s,
+        "clipboard",
+        json!({"offer":4,"sequence":10,"text":"late"}),
+    )
+    .await;
+    event(&s, "textPublished", json!({"id":11,"ok":true})).await;
+    let Output::Json(newer) = out.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(newer["type"], "textPublished");
+    assert_eq!(newer["payload"], json!({"id":11,"ok":true}));
+    assert!(s.event_current("owner", &newer));
+    s.lock().paste.simulated_focus = None;
+    assert!(!s.event_current("owner", &hint));
+    s.local_change();
+    event(&s, "clipboardOffer", json!({"offer":5,"sequence":11})).await;
+    event(
+        &s,
+        "clipboard",
+        json!({"offer":5,"sequence":11,"text":"background"}),
+    )
+    .await;
+    assert!(out.try_recv().is_err() && cmd.try_recv().is_err());
+}
+
+async fn waiting_text_session() -> (
+    Arc<Session>,
+    crate::service::rdp::commands::Receiver,
+    mpsc::Receiver<Output>,
+) {
+    let (mut s, cmd, mut out) = fixture();
+    Arc::get_mut(&mut s).unwrap().sharing = Sharing {
+        explicit: true,
+        text_to_remote: true,
+        text_from_remote: true,
+        ..Default::default()
+    };
+    s.lock().text_listener = true;
+    event(
+        &s,
+        "ready",
+        json!({"width":200,"height":200,
+        "textPasteV1":ipc::PASTE_V1,"textClipboardSyncV1":ipc::SYNC_V1}),
+    )
+    .await;
+    event(&s, "capabilities", json!({"textClipboard":true})).await;
+    while out.try_recv().is_ok() {}
+    (s, cmd, out)
+}
+
+#[tokio::test]
+async fn text_frame_ready_follows_source_once_even_before_snapshot_reply() {
+    for source in [false, true] {
+        let (s, mut cmd, mut out) = waiting_text_session().await;
+        if source {
+            frame(&s, "owner", 1, 1).await;
+            assert_eq!(cmd.try_recv().unwrap()["type"], "ack");
+            while out.try_recv().is_ok() {}
+            s.lock().paste.simulated_focus = Some((1, 42));
+            event(&s, "clipboardOffer", json!({"offer":1,"sequence":42})).await;
+            let Output::Json(original) = out.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(original["type"], "remoteTextOffer");
+            s.lock().reset_flow(true);
+        }
+        let reply = {
+            let mut state = s.lock();
+            state.paste.simulated_focus = Some((7, 42));
+            s.activate_text(&mut state, 7);
+            assert!(s.wait_text_frame(&mut state, "other", 8).is_none());
+            assert!(s.wait_text_frame(&mut state, "primary", 6).is_none());
+            assert_eq!(s.sync_active(&state), None);
+            s.wait_text_frame(&mut state, "primary", 8).unwrap()
+        };
+        s.receive(ipc::Packet::Binary(batch(2, 2, 0, 200, true)))
+            .await
+            .unwrap();
+        s.delivered("owner", 2);
+        while let Ok(item) = out.try_recv() {
+            if let Output::Json(v) = item {
+                assert_ne!(v["type"], "textFrameReady");
+                assert_ne!(v["type"], "remoteTextOffer");
+            }
+        }
+        s.acknowledge(&mut s.lock(), 1).unwrap();
+        assert!(out.try_recv().is_err());
+        s.acknowledge(&mut s.lock(), 2).unwrap();
+        if source {
+            let Output::Json(offer) = out.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(offer["type"], "remoteTextOffer");
+            assert_eq!(offer["payload"], json!({"sequence":42}));
+            assert!(s.event_current("owner", &offer));
+        }
+        let Output::Json(ready) = out.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(ready["type"], "textFrameReady");
+        assert_eq!(ready["payload"], json!({"generation":1}));
+        assert_eq!(reply, json!({"pendingFrame":true}));
+        assert!(s.event_current("owner", &ready));
+        assert!(!s.event_current("other", &ready));
+        let mut stale = ready.clone();
+        stale["payload"]["generation"] = json!(2);
+        assert!(!s.event_current("owner", &stale));
+        s.acknowledge(&mut s.lock(), 2).unwrap();
+        assert!(s.wait_text_frame(&mut s.lock(), "primary", 9).is_none());
+        assert!(out.try_recv().is_err());
+        s.lock().paste.simulated_focus = Some((8, 42));
+        assert!(!s.event_current("owner", &ready));
+    }
+}
+
+#[tokio::test]
+async fn text_frame_ready_waits_for_queue_capacity() {
+    let (s, _cmd, mut out) = waiting_text_session().await;
+    s.receive(ipc::Packet::Binary(batch(1, 1, 0, 200, true)))
+        .await
+        .unwrap();
+    s.delivered("owner", 1);
+    while out.try_recv().is_ok() {}
+    {
+        let mut state = s.lock();
+        state.paste.simulated_focus = Some((1, 12));
+        s.activate_text(&mut state, 1);
+        assert!(s.wait_text_frame(&mut state, "primary", 2).is_some());
+        let tx = &state.view.as_ref().unwrap().tx;
+        for _ in 0..tx.capacity() {
+            assert!(tx.try_send(Output::Json(json!({"type":"busy"}))).is_ok());
+        }
+        s.acknowledge(&mut state, 1).unwrap();
+    }
+    for _ in 0..out.max_capacity() {
+        let Output::Json(v) = out.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(v["type"], "busy");
+    }
+    let Some(Output::Json(v)) = tokio::time::timeout(std::time::Duration::from_secs(1), out.recv())
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(v["type"], "textFrameReady");
+    assert!(s.event_current("owner", &v));
+    s.cancel_text_frame(&mut s.lock());
+    assert!(!s.event_current("owner", &v));
+}
+
+#[tokio::test]
+async fn text_frame_full_queue_replays_source_before_ready() {
+    for scenario in ["current", "switch", "timeout", "revoked", "cancel"] {
+        let (s, _cmd, mut out) = waiting_text_session().await;
+        frame(&s, "owner", 1, 1).await;
+        while out.try_recv().is_ok() {}
+        s.lock().paste.simulated_focus = Some((1, 42));
+        event(&s, "clipboardOffer", json!({"offer":1,"sequence":42})).await;
+        let Output::Json(original) = out.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(original["type"], "remoteTextOffer");
+        s.lock().reset_flow(true);
+        s.receive(ipc::Packet::Binary(batch(2, 2, 0, 200, true)))
+            .await
+            .unwrap();
+        s.delivered("owner", 2);
+        while out.try_recv().is_ok() {}
+        {
+            let mut state = s.lock();
+            state.paste.simulated_focus = Some((3, 42));
+            s.activate_text(&mut state, 3);
+            assert_eq!(
+                s.wait_text_frame(&mut state, "primary", 4),
+                Some(json!({"pendingFrame":true}))
+            );
+            let tx = &state.view.as_ref().unwrap().tx;
+            for _ in 0..tx.capacity() {
+                assert!(tx.try_send(Output::Json(json!({"type":"busy"}))).is_ok());
+            }
+            assert_eq!(tx.capacity(), 0);
+            s.acknowledge(&mut state, 2).unwrap();
+            s.acknowledge(&mut state, 2).unwrap();
+            assert!(!*s.stop.borrow());
+            match scenario {
+                "switch" => state.paste.simulated_focus = Some((5, 42)),
+                "timeout" => s.expire_text_frame(&mut state),
+                "revoked" => state.revoked = true,
+                "cancel" => s.cancel_text_frame(&mut state),
+                _ => {}
+            }
+        }
+        for _ in 0..out.max_capacity() {
+            let Output::Json(v) = out.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(v["type"], "busy");
+        }
+        assert!(!s.event_current("owner", &original));
+        for (kind, payload) in [
+            ("remoteTextOffer", json!({"sequence":42})),
+            ("textFrameReady", json!({"generation":1})),
+        ] {
+            let Some(Output::Json(v)) =
+                tokio::time::timeout(std::time::Duration::from_secs(1), out.recv())
+                    .await
+                    .unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(v["type"], kind);
+            assert_eq!(v["payload"], payload);
+            assert_eq!(
+                s.event_current("owner", &v),
+                scenario == "current",
+                "{scenario}"
+            );
+            assert!(!s.event_current("other", &v));
+        }
+        tokio::task::yield_now().await;
+        assert!(out.try_recv().is_err());
+        assert!(!*s.stop.borrow());
+    }
+}
+
+#[tokio::test]
+async fn text_frame_ready_rejects_stale_waiters() {
+    for reason in [
+        "blur",
+        "switch",
+        "revoke",
+        "timeout",
+        "cancel",
+        "socket",
+        "generation",
+    ] {
+        let (s, _cmd, mut out) = waiting_text_session().await;
+        {
+            let mut state = s.lock();
+            state.paste.simulated_focus = Some((1, 12));
+            s.activate_text(&mut state, 1);
+            assert!(s.wait_text_frame(&mut state, "primary", 2).is_some());
+        }
+        s.receive(ipc::Packet::Binary(batch(1, 1, 0, 200, true)))
+            .await
+            .unwrap();
+        s.delivered("owner", 1);
+        while out.try_recv().is_ok() {}
+        {
+            let mut state = s.lock();
+            match reason {
+                "blur" => state.paste.simulated_focus = None,
+                "switch" => {
+                    state.paste.simulated_focus = Some((3, 12));
+                    s.activate_text(&mut state, 3);
+                }
+                "revoke" => state.revoked = true,
+                "timeout" => s.expire_text_frame(&mut state),
+                "cancel" => s.cancel_text_frame(&mut state),
+                "socket" => state.view.as_mut().unwrap().key = "replacement".into(),
+                "generation" => state.authority.generation += 1,
+                _ => unreachable!(),
+            }
+            s.acknowledge(&mut state, 1).unwrap();
+            assert!(state.flow.interactive());
+        }
+        assert!(out.try_recv().is_err(), "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn text_activation_replays_only_source_across_first_ack() {
+    for delayed_body in [false, true] {
+        let (mut s, mut cmd, mut out) = fixture();
+        Arc::get_mut(&mut s).unwrap().sharing = Sharing {
+            explicit: true,
+            text_from_remote: true,
+            text_to_remote: true,
+            ..Default::default()
+        };
+        s.lock().text_listener = true;
+        event(
+            &s,
+            "ready",
+            json!({"width":200,"height":200,
+            "textPasteV1":ipc::PASTE_V1,"textClipboardSyncV1":ipc::SYNC_V1}),
+        )
+        .await;
+        event(&s, "capabilities", json!({"textClipboard":true})).await;
+        while out.try_recv().is_ok() {}
+        let activate = |lease, seq| {
+            let mut state = s.lock();
+            state.paste.simulated_focus = Some((lease, seq));
+            s.activate_text(&mut state, lease);
+        };
+        activate(1, 42);
+        assert_eq!(s.sync_active(&s.lock()), None);
+        s.local_change();
+        assert!(out.try_recv().is_err());
+        frame(&s, "owner", 1, 1).await;
+        assert_eq!(cmd.try_recv().unwrap()["type"], "ack");
+        assert_eq!(s.sync_active(&s.lock()), Some(1));
+        while out.try_recv().is_ok() {}
+        event(&s, "clipboardOffer", json!({"offer":1,"sequence":42})).await;
+        let Output::Json(original) = out.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(s.event_current("owner", &original));
+        let body = || event(&s, "clipboard", json!({"offer":1,"sequence":42,"text":"B"}));
+        let old = if delayed_body {
+            None
+        } else {
+            body().await;
+            let Output::Json(old) = out.try_recv().unwrap() else {
+                panic!()
+            };
+            assert!(s.event_current("owner", &old));
+            assert!(s.remote_write_allowed(&s.lock(), 1, 1, 42, "B"));
+            Some(old)
+        };
+        s.lock().paste.simulated_focus = None;
+        if delayed_body {
+            s.lock().reset_flow(true);
+        }
+        activate(2, 42);
+        if delayed_body {
+            assert!(out.try_recv().is_err());
+            assert_eq!(s.sync_active(&s.lock()), None);
+            s.receive(ipc::Packet::Binary(batch(2, 2, 0, 200, true)))
+                .await
+                .unwrap();
+            s.delivered("owner", 2);
+            while let Ok(item) = out.try_recv() {
+                if let Output::Json(v) = item {
+                    assert_ne!(v["type"], "remoteTextOffer");
+                }
+            }
+            s.acknowledge(&mut s.lock(), 1).unwrap();
+            assert!(out.try_recv().is_err());
+            s.acknowledge(&mut s.lock(), 2).unwrap();
+            assert_eq!(cmd.try_recv().unwrap()["type"], "ack");
+        }
+        let Output::Json(replay) = out.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(replay["type"], "remoteTextOffer");
+        assert_eq!(replay["payload"], json!({"sequence":42}));
+        assert!(s.event_current("owner", &replay));
+        assert!(!s.event_current("owner", &original));
+        if let Some(old) = old {
+            assert!(!s.event_current("owner", &old));
+        }
+        body().await;
+        assert!(out.try_recv().is_err());
+        for lease in [1, 2] {
+            assert!(!s.take_remote_write(&mut s.lock(), lease, 1, 42, "B"));
+        }
+        let publish = |id: u32, seq| {
+            s.record_read(&mut s.lock(), seq, "A");
+            s.input(
+                "owner",
+                serde_json::from_value(json!({
+                    "version":1,"sid":s.sid,"viewId":"primary","generation":1,"requestId":id,
+                    "type":"textPublish","payload":{"id":id,"text":"A"}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        publish(1, 42);
+        assert!(cmd.try_recv().is_err());
+        let Output::Json(rejected) = out.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(rejected["payload"], json!({"id":1,"ok":false}));
+        s.lock().view.as_mut().unwrap().key = "other".into();
+        activate(3, 42);
+        assert!(!s.event_current("other", &replay));
+        assert!(out.try_recv().is_err());
+        s.lock().view.as_mut().unwrap().key = "owner".into();
+        activate(4, 43);
+        assert!(out.try_recv().is_err());
+        publish(2, 43);
+        let fresh = cmd.try_recv().unwrap();
+        assert_eq!(fresh["type"], "textPublish");
+        assert!(s.paste_write_allowed(&fresh));
+    }
+}
+
+#[tokio::test]
+async fn manual_write_consumes_only_the_active_body_without_echo() {
+    let (mut s, mut cmd, mut out) = fixture();
+    Arc::get_mut(&mut s).unwrap().sharing = Sharing {
+        explicit: true,
+        text_from_remote: true,
+        text_to_remote: true,
+        ..Default::default()
+    };
+    s.lock().text_listener = true;
+    event(
+        &s,
+        "ready",
+        json!({"width":200,"height":200,
+        "textPasteV1":ipc::PASTE_V1,"textClipboardSyncV1":ipc::SYNC_V1}),
+    )
+    .await;
+    event(&s, "capabilities", json!({"textClipboard":true})).await;
+    frame(&s, "owner", 1, 1).await;
+    while out.try_recv().is_ok() {}
+    assert_eq!(cmd.try_recv().unwrap()["type"], "ack");
+    s.lock().paste.simulated_focus = Some((1, 42));
+    event(&s, "clipboardOffer", json!({"offer":1,"sequence":42})).await;
+    assert!(!s.remote_write_allowed(&s.lock(), 1, 1, 42, "B"));
+    event(&s, "clipboard", json!({"offer":1,"sequence":42,"text":"B"})).await;
+    for kind in ["remoteTextOffer", "clipboard"] {
+        let Output::Json(v) = out.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(v["type"], kind);
+        assert!(s.event_current("owner", &v));
+    }
+    assert!(s.remote_write_allowed(&s.lock(), 1, 1, 42, "B"));
+    s.lock().paste.simulated_focus = None;
+    assert!(!s.take_remote_write(&mut s.lock(), 1, 1, 42, "B"));
+    s.lock().paste.simulated_focus = Some((2, 42));
+    assert!(!s.take_remote_write(&mut s.lock(), 2, 1, 42, "B"));
+    event(&s, "clipboardOffer", json!({"offer":2,"sequence":42})).await;
+    event(&s, "clipboard", json!({"offer":2,"sequence":42,"text":"B"})).await;
+    assert!(s.take_remote_write(&mut s.lock(), 2, 2, 42, "B"));
+    assert!(!s.take_remote_write(&mut s.lock(), 2, 2, 42, "B"));
+    s.record_read(&mut s.lock(), 42, "A");
+    s.input(
+        "owner",
+        serde_json::from_value(json!({
+            "version":1,"sid":s.sid,"viewId":"primary","generation":1,"requestId":1,
+            "type":"textPublish","payload":{"id":1,"text":"A"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(cmd.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn remote_text_offer_fences_manual_and_directional_writes() {
+    for inbound in [true, false] {
+        let (mut s, _cmd, mut out) = fixture();
+        Arc::get_mut(&mut s).unwrap().sharing = Sharing {
+            explicit: true,
+            text_from_remote: inbound,
+            text_to_remote: !inbound,
+            ..Default::default()
+        };
+        s.lock().text_listener = true;
+        event(
+            &s,
+            "ready",
+            json!({"width":200,"height":200,
+            "textPasteV1":ipc::PASTE_V1,"textClipboardSyncV1":ipc::SYNC_V1}),
+        )
+        .await;
+        event(&s, "capabilities", json!({"textClipboard":true})).await;
+        frame(&s, "owner", 1, 1).await;
+        while out.try_recv().is_ok() {}
+        let announce = |offer: u64, sequence: u32| {
+            event(
+                &s,
+                "clipboardOffer",
+                json!({"offer":offer,"sequence":sequence}),
+            )
+        };
+        let body = |offer: u64, sequence: u32| {
+            event(
+                &s,
+                "clipboard",
+                json!({"offer":offer,"sequence":sequence,"text":"same"}),
+            )
+        };
+        let write = |seq| {
+            let mut state = s.lock();
+            let offer = state.paste.latest_offer;
+            s.take_remote_write(&mut state, 11, offer, seq, "same")
+        };
+        let check_offer = |out: &mut mpsc::Receiver<Output>, sequence: u32| {
+            let Output::Json(hint) = out.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(hint["type"], "remoteTextOffer");
+            assert_eq!(hint["payload"], json!({"sequence":sequence}));
+            assert!(s.event_current("owner", &hint));
+            hint
+        };
+        // Same foreground window, but this pane has not been activated.
+        announce(1, 5).await;
+        body(1, 5).await;
+        assert!(out.try_recv().is_err() && !write(5));
+        s.lock().paste.simulated_focus = Some((10, 5));
+        announce(2, 5).await;
+        body(2, 5).await;
+        if !inbound {
+            assert!(out.try_recv().is_err() && !write(5));
+            continue;
+        }
+        check_offer(&mut out, 5);
+        s.local_change();
+        let Output::Json(manual) = out.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(manual["type"], "clipboard");
+        assert_eq!(manual["payload"], json!({"text":"same"}));
+        assert!(s.event_current("owner", &manual));
+        assert!(!s.event_current("other", &manual));
+        s.lock().view.as_mut().unwrap().key = "replacement".into();
+        assert!(!s.event_current("replacement", &manual));
+        s.lock().view.as_mut().unwrap().key = "owner".into();
+        assert!(out.try_recv().is_err());
+        s.lock().paste.simulated_focus = Some((11, 5));
+        assert!(!write(5));
+        assert!(!s.event_current("owner", &manual));
+        assert!(!s.take_remote_write(&mut s.lock(), 10, 2, 5, "same"));
+        announce(3, 5).await;
+        let hint = check_offer(&mut out, 5);
+        s.lock().paste.simulated_focus = Some((11, 6));
+        assert!(!s.event_current("owner", &hint));
+        body(3, 5).await;
+        body(3, 6).await;
+        announce(4, 5).await;
+        body(4, 5).await;
+        assert!(out.try_recv().is_err() && !write(6));
+        announce(5, 6).await;
+        let hint = check_offer(&mut out, 6);
+        announce(6, 6).await;
+        assert!(!s.event_current("owner", &hint));
+        check_offer(&mut out, 6);
+        body(5, 6).await;
+        assert!(out.try_recv().is_err());
+        body(6, 6).await;
+        let Output::Json(old) = out.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(s.event_current("owner", &old));
+        announce(7, 6).await;
+        check_offer(&mut out, 6);
+        assert!(!s.event_current("owner", &old) && !write(6));
+        body(7, 6).await;
+        let Output::Json(stale) = out.try_recv().unwrap() else {
+            panic!()
+        };
+        s.lock().paste.simulated_focus = Some((11, 7));
+        assert!(!s.event_current("owner", &stale) && !write(6) && !write(7));
+        announce(8, 7).await;
+        check_offer(&mut out, 7);
+        body(8, 7).await;
+        let Output::Json(current) = out.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(s.event_current("owner", &current));
+        assert!(!s.take_remote_write(&mut s.lock(), 11, 7, 7, "same"));
+        assert!(!s.take_remote_write(&mut s.lock(), 11, 8, 7, "wrong"));
+        assert!(write(7) && !write(7));
+        body(8, 7).await;
+        assert!(out.try_recv().is_err());
+    }
 }
 
 #[tokio::test]

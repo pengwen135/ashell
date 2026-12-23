@@ -84,16 +84,35 @@ export function clipboardSequence(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 0xffffffff
 }
 
+// A single WebView can host multiple panes. Order focus changes across them,
+// including a blur while the old activation is still in flight.
+let activityQueue = Promise.resolve()
+export function clipboardActivity(binding: FileBinding, action: "activate" | "deactivate",
+  current: () => boolean, bridge?: FileClipboardBridge) {
+  const task = activityQueue.then(async () => {
+    const host = bridge ?? await nativeBridge()
+    if (!current()) return false
+    const result = await host.invoke("rdp_clipboard_boundary", { ...binding, action })
+    return current() && result === true
+  }).catch(() => false)
+  activityQueue = task.then(() => {})
+  return task
+}
+
+export const pendingClipboardFrame = Symbol("pendingClipboardFrame")
 type BoundaryAction = { action: "snapshot" } | { action: "read"; sequence: number } |
-  { action: "write"; sequence: number; text: string }
+  { action: "write" | "manualWrite"; sequence: number; text: string }
 export async function clipboardBoundary(binding: FileBinding, action: BoundaryAction,
   current: () => boolean, bridge?: FileClipboardBridge) {
   const host = bridge ?? await nativeBridge()
   if (!current()) throw Error("stale")
   const result = await host.invoke("rdp_clipboard_boundary", { ...binding, ...action })
+  if (current() && action.action === "snapshot" && exact(result, ["pendingFrame"]) && result.pendingFrame === true)
+    throw pendingClipboardFrame
   if (!current() || !exact(result, action.action === "read" ? ["sequence","kind","text"] : ["sequence","kind"]) ||
       !clipboardSequence(result.sequence) || typeof result.kind !== "string" ||
-      !["text","files","other","own"].includes(result.kind) || (action.action === "write" && result.kind !== "own") ||
+      !["text","files","other","own"].includes(result.kind) ||
+      ((action.action === "write" || action.action === "manualWrite") && result.kind !== "own") ||
       (action.action === "read" &&
         (result.sequence !== action.sequence || result.kind !== "text" || typeof result.text !== "string"))) throw Error("changed")
   return { sequence: result.sequence, kind: result.kind, text: typeof result.text === "string" ? result.text : undefined }

@@ -3,6 +3,15 @@ use super::*;
 
 #[test]
 fn boundary_avoids_echo_and_validates_unicode() {
+    assert!(!text_writable(true, true, false));
+    assert!(!text_writable(true, false, false));
+    assert!(!text_writable(false, false, false));
+    assert!(text_writable(false, true, false));
+    assert!(text_writable(false, false, true));
+    assert_eq!(
+        decode_text(&encode_text("文\n字\r\n🙂")).unwrap(),
+        "文\r\n字\r\n🙂"
+    );
     assert_eq!(kind(true, true, true), "own");
     assert_eq!(kind(true, false, true), "own");
     assert_eq!(kind(false, true, true), "files");

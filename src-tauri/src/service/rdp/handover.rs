@@ -130,7 +130,7 @@ impl Control {
 }
 
 impl Session {
-    fn event(&self, generation: u64, view: &View, kind: &str, payload: Value) -> Output {
+    pub(super) fn event(&self, generation: u64, view: &View, kind: &str, payload: Value) -> Output {
         Output::Json(json!({
             "version":1,"type":kind,"sid":self.sid,"viewId":view.id,
             "generation":generation,"requestId":secret(),"payload":payload
@@ -156,9 +156,20 @@ impl Session {
             slot.send(event);
             return true;
         }
-        view.tx
-            .try_send(self.event(state.authority.generation, view, kind, payload))
-            .is_ok()
+        let event = self.event(state.authority.generation, view, kind, payload);
+        if state.paste.sync {
+            if let Output::Json(value) = &event {
+                if (matches!(
+                    kind,
+                    "clipboard" | "remoteTextOffer" | "localClipboardChanged"
+                ) || (kind == "textPublished" && value["payload"]["ok"] == true))
+                    && !self.remember_text(state, value)
+                {
+                    return true;
+                }
+            }
+        }
+        view.tx.try_send(event).is_ok()
     }
 
     pub(super) fn publish_audio(&self, state: &mut State) {
@@ -474,7 +485,20 @@ impl Session {
                     )
                 )))]
                 "nativeCursor" => false,
-                "clipboard" => !state.revoked && !state.moving() && !state.text_denied(),
+                "clipboard" | "remoteTextOffer" => {
+                    self.remote_text_current(&state) && self.text_notice_current(&state, event)
+                }
+                "textFrameReady" => self.text_frame_current(&state, event),
+                "localClipboardChanged" => {
+                    self.local_change_current(&state) && self.text_notice_current(&state, event)
+                }
+                "textPublished" => {
+                    !state.revoked
+                        && !state.moving()
+                        && (event["payload"]["ok"] == false
+                            || (self.local_change_current(&state)
+                                && self.text_notice_current(&state, event)))
+                }
                 "textPasteReady" => self.paste_ready_current(&state, &event["payload"]),
                 "frameState" => {
                     !state.revoked

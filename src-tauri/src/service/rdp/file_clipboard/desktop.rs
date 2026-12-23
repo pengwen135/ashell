@@ -13,6 +13,12 @@ use tauri::{ipc::Request, AppHandle, Manager, Webview};
 use tokio::sync::{oneshot, Semaphore};
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
+#[cfg(windows)]
+mod focus;
+#[cfg(windows)]
+pub(in crate::service::rdp) use focus::{focused, listening, text_sequence};
+#[cfg(windows)]
+pub(super) static CHANGED: Notify = Notify::const_new();
 #[cfg(test)]
 #[path = "../tests/file_clipboard/desktop.rs"]
 mod tests;
@@ -23,6 +29,8 @@ const TIME: Duration = Duration::from_secs(26);
 pub(super) type Result<T> = std::result::Result<T, &'static str>;
 
 pub fn install(app: &AppHandle) {
+    #[cfg(windows)]
+    focus::install();
     #[cfg(target_os = "macos")]
     if files::enabled() {
         super::macos::install();
@@ -85,6 +93,8 @@ pub(super) async fn bind(session: &Session) {
 }
 
 pub fn window_destroyed(name: &str) {
+    #[cfg(windows)]
+    focus::destroyed(name);
     let sessions: Vec<_> = SESSIONS
         .lock()
         .unwrap()
@@ -146,9 +156,11 @@ impl Boundary {
     fn permitted(&self, grant: Sharing, text_allowed: bool) -> bool {
         let text = grant.explicit && text_allowed;
         match (self.action.as_str(), self.sequence, &self.text) {
+            ("activate", None, None) => text && grant.text(),
+            ("deactivate", None, None) => true,
             ("snapshot", None, None) => grant.clips() || (text && grant.text()),
             ("read", Some(_), None) => text && grant.text_to_remote,
-            ("write", Some(_), Some(s)) => {
+            ("write" | "manualWrite", Some(_), Some(s)) => {
                 text && grant.text_from_remote && s.len() <= 128 * 1024 && !s.contains('\0')
             }
             _ => false,
@@ -165,6 +177,7 @@ pub async fn rdp_clipboard_boundary(webview: Webview, request: Request<'_>) -> R
     }
     #[cfg(windows)]
     {
+        let order = focus::order();
         let args: Boundary = save::args(request)?;
         if !valid_id(&args.sid) || !valid_id(&args.control_token) || !installed() {
             return Err(DENIED);
@@ -175,7 +188,53 @@ pub async fn rdp_clipboard_boundary(webview: Webview, request: Request<'_>) -> R
         }
         let window = Window::capture(&webview)?;
         let session = control.session;
-        let socket = save::owner(&session.lock(), &window, args.generation)?.to_owned();
+        if matches!(args.action.as_str(), "activate" | "deactivate") {
+            return focus::bind(&session, &window, &args, order).map(Value::Bool);
+        }
+        let (socket, offer, lease) = {
+            let mut state = session.lock();
+            let socket = save::owner(&state, &window, args.generation)?.to_owned();
+            if !state.flow.interactive() {
+                if args.action != "snapshot"
+                    || !args.permitted(
+                        session.sharing.for_view(state.guest),
+                        session.boundary_text_allowed(&state),
+                    )
+                {
+                    return Err(DENIED);
+                }
+                return session
+                    .wait_text_frame(&mut state, &args.view_id, order)
+                    .ok_or(DENIED);
+            }
+            let lease = session.sync_active(&state).filter(|v| *v < order);
+            let file_snapshot =
+                args.action == "snapshot" && session.sharing.for_view(state.guest).clips();
+            if lease.is_none()
+                && (args.action == "manualWrite"
+                    || (state.paste.sync && session.sharing.text() && !file_snapshot))
+            {
+                return Err(DENIED);
+            }
+            // Do not let an early write become authorized while waiting for
+            // a worker. Consume it only at the final check under OpenClipboard.
+            if let (Some(owner), Some(seq), Some(text)) =
+                (lease, args.sequence, args.text.as_deref())
+            {
+                if text.len() > 128 * 1024
+                    || !session.remote_write_allowed(
+                        &state,
+                        owner,
+                        state.paste.latest_offer,
+                        seq,
+                        text,
+                    )
+                {
+                    return Err(DENIED);
+                }
+            }
+            (socket, state.paste.latest_offer, lease)
+        };
         let permit = WORKERS.try_acquire().map_err(|_| FAILED)?;
         let (tx, rx) = oneshot::channel();
         let until = Instant::now() + Duration::from_secs(5);
@@ -209,14 +268,46 @@ pub async fn rdp_clipboard_boundary(webview: Webview, request: Request<'_>) -> R
                     {
                         return Err(DENIED);
                     }
-                    super::windows::boundary(
+                    // A delayed worker must never acquire a replacement pane's lease.
+                    let current = || {
+                        guard()?;
+                        if lease.is_some() && focus::focused(&session, &session.lock()) != lease {
+                            return Err(DENIED);
+                        }
+                        Ok(())
+                    };
+                    let value = super::windows::boundary(
                         &window,
                         &args.action,
                         args.sequence,
                         args.text.as_deref(),
-                        &guard,
+                        &current,
+                        &|| {
+                            if let (Some(owner), Some(seq), Some(text)) =
+                                (lease, args.sequence, args.text.as_deref())
+                            {
+                                if !session.take_remote_write(
+                                    &mut session.lock(),
+                                    owner,
+                                    offer,
+                                    seq,
+                                    text,
+                                ) {
+                                    return Err(DENIED);
+                                }
+                            }
+                            Ok(())
+                        },
                     )
-                    .map_err(|_| FAILED)
+                    .map_err(|_| FAILED)?;
+                    current()?;
+                    if let (Some(sequence), Some(text)) = (args.sequence, value["text"].as_str()) {
+                        let mut state = session.lock();
+                        if lease.is_some() && session.sync_active(&state) == lease {
+                            session.record_read(&mut state, sequence, text);
+                        }
+                    }
+                    Ok(value)
                 })();
                 let _ = tx.send(result);
             })

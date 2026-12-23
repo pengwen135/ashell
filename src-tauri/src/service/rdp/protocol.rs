@@ -157,9 +157,47 @@ fn allowed(kind: &str, p: &Value, screen: (u32, u32), clipboard: bool) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RemoteText {
+    offer: u64,
+    sequence: u32,
+    owner: u64,
+    generation: u64,
+    body: RemoteBody,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemoteBody {
+    Awaiting,
+    Received(u64),
+    SourceOnly,
+}
+
+struct TextFrameWait {
+    lease: u64,
+    generation: u64,
+    socket: String,
+    until: std::time::Instant,
+    notice: Option<String>,
+}
+
 #[derive(Default)]
 pub(super) struct Paste {
+    frame_wait: Option<TextFrameWait>,
     supported: bool,
+    pub(super) sync: bool,
+    pub(super) latest_offer: u64,
+    remote_socket: Option<String>,
+    resume_lease: Option<u64>,
+    replay: Option<(String, std::time::Instant, bool)>,
+    remote: Option<RemoteText>,
+    #[cfg(all(windows, feature = "desktop"))]
+    pub(super) activity_order: u64,
+    read: Option<((u64, u32), u64)>,
+    published: Option<(u64, u32)>,
+    notices: std::sync::Mutex<std::collections::VecDeque<(String, (u64, u32))>>,
+    #[cfg(test)]
+    pub(super) simulated_focus: Option<(u64, u32)>,
     reset: u64,
     resetting: bool,
     last: u32,
@@ -173,6 +211,7 @@ struct Pending {
     epoch: Option<u32>,
     started: std::time::Instant,
     confirm: bool,
+    publication: Option<(u64, u32)>,
     phase: Phase,
 }
 #[derive(PartialEq, Eq)]
@@ -194,7 +233,451 @@ impl Pending {
         matches!(self.phase, Phase::Committed | Phase::Cancelling)
     }
 }
+// A boundary read authorizes one copy for the same foreground controller
+// and sequence. Keep a process-keyed comparison value, never the text.
+fn text_tag(text: &str) -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    static KEY: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+    KEY.hash_one(text)
+}
+
 impl Session {
+    fn text_controller(&self, state: &super::State) -> Option<u64> {
+        if !state.paste.sync
+            || !state.text_allowed()
+            || state.paste.resetting
+            || state.closed
+            || state.revoked
+            || state.detached.is_some()
+            || state.moving()
+            || state.certificate.is_some()
+            || *self.stop.borrow()
+        {
+            return None;
+        }
+        #[cfg(test)]
+        if let Some((owner, _)) = state.paste.simulated_focus {
+            return Some(owner);
+        }
+        #[cfg(all(windows, feature = "desktop"))]
+        return super::file_clipboard::desktop::focused(self, state);
+        #[cfg(not(all(windows, feature = "desktop")))]
+        None
+    }
+
+    pub(super) fn sync_active(&self, state: &super::State) -> Option<u64> {
+        if !state.flow.interactive() {
+            return None;
+        }
+        self.text_controller(state)
+    }
+
+    // Registration and first ACK share the session lock. No clipboard API
+    // (including sequence lookup) is needed to wait for the renderer.
+    #[cfg(any(test, all(windows, feature = "desktop")))]
+    pub(super) fn wait_text_frame(
+        &self,
+        state: &mut super::State,
+        view_id: &str,
+        order: u64,
+    ) -> Option<Value> {
+        let lease = self.text_controller(state)?;
+        let view = state.view.as_ref()?;
+        let grant = self.sharing.for_view(state.guest);
+        if state.flow.interactive()
+            || lease >= order
+            || !grant.explicit
+            || !grant.text()
+            || view.id != view_id
+            || view.tx.is_closed()
+        {
+            return None;
+        }
+        state.paste.frame_wait = Some(TextFrameWait {
+            lease,
+            generation: state.authority.generation,
+            socket: view.key.clone(),
+            until: std::time::Instant::now() + std::time::Duration::from_secs(5),
+            notice: None,
+        });
+        Some(json!({"pendingFrame":true}))
+    }
+
+    pub(super) fn cancel_text_frame(&self, state: &mut super::State) {
+        state.paste.frame_wait = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn expire_text_frame(&self, state: &mut super::State) {
+        state.paste.frame_wait.as_mut().unwrap().until = std::time::Instant::now();
+    }
+
+    fn frame_wait_current(&self, state: &super::State, wait: &TextFrameWait) -> bool {
+        let grant = self.sharing.for_view(state.guest);
+        grant.explicit
+            && grant.text()
+            && wait.generation == state.authority.generation
+            && std::time::Instant::now() < wait.until
+            && state
+                .view
+                .as_ref()
+                .is_some_and(|v| v.key == wait.socket && !v.tx.is_closed())
+            && self.sync_active(state) == Some(wait.lease)
+    }
+
+    pub(super) fn text_frame_current(&self, state: &super::State, event: &Value) -> bool {
+        state.paste.frame_wait.as_ref().is_some_and(|wait| {
+            wait.notice
+                .as_ref()
+                .is_some_and(|id| event["requestId"].as_str() == Some(id.as_str()))
+                && event["payload"]["generation"] == wait.generation
+                && self.frame_wait_current(state, wait)
+        })
+    }
+
+    // Both notifications share one FIFO producer and one absolute deadline.
+    // Only the unsent suffix waits for capacity, outside the session lock.
+    fn send_text_resume(
+        view: &super::View,
+        until: std::time::Instant,
+        source: Option<super::Output>,
+        ready: Option<super::Output>,
+    ) {
+        use tokio::sync::mpsc::error::TrySendError;
+        let mut events = source.into_iter().chain(ready);
+        while let Some(event) = events.next() {
+            match view.tx.try_send(event) {
+                Ok(()) => {}
+                Err(TrySendError::Closed(_)) => return,
+                Err(TrySendError::Full(first)) => {
+                    let tx = view.tx.clone();
+                    tokio::spawn(async move {
+                        for event in std::iter::once(first).chain(events) {
+                            let Ok(Ok(slot)) =
+                                tokio::time::timeout_at(until.into(), tx.reserve()).await
+                            else {
+                                return;
+                            };
+                            if std::time::Instant::now() >= until {
+                                return;
+                            }
+                            slot.send(event);
+                        }
+                    });
+                    return;
+                }
+            }
+        }
+    }
+
+    fn local_version(&self, state: &super::State) -> Option<(u64, u32)> {
+        let owner = self.sync_active(state)?;
+        #[cfg(test)]
+        if let Some(version) = state.paste.simulated_focus {
+            return Some(version);
+        }
+        #[cfg(all(windows, feature = "desktop"))]
+        return Some((owner, super::file_clipboard::desktop::text_sequence()?));
+        #[cfg(not(all(windows, feature = "desktop")))]
+        {
+            let _ = owner;
+            None
+        }
+    }
+
+    fn publish_version(&self, state: &super::State) -> Option<(u64, u32)> {
+        let version = self.local_version(state)?;
+        // Switching panes does not make the pre-offer local copy new.
+        (!state.paste.remote.is_some_and(|r| r.sequence == version.1)).then_some(version)
+    }
+
+    #[cfg(any(test, all(windows, feature = "desktop")))]
+    pub(super) fn record_read(&self, state: &mut super::State, sequence: u32, text: &str) {
+        state.paste.read = self
+            .publish_version(state)
+            .filter(|v| v.1 == sequence && sequence != 0)
+            .map(|v| (v, text_tag(text)));
+    }
+
+    fn remote_version(&self, state: &super::State, remote: RemoteText) -> bool {
+        if !self.remote_text_current(state)
+            || state.view.as_ref().map(|v| v.key.as_str()) != state.paste.remote_socket.as_deref()
+            || remote.generation != state.authority.generation
+            || remote.offer != state.paste.latest_offer
+            || remote.sequence == 0
+        {
+            return false;
+        }
+        self.local_version(state) == Some((remote.owner, remote.sequence))
+    }
+
+    #[cfg(any(test, all(windows, feature = "desktop")))]
+    pub(super) fn activate_text(&self, state: &mut super::State, lease: u64) {
+        // A new activation never inherits queued events, reads or body grants.
+        state.paste.replay = None;
+        self.cancel_text_frame(state);
+        state.paste.notices.lock().unwrap().clear();
+        state.paste.read = None;
+        state.paste.published = None;
+        state.paste.resume_lease = None;
+        if let Some(remote) = state.paste.remote.as_mut() {
+            remote.body = RemoteBody::SourceOnly;
+            state.paste.resume_lease = Some(lease);
+            if state.flow.interactive() {
+                self.resume_text_source(state);
+            }
+        }
+    }
+
+    pub(super) fn resume_text_source(&self, state: &mut super::State) {
+        let lease = state.paste.resume_lease.take();
+        if lease.is_none() && state.paste.frame_wait.is_none() {
+            return;
+        }
+        let Some(view) = state.view.as_ref() else {
+            return;
+        };
+        let generation = state.authority.generation;
+        let mut until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut ready = None;
+        if let Some(mut wait) = state.paste.frame_wait.take() {
+            if wait.notice.is_some() || !self.frame_wait_current(state, &wait) {
+                return;
+            }
+            until = wait.until;
+            let event = self.event(
+                generation,
+                view,
+                "textFrameReady",
+                json!({"generation":generation}),
+            );
+            if let super::Output::Json(value) = &event {
+                wait.notice = value["requestId"].as_str().map(str::to_owned);
+            }
+            state.paste.frame_wait = Some(wait);
+            ready = Some(event);
+        }
+        let mut source = None;
+        if let (Some(owner), Some(mut remote)) = (lease, state.paste.remote) {
+            remote.owner = owner;
+            if remote.body == RemoteBody::SourceOnly && self.remote_version(state, remote) {
+                state.paste.remote = Some(remote);
+                let event = self.event(
+                    generation,
+                    view,
+                    "remoteTextOffer",
+                    json!({"sequence":remote.sequence}),
+                );
+                if let super::Output::Json(value) = &event {
+                    state.paste.replay = value["requestId"]
+                        .as_str()
+                        .map(|id| (id.to_owned(), until, ready.is_some()));
+                }
+                source = Some(event);
+            }
+        }
+        Self::send_text_resume(view, until, source, ready);
+    }
+
+    fn remote_offer(&self, p: Value) -> io::Result<()> {
+        let offer = p["offer"]
+            .as_u64()
+            .filter(|v| *v != 0)
+            .ok_or_else(malformed)?;
+        let sequence = number(&p, "sequence").ok_or_else(malformed)?;
+        if p.as_object().map(|o| o.len()) != Some(2) {
+            return Err(malformed());
+        }
+        let mut state = self.lock();
+        if !state.paste.sync || offer <= state.paste.latest_offer {
+            return Ok(());
+        }
+        state.paste.latest_offer = offer;
+        state.paste.resume_lease = None;
+        state.paste.remote = None;
+        if sequence == 0 || !self.remote_text_current(&state) {
+            return Ok(());
+        }
+        let Some((owner, current)) = self.local_version(&state) else {
+            return Ok(());
+        };
+        if current != sequence {
+            return Ok(());
+        }
+        state.paste.remote_socket = state.view.as_ref().map(|v| v.key.clone());
+        state.paste.remote = Some(RemoteText {
+            offer,
+            sequence,
+            owner,
+            generation: state.authority.generation,
+            body: RemoteBody::Awaiting,
+        });
+        state.paste.read = None;
+        state.paste.published = None;
+        // Retire the frontend publication before delivering its negative result.
+        self.emit(&state, "remoteTextOffer", json!({"sequence":sequence}));
+        // Never send textReset here: it would discard the new anonymous response.
+        if state
+            .paste
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.publication.is_some())
+        {
+            self.paste_result(&mut state, Some(false));
+        }
+        Ok(())
+    }
+
+    #[cfg(any(test, all(windows, feature = "desktop")))]
+    pub(super) fn remote_write_allowed(
+        &self,
+        state: &super::State,
+        owner: u64,
+        offer: u64,
+        sequence: u32,
+        text: &str,
+    ) -> bool {
+        let Some(remote) = state.paste.remote else {
+            return false;
+        };
+        remote.owner == owner
+            && remote.offer == offer
+            && remote.sequence == sequence
+            && remote.body == RemoteBody::Received(text_tag(text))
+            && self.remote_version(state, remote)
+    }
+
+    #[cfg(any(test, all(windows, feature = "desktop")))]
+    pub(super) fn take_remote_write(
+        &self,
+        state: &mut super::State,
+        owner: u64,
+        offer: u64,
+        sequence: u32,
+        text: &str,
+    ) -> bool {
+        if !self.remote_write_allowed(state, owner, offer, sequence, text) {
+            return false;
+        }
+        // Consume the socket authorization once across both write actions.
+        // Keep the source fence even if EmptyClipboard subsequently fails.
+        state.paste.remote_socket = None;
+        true
+    }
+
+    pub(super) fn remember_text(&self, state: &super::State, event: &Value) -> bool {
+        if event["type"] == "clipboard" || event["type"] == "remoteTextOffer" {
+            let Some(remote) = state.paste.remote else {
+                return false;
+            };
+            if !self.remote_version(state, remote) {
+                return false;
+            }
+            return Self::remember_version(state, event, (remote.offer, remote.sequence));
+        }
+        let version = if event["type"] == "localClipboardChanged" {
+            self.sync_active(state).map(|owner| (owner, 0))
+        } else {
+            self.local_version(state)
+        };
+        let Some(version) = version else {
+            return false;
+        };
+        if event["type"] == "textPublished" && state.paste.published != Some(version) {
+            return false;
+        }
+        Self::remember_version(state, event, version)
+    }
+
+    fn remember_version(state: &super::State, event: &Value, version: (u64, u32)) -> bool {
+        let mut notices = state.paste.notices.lock().unwrap();
+        // The 16-slot view FIFO and one in-flight write. Never cache the payload.
+        if notices.len() >= 17 {
+            notices.pop_front();
+        }
+        notices.push_back((event["requestId"].as_str().unwrap().to_owned(), version));
+        true
+    }
+
+    pub(super) fn text_notice_current(&self, state: &super::State, event: &Value) -> bool {
+        if !state.paste.sync {
+            return true;
+        }
+        if event["type"] == "remoteTextOffer" {
+            if let Some(remote) = state
+                .paste
+                .remote
+                .filter(|r| r.body == RemoteBody::SourceOnly)
+            {
+                return state
+                    .paste
+                    .replay
+                    .as_ref()
+                    .is_some_and(|(id, until, paired)| {
+                        event["requestId"].as_str() == Some(id.as_str())
+                            && std::time::Instant::now() < *until
+                            && (!paired
+                                || state
+                                    .paste
+                                    .frame_wait
+                                    .as_ref()
+                                    .is_some_and(|wait| self.frame_wait_current(state, wait)))
+                            && self.remote_version(state, remote)
+                    });
+            }
+        }
+        let version = state
+            .paste
+            .notices
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(id, _)| event["requestId"].as_str() == Some(id.as_str()))
+            .map(|(_, version)| *version);
+        version.is_some_and(|v| {
+            if event["type"] == "clipboard" || event["type"] == "remoteTextOffer" {
+                state.paste.remote.is_some_and(|remote| {
+                    v == (remote.offer, remote.sequence) && self.remote_version(state, remote)
+                })
+            } else if event["type"] == "localClipboardChanged" {
+                self.sync_active(state) == Some(v.0)
+            } else {
+                self.local_version(state) == Some(v)
+                    && (event["type"] != "textPublished" || state.paste.published == Some(v))
+            }
+        })
+    }
+
+    pub(super) fn remote_text_current(&self, state: &super::State) -> bool {
+        !state.revoked
+            && !state.moving()
+            && !state.paste.resetting
+            && !state.text_denied()
+            && self.sharing.for_view(state.guest).text_from_remote
+            && (!state.paste.sync
+                || (state.text_allowed()
+                    && !state.closed
+                    && state.detached.is_none()
+                    && state.certificate.is_none()
+                    && state.flow.interactive()
+                    && state.view.as_ref().is_some_and(|v| !v.tx.is_closed())
+                    && !*self.stop.borrow()))
+    }
+
+    pub(super) fn local_change_current(&self, state: &super::State) -> bool {
+        self.can_paste(state) && self.sync_active(state).is_some()
+    }
+
+    #[cfg(any(test, all(windows, feature = "desktop")))]
+    pub(super) fn local_change(&self) {
+        let state = self.lock();
+        if self.local_change_current(&state) {
+            if let Some(view) = state.view.as_ref().filter(|v| v.tx.capacity() > 2) {
+                self.notify(&state, view, "localClipboardChanged", json!({}));
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn age_paste(&self) {
         self.lock().paste.pending.as_mut().unwrap().started -= std::time::Duration::from_secs(4);
@@ -202,6 +685,13 @@ impl Session {
     // Drain the previous owner's queued clipboard messages and outstanding
     // anonymous format-data response before accepting data for this view.
     pub(super) fn reset_text(&self, state: &mut super::State) -> AppResult<()> {
+        self.cancel_text_frame(state);
+        state.paste.read = None;
+        state.paste.remote = None;
+        state.paste.remote_socket = None;
+        state.paste.resume_lease = None;
+        state.paste.published = None;
+        state.paste.notices.lock().unwrap().clear();
         if !state.paste.pending.as_ref().is_some_and(Pending::sent) {
             state.paste.pending = None;
         }
@@ -277,7 +767,7 @@ impl Session {
         if p.phase == Phase::Cancelling {
             return;
         }
-        let reset = p.confirm || p.sent();
+        let reset = p.confirm || p.sent() || p.publication.is_some();
         if p.sent() {
             // The writer may already have handed bytes to the pipe. Reset is
             // best effort. Only the helper can say which operation won.
@@ -313,6 +803,15 @@ impl Session {
                 && !state.closed
                 && !state.revoked
             {
+                if p.publication.is_some() {
+                    state.paste.published = p.publication.filter(|_| ok == Some(true));
+                    self.emit(
+                        state,
+                        "textPublished",
+                        json!({"id":p.id,"ok":ok.unwrap_or(false)}),
+                    );
+                    return;
+                }
                 let result = match ok {
                     Some(ok) => json!({"id":p.id,"ok":ok}),
                     None => json!({"id":p.id,"unknown":true,"retryable":false}),
@@ -354,7 +853,7 @@ impl Session {
     pub(super) fn paste_write_allowed(&self, command: &Value) -> bool {
         if !matches!(
             command["type"].as_str(),
-            Some("textPaste" | "textPasteCommit")
+            Some("textPaste" | "textPasteCommit" | "textPublish")
         ) {
             return true;
         }
@@ -365,9 +864,20 @@ impl Session {
         if !self.paste_current(&state, id) {
             return false;
         }
+        let publication = state.paste.pending.as_ref().unwrap().publication;
+        if (command["type"] == "textPublish") != publication.is_some() {
+            return false;
+        }
+        if publication.is_some() && state.paste.pending.as_ref().unwrap().phase != Phase::Queued {
+            return false;
+        }
+        if publication.is_some() && self.publish_version(&state) != publication {
+            self.paste_result(&mut state, Some(false));
+            return false;
+        }
         let pending = state.paste.pending.as_mut().unwrap();
         match pending.phase {
-            Phase::Queued if command["type"] == "textPaste" => {
+            Phase::Queued if publication.is_some() || command["type"] == "textPaste" => {
                 pending.phase = Phase::Preparing;
                 true
             }
@@ -457,21 +967,49 @@ impl Session {
                 self.finish_paste(&mut state, false);
                 self.command(kind, p)
             }
-            "textPaste" => {
+            "textPaste" | "textPublish" => {
                 let id = number(&p, "id")
                     .filter(|id| *id > state.paste.last)
                     .ok_or_else(invalid)?;
-                let confirm = p["confirm"] == true;
+                let publish = kind == "textPublish";
+                let confirm = !publish && p["confirm"] == true;
+                let publication = if publish {
+                    state.paste.read.and_then(|(version, tag)| {
+                        (self.publish_version(&state) == Some(version)
+                            && p["text"]
+                                .as_str()
+                                .is_some_and(|s| s.len() <= 131072 && text_tag(s) == tag))
+                        .then_some(version)
+                    })
+                } else {
+                    None
+                };
                 if !((fields == 2 && p.get("confirm").is_none()) || (fields == 3 && confirm))
                     || !p["text"]
                         .as_str()
                         .is_some_and(|s| !s.is_empty() && s.len() <= 131072 && !s.contains('\0'))
                     || !self.can_paste(&state)
                     || event.received.elapsed() >= std::time::Duration::from_secs(3)
-                    || state.paste.pending.is_some()
+                    || (publish && publication.is_none())
+                    || state.paste.pending.as_ref().is_some_and(|old| {
+                        !publish || old.publication.is_none() || old.publication == publication
+                    })
                 {
-                    self.emit(&state, "textPasteResult", json!({"id":id,"ok":false}));
+                    let reply = if publish {
+                        "textPublished"
+                    } else {
+                        "textPasteResult"
+                    };
+                    self.emit(&state, reply, json!({"id":id,"ok":false}));
                     return Ok(());
+                }
+                if publish {
+                    // A newer sequence supersedes the old publication. The
+                    // helper drains its anonymous ACK before advertising again.
+                    self.paste_result(&mut state, Some(false));
+                    state.paste.notices.lock().unwrap().clear();
+                    state.paste.remote = None;
+                    state.paste.read = None;
                 }
                 state.paste.last = id;
                 state.paste.pending = Some(Pending {
@@ -481,9 +1019,14 @@ impl Session {
                     epoch: state.flow.epoch(),
                     started: event.received,
                     confirm,
+                    publication,
                     phase: Phase::Queued,
                 });
-                self.command(kind, json!({"id":id,"text":p["text"]}))
+                let queued = self.command(kind, json!({"id":id,"text":p["text"]}));
+                if queued.is_err() {
+                    self.paste_result(&mut state, Some(false));
+                }
+                queued
             }
             "textPasteCommit" | "textPasteCancel" => {
                 let id = number(&p, "id")
@@ -541,9 +1084,16 @@ impl Session {
                 {
                     return Err(denied());
                 }
-                if matches!(kind, "clipboard" | "resize" | "text")
+                let input_cancels = kind == "text"
                     || (kind == "key" && p["down"] == true && p["scanCode"] != 29)
-                    || (kind == "mouse" && p["flags"] != 2048)
+                    || (kind == "mouse" && p["flags"] != 2048);
+                if matches!(kind, "clipboard" | "resize")
+                    || (input_cancels
+                        && state
+                            .paste
+                            .pending
+                            .as_ref()
+                            .is_some_and(|p| p.publication.is_none()))
                 {
                     self.finish_paste(&mut state, false);
                 }
@@ -761,6 +1311,10 @@ impl Session {
                             }
                         });
                     state.paste.supported = p["textPasteV1"] == super::ipc::PASTE_V1;
+                    state.paste.sync = state.text_listener
+                        && self.sharing.explicit
+                        && state.paste.supported
+                        && p["textClipboardSyncV1"] == super::ipc::SYNC_V1;
                     self.files_ready(&mut state, &p)?;
                 }
                 #[cfg(any(
@@ -813,7 +1367,13 @@ impl Session {
                 let mut state = self.lock();
                 if let Some(caps) = state.update_caps(&p)? {
                     if !state.text_allowed() {
+                        self.cancel_text_frame(&mut state);
                         self.finish_paste(&mut state, false);
+                        state.paste.read = None;
+                        state.paste.remote = None;
+                        if state.paste.published.is_some() {
+                            self.reset_text(&mut state).map_err(|_| malformed())?;
+                        }
                     }
                     self.emit(&state, kind, self.owner_caps(&state));
                     if let Some(preview) = &state.preview {
@@ -865,7 +1425,7 @@ impl Session {
                     state.paste.resetting = false;
                 }
             }
-            "textPasteReady" | "textPasteResult" => {
+            "textPasteReady" | "textPasteResult" | "textPublished" => {
                 let id = number(&p, "id")
                     .filter(|id| *id != 0)
                     .ok_or_else(malformed)?;
@@ -879,8 +1439,18 @@ impl Session {
                 let Some(pending) = state.paste.pending.as_ref().filter(|a| a.id == id) else {
                     return Ok(());
                 };
+                if (kind == "textPublished") != pending.publication.is_some() {
+                    return Ok(());
+                }
                 let current = self.paste_current(&state, id);
-                if pending.sent() && pending.expired() {
+                if let Some(version) = pending.publication {
+                    if pending.phase == Phase::Preparing {
+                        let ok = p["ok"] == true
+                            && current
+                            && self.publish_version(&state) == Some(version);
+                        self.paste_result(&mut state, Some(ok));
+                    }
+                } else if pending.sent() && pending.expired() {
                     self.finish_paste(&mut state, false);
                     self.paste_result(&mut state, None);
                 } else if !ready {
@@ -897,14 +1467,35 @@ impl Session {
                     }
                 }
             }
+            "clipboardOffer" => self.remote_offer(p)?,
             "clipboard" => {
-                let state = self.lock();
+                let mut state = self.lock();
+                let p = if state.paste.sync {
+                    let Some(mut remote) = state.paste.remote else {
+                        return Ok(());
+                    };
+                    if p.as_object().map(|o| o.len()) != Some(3)
+                        || p["offer"].as_u64() != Some(remote.offer)
+                        || number(&p, "sequence") != Some(remote.sequence)
+                        || remote.body != RemoteBody::Awaiting
+                        || !self.remote_version(&state, remote)
+                    {
+                        return Ok(());
+                    }
+                    let body = json!({"text":p["text"]});
+                    if !allowed(kind, &body, (0, 0), true) {
+                        return Ok(());
+                    }
+                    remote.body = RemoteBody::Received(text_tag(
+                        body["text"].as_str().ok_or_else(malformed)?,
+                    ));
+                    state.paste.remote = Some(remote);
+                    body
+                } else {
+                    p
+                };
                 if !state.closed
-                    && !state.revoked
-                    && !state.moving()
-                    && !state.paste.resetting
-                    && !state.text_denied()
-                    && self.sharing.for_view(state.guest).text_from_remote
+                    && self.remote_text_current(&state)
                     && allowed(kind, &p, (0, 0), true)
                 {
                     self.emit(&state, kind, p);

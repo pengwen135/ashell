@@ -17,6 +17,16 @@ type output struct {
 	event []byte
 	frame *batch
 }
+type remoteOffer struct {
+	generation uint64
+	sequence   uint32
+}
+
+type clipMessage struct {
+	data  []byte
+	offer *remoteOffer
+}
+
 type session struct {
 	ctx                          context.Context
 	cancel                       context.CancelFunc
@@ -46,8 +56,12 @@ type session struct {
 	paste                        pasteState
 	audio                        *audioPlayback
 	pasteFence                   atomic.Uint64
+	publishFence                 atomic.Uint64
 	pasteReady                   atomic.Uint64
-	clipInbox                    chan []byte
+	clipInbox                    chan clipMessage
+	clipOffer                    atomic.Pointer[remoteOffer]
+	clipReported                 *remoteOffer
+	clipSequence                 func() uint32
 	keys                         [512]bool
 	buttons, mouseX, mouseY      int
 	layout                       command
@@ -57,9 +71,10 @@ type session struct {
 func newSession(c connect) *session {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &session{mapping: newMapping(c.Mapping), files: newFileClipboard(c), channel: inheritedFrames(), ctx: ctx, host: c.Host, port: c.Port, textToRemote: c.TextToRemote, textFromRemote: c.TextFromRemote,
-		clipInbox: make(chan []byte, 4), in: make(chan command, 256), out: make(chan output, 16), writerDone: make(chan struct{}), decision: make(chan bool, 1)}
+		clipInbox: make(chan clipMessage, 4), in: make(chan command, 256), out: make(chan output, 16), writerDone: make(chan struct{}), decision: make(chan bool, 1)}
 	s.cancel = func() {
 		s.pasteFence.Add(1)
+		s.publishFence.Add(1)
 		cancel()
 	}
 	return s
@@ -237,10 +252,33 @@ func clipboardBytes(text string) []byte {
 // Called from the SDK under its channel lock. Keep the owned copy bounded.
 // Decode and serialize later, outside that lock and after input releases.
 func (s *session) queueClipboard(data []byte) {
+	s.queueRemote(0, data)
+}
+
+func (s *session) observeRemote(offer *remoteOffer) {
+	s.clipOffer.Store(offer)
+	// A later local copy must not revive a pre-offer command in the input FIFO.
+	if s.currentOffer(offer) {
+		s.publishFence.Add(1)
+	}
+}
+
+func (s *session) currentOffer(offer *remoteOffer) bool {
+	if s.clipSequence == nil {
+		return offer == nil
+	}
+	return offer != nil && offer == s.clipOffer.Load() && offer.sequence != 0 && offer.sequence == s.clipSequence()
+}
+
+func (s *session) queueRemote(generation uint64, data []byte) {
+	offer := s.clipOffer.Load()
+	if !s.currentOffer(offer) || (offer != nil && generation != offer.generation) {
+		return
+	}
 	if !s.textFromRemote || s.ctx.Err() != nil || len(data) > 4*maxClipboard+2 {
 		return
 	}
-	b := append([]byte(nil), data...)
+	b := clipMessage{append([]byte(nil), data...), offer}
 	select {
 	case s.clipInbox <- b:
 		return
@@ -248,28 +286,67 @@ func (s *session) queueClipboard(data []byte) {
 	}
 	select {
 	case prior := <-s.clipInbox:
-		clear(prior)
+		clear(prior.data)
 	default:
 	}
 	select {
 	case s.clipInbox <- b:
 	default:
-		clear(b)
+		clear(b.data)
 	}
 }
+func (s *session) clearClipboardInbox() {
+	for n := len(s.clipInbox); n > 0; n-- {
+		select {
+		case data := <-s.clipInbox:
+			clear(data.data)
+		default:
+			return
+		}
+	}
+}
+
+// Pump only. Order a change of source before the receipt of a competing
+// publication, even if the input batch ran before drainClipboard.
+func (s *session) reportOffer(offer *remoteOffer) bool {
+	if offer == nil || offer == s.clipReported {
+		return true
+	}
+	if !s.emit("clipboardOffer", payload{"offer": offer.generation, "sequence": offer.sequence}) {
+		return false
+	}
+	s.clipReported = offer
+	return true
+}
+
 func (s *session) drainClipboard() {
 	if len(s.out)+2 >= cap(s.out) {
 		return
 	}
+	// Announce before the body even if both arrived in the same pump.
+	// Only the newest deferred list can still produce a valid response.
+	var msg clipMessage
 	select {
-	case data := <-s.clipInbox:
-		s.remoteClipboard(data)
-		clear(data)
+	case msg = <-s.clipInbox:
+		defer clear(msg.data)
 	default:
+	}
+	// Sample after taking the message. A callback between these steps
+	// can invalidate the old body but cannot make a new one look stale.
+	offer := s.clipOffer.Load()
+	if !s.reportOffer(offer) {
+		return
+	}
+	if len(msg.data) != 0 && msg.offer == offer && s.currentOffer(msg.offer) {
+		s.emitRemote(msg.data, msg.offer)
 	}
 }
 
 func (s *session) remoteClipboard(data []byte) {
+	s.emitRemote(data, nil)
+}
+
+func (s *session) emitRemote(data []byte, offer *remoteOffer) {
 	if !s.textFromRemote || s.ctx.Err() != nil || len(data) < 2 || len(data)%2 != 0 || len(data) > 4*maxClipboard+2 {
 		return
 	}
@@ -287,9 +364,12 @@ func (s *session) remoteClipboard(data []byte) {
 	if len(text) > maxClipboard {
 		return
 	}
-	// Content equality proves neither origin nor intent. Only an explicit
-	// user confirmation at the receiving UI may update the OS clipboard.
-	s.emit("clipboard", payload{"text": text})
+	// Source is tracked by the desktop clipboard sequence, never by content.
+	p := payload{"text": text}
+	if offer != nil {
+		p["offer"], p["sequence"] = offer.generation, offer.sequence
+	}
+	s.emit("clipboard", p)
 }
 
 type input interface {
@@ -332,13 +412,13 @@ func (s *session) apply(dev input, c command) bool {
 		}
 		return true
 	}
-	if c.Type == "textPaste" {
+	if c.Type == "textPaste" || c.Type == "textPublish" {
 		return s.startPaste(dev, c, time.Now())
 	}
 	if c.Type == "textPasteCommit" {
 		return s.pollPaste(dev, time.Now(), c.ID)
 	}
-	if s.paste.id != 0 && c.cancelsPaste() && !s.endPaste(dev, false) {
+	if s.paste.id != 0 && c.cancelsTransfer(s.paste.publish) && !s.endPaste(dev, false) {
 		return false
 	}
 	switch c.Type {
@@ -348,13 +428,8 @@ func (s *session) apply(dev input, c command) bool {
 			return false
 		}
 		device.resetText()
-		for n := len(s.clipInbox); n > 0; n-- {
-			select {
-			case data := <-s.clipInbox:
-				clear(data)
-			default:
-			}
-		}
+		s.clipReported = s.clipOffer.Load()
+		s.clearClipboardInbox()
 		return s.emit("textResetDone", payload{"id": c.ID})
 	case "ack":
 		if c.Seq != 0 && c.Seq == d.pending {
@@ -509,12 +584,18 @@ func (s *session) enqueueInput(c command) bool {
 	}
 	// A release already read from the pipe cancels a not-yet-executed
 	// commit even when the pump has several batches still to consume.
-	if c.Type == "textPaste" {
-		c.fence = s.pasteFence.Load()
+	if c.Type == "textPaste" || c.Type == "textPublish" {
+		c.fence = s.transferFence(c.Type == "textPublish").Load()
+		if offer := s.clipOffer.Load(); c.Type == "textPublish" && offer != nil {
+			c.staleCopy = s.currentOffer(offer)
+		}
 		c.queued = time.Now()
 	}
 	if c.cancelsPaste() {
 		s.pasteFence.Add(1)
+		if c.cancelsTransfer(true) {
+			s.publishFence.Add(1)
+		}
 	}
 	s.moveMu.Lock()
 	if c.Type == "mouse" && c.Flags == 0x800 {

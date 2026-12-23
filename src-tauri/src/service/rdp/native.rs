@@ -403,6 +403,7 @@ impl Session {
                 self.refresh(state)?;
             } else if first {
                 self.publish_cursor(state);
+                self.resume_text_source(state);
             }
         }
         Ok(())

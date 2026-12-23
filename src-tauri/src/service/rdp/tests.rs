@@ -763,4 +763,8 @@ fn paste_feature_marker_handles_legacy_and_chunk_boundary() {
     data.extend_from_slice(ipc::PASTE_V1.as_bytes());
     std::fs::write(&path, &data).unwrap();
     assert!(ipc::supports_paste(&path));
+    assert!(!ipc::has_marker(&path, ipc::SYNC_V1));
+    data.extend_from_slice(ipc::SYNC_V1.as_bytes());
+    std::fs::write(&path, &data).unwrap();
+    assert!(ipc::has_marker(&path, ipc::SYNC_V1));
 }

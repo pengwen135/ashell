@@ -6,8 +6,35 @@
 #include <freerdp/channels/channels.h>
 #include <freerdp/settings.h>
 #include <freerdp/channels/rdpdr.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 enum { FORMAT_UNICODE_TEXT = 13 };
+
+uint32_t ash_clip_sequence(void)
+{
+#ifdef _WIN32
+    return GetClipboardSequenceNumber();
+#else
+    return 0;
+#endif
+}
+
+static void observe_list(ash_session* s, UINT32 sequence)
+{
+    if (s->text_offer != UINT64_MAX)
+        ++s->text_offer;
+    else
+        sequence = 0;
+    s->text_offer_sequence = sequence;
+    goClipboardOffer(s->token, s->text_offer, sequence);
+}
+
+void ash_track_text(ash_session* s)
+{
+    s->observe_list = observe_list;
+}
 
 static UINT display_caps(DispClientContext* d, UINT32 monitors, UINT32 a, UINT32 b)
 {
@@ -83,7 +110,8 @@ static UINT monitor_ready(CliprdrClientContext* c, const CLIPRDR_MONITOR_READY* 
         LeaveCriticalSection(&s->lock);
         return CHANNEL_RC_OK;
     }
-    s->paste_status = 0;
+    if (s->paste_status)
+        ash_clear_text(s);
     ash_files_changed(s, NULL);
     general.generalFlags |= ash_files_flags(s);
     UINT rc = c->ClientCapabilities(c, &caps);
@@ -96,15 +124,27 @@ static UINT monitor_ready(CliprdrClientContext* c, const CLIPRDR_MONITOR_READY* 
     return rc;
 }
 
-static int publish_text(ash_session* s, const uint8_t* data, size_t length, BOOL paste)
+static int publish_text(ash_session* s, const uint8_t* data, size_t length, BOOL paste, BOOL sync)
 {
     if (!data || length < 2 || length > 524290 || (length & 1))
         return 0;
     int ok = 0;
     EnterCriticalSection(&s->lock);
+    /* Serialize the final check with server_list, before clearing the remote
+     * request or inbox. A failed sequence lookup cannot prove a newer copy. */
+    if (sync && s->text_offer_sequence)
+    {
+        const UINT32 current = ash_clip_sequence();
+        if (!current || current == s->text_offer_sequence)
+        {
+            LeaveCriticalSection(&s->lock);
+            return 0;
+        }
+    }
     /* No format ACK carries an ID. Never arm B while any A is unaccounted for. */
     if (s->to_remote && s->clip && s->clip_ready && !goCancelled(s->token) &&
-        (!paste || (!s->files.acks && !s->files.poison && !s->files.renew && !s->files.awaiting &&
+        (!sync || (!s->files.peer_locked && !s->files.locked && !s->files.pending)) &&
+        (!paste || ((!s->files.acks || sync) && !s->files.poison && !s->files.renew && !s->files.awaiting &&
                     !s->paste_status && s->clip->ServerFormatListResponse)))
     {
         BYTE* copy = malloc(length);
@@ -116,9 +156,13 @@ static int publish_text(ash_session* s, const uint8_t* data, size_t length, BOOL
             s->text_size = (UINT32)length;
             s->superseded = s->requesting;
             s->request_again = FALSE;
+            if (sync)
+                goLocalCopy(s->token); /* serialized with server_data */
             ash_files_changed(s, NULL);
-            s->paste_status = paste ? 1 : 0;
-            ok = announce(s, FALSE) == CHANNEL_RC_OK;
+            /* A newer copy can replace an unacknowledged one. Do not
+             * advertise or serve it until the anonymous response drains. */
+            s->paste_status = sync && s->files.acks ? 3 : (paste ? 1 : 0);
+            ok = s->paste_status == 3 || announce(s, FALSE) == CHANNEL_RC_OK;
             if (!ok)
                 ash_clear_text(s);
         }
@@ -129,7 +173,7 @@ static int publish_text(ash_session* s, const uint8_t* data, size_t length, BOOL
 
 int ash_clipboard(ash_session* s, const uint8_t* data, size_t length)
 {
-    return publish_text(s, data, length, FALSE);
+    return publish_text(s, data, length, FALSE, FALSE);
 }
 
 void ash_reset_text(ash_session* s)
@@ -143,7 +187,12 @@ void ash_reset_text(ash_session* s)
 
 int ash_paste_begin(ash_session* s, const uint8_t* data, size_t length)
 {
-    return publish_text(s, data, length, TRUE);
+    return publish_text(s, data, length, TRUE, FALSE);
+}
+
+int ash_publish_begin(ash_session* s, const uint8_t* data, size_t length)
+{
+    return publish_text(s, data, length, TRUE, TRUE);
 }
 
 /* Pump only. Claim once under the channel lock, then send input outside it.
@@ -155,7 +204,17 @@ int ash_paste_status(ash_session* s, int action)
     if (!s->clip || !s->clip_ready || !s->to_remote || !s->text ||
         s->files.poison || goCancelled(s->token))
         status = -1;
-    if (action < 0 && s->paste_status)
+    if (status == 3 && action == 0)
+    {
+        status = 1;
+        if (!s->files.acks && !s->files.awaiting && !s->files.renew)
+        {
+            s->paste_status = 1;
+            status = announce(s, FALSE) == CHANNEL_RC_OK ? s->paste_status : -1;
+        }
+    }
+    /* -2 retires a just-claimed publication whose fence changed. */
+    if (action == -2 || (action < 0 && s->paste_status))
         ash_clear_text(s);
     else if (action > 0 && status == 2)
         s->paste_status = 0;
@@ -178,6 +237,7 @@ static UINT server_request(CliprdrClientContext* c, const CLIPRDR_FORMAT_DATA_RE
         return CHANNEL_RC_OK;
     }
     if (s->to_remote && s->clip_ready && !goCancelled(s->token) &&
+        s->paste_status != 3 && s->paste_status >= 0 &&
         req->requestedFormatId == FORMAT_UNICODE_TEXT && s->text && c == s->clip)
     {
         rsp.common.msgFlags = CB_RESPONSE_OK;
@@ -197,6 +257,7 @@ static UINT request_text(ash_session* s)
     req.common.msgType = CB_FORMAT_DATA_REQUEST;
     req.requestedFormatId = FORMAT_UNICODE_TEXT;
     s->superseded = FALSE;
+    s->text_request = s->text_offer;
     s->requesting = TRUE;
     UINT rc = s->clip->ClientFormatDataRequest(s->clip, &req);
     if (rc != CHANNEL_RC_OK)
@@ -207,6 +268,9 @@ static UINT request_text(ash_session* s)
 static UINT server_list(CliprdrClientContext* c, const CLIPRDR_FORMAT_LIST* list)
 {
     ash_session* s = c->custom;
+    /* Capture before format inspection, channel lock contention and ACK.
+     * A deferred request must never recapture a newer local copy. */
+    const UINT32 sequence = s->observe_list ? ash_clip_sequence() : 0;
     BOOL text = FALSE;
     for (UINT32 i = 0; s->from_remote && !text && i < list->numFormats; i++)
         if (list->formats[i].formatId == FORMAT_UNICODE_TEXT &&
@@ -221,12 +285,29 @@ static UINT server_list(CliprdrClientContext* c, const CLIPRDR_FORMAT_LIST* list
         LeaveCriticalSection(&s->lock);
         return CHANNEL_RC_OK;
     }
+    const UINT64 previous = s->text_offer;
     ash_clear_text(s);
     ash_files_changed(s, list);
+    /* Retiring file requests may reenter the channel with a newer list. */
+    if (c != s->clip || previous != s->text_offer)
+    {
+        LeaveCriticalSection(&s->lock);
+        return CHANNEL_RC_OK;
+    }
+    if (s->files.format) /* A file offer may also contain a display label. */
+        text = FALSE;
+    if (s->observe_list)
+        s->observe_list(s, text ? sequence : 0);
+    const UINT64 offer = s->text_offer;
     pcCliprdrClientFormatListResponse ack = s->files.ack ? s->files.ack : c->ClientFormatListResponse;
     UINT rc = ack(c, &rsp);
     /* CLIPRDR responses have no request id. Discard the old response before
        asking for a replacement if the owner changes mid-request. */
+    if (offer != s->text_offer || c != s->clip)
+    {
+        LeaveCriticalSection(&s->lock);
+        return rc;
+    }
     if (s->requesting || s->files.descriptor_wait)
     {
         s->superseded = TRUE;
@@ -253,9 +334,9 @@ static UINT server_data(CliprdrClientContext* c, const CLIPRDR_FORMAT_DATA_RESPO
     }
     else if (s->from_remote && s->clip_ready && s->requesting && c == s->clip && !goCancelled(s->token))
     {
-        if (!s->superseded && rsp->common.msgFlags == CB_RESPONSE_OK &&
+        if (!s->superseded && s->text_request == s->text_offer && rsp->common.msgFlags == CB_RESPONSE_OK &&
             rsp->requestedFormatData && rsp->common.dataLen <= 524290)
-            goClipboard(s->token, (uint8_t*)rsp->requestedFormatData, rsp->common.dataLen);
+            goClipboard(s->token, s->text_request, (uint8_t*)rsp->requestedFormatData, rsp->common.dataLen);
         s->requesting = s->superseded = FALSE;
         if (s->request_again)
         {

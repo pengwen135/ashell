@@ -55,6 +55,8 @@ function setup(standalone = false, handover = true, clipboardDirections, desktop
       else Object.assign(options.desktop,{automatic:value,decided:true})
       return true
     },
+    clipboardActivity:(binding,action,current)=>fileClipboard.clipboardActivity(binding,action,current,
+      {invoke(command,args){return clipboard?.activity?.(command,args) ?? true}}),
     clipboardBoundary:(binding,action,current)=>fileClipboard.clipboardBoundary(binding,action,current,
       clipboard?.boundary ?? {invoke(){throw Error("No native calls in this fixture")}}),
     readPreferences:()=>options.preferences ?? protocol.sharingDefaults(false),
@@ -116,18 +118,19 @@ function setup(standalone = false, handover = true, clipboardDirections, desktop
   }
 }
 
-async function displaySession(display) {
-  const writes=[], creates=[], timers=[], restores=[]
+async function displaySession(display,dynamic=true) {
+  const writes=[], creates=[], timers=[], restores=[], calibrations=[]
   const ui=setup(false,true,true,false,{},{
-    writes,creates,display,host:{rdp_profile:protocol.defaultProfile()},
+    writes,creates,display,host:{rdp_profile:{...protocol.defaultProfile(),dynamic_resolution:dynamic}},
     ready:display ? {width:display.width,height:display.height} : size,
     setTimeout(fn,ms){if(ms===650) timers.push(fn);if(ms===450) restores.push(fn);return 0},
   })
   Object.assign(ui.win,{innerWidth:1500,innerHeight:900})
+  ui.screen.value.calibrate=(w,h)=>calibrations.push([w,h])
   await ui.start()
   ui.ws.event("capabilities",{dynamicResolution:true})
   ui.viewportChanged(1400,800)
-  return {...ui,writes,creates,settle(){for(const fn of timers.splice(0)) fn()},
+  return {...ui,writes,creates,calibrations,settle(){for(const fn of timers.splice(0)) fn()},
     restore(){restores.at(-1)()},
     resize(width){ui.win.innerWidth=width;ui.events.dispatchEvent(new Event("resize"))}}
 }
@@ -144,19 +147,22 @@ test("a stable first frame supplies the next connection's create size",async()=>
   next.unmount()
 })
 
-test("the first create restores display before layout, then only an actual window resize unlocks it",async()=>{
+test("the first create restores display then stable layout unlocks calibration and later window resizing",async()=>{
   const display={width:1600,height:900,scale:"original"}
   const ui=await displaySession(display)
   assert.equal(ui.creates[0].width,1600)
   assert.equal(ui.creates[0].height,900)
   assert.equal(ui.original.value,true)
   ui.resize(1510)
-  ui.settle()
   ui.viewportChanged(1300,700)
   ui.resize(1510)
   ui.send("resize",size)
   assert.equal(ui.resizeEnabled.value,false)
   assert.equal(ui.ws.sent.some(m=>m.type==="resize"),false)
+  ui.settle()
+  assert.equal(ui.resizeEnabled.value,true)
+  assert.deepEqual(ui.calibrations,[[1300,700]])
+  assert.deepEqual(ui.writes,[])
   ui.resize(1700)
   assert.equal(ui.resizeEnabled.value,true)
   const target={width:1550,height:820}
@@ -169,9 +175,96 @@ test("the first create restores display before layout, then only an actual windo
   ui.onSynced(true)
   ui.settle()
   assert.deepEqual(ui.writes,[{...target,scale:"original"}])
+  assert.deepEqual(ui.calibrations,[[1300,700]])
   ui.original.value=false
   ui.settle()
   assert.deepEqual(ui.writes.at(-1),{...target,scale:"fit"})
+  ui.unmount()
+})
+
+test("pinned hosts allow calibration and window drag without replacing usual display memory",async()=>{
+  const app=readFileSync(new URL("../../App.vue",import.meta.url),"utf8")
+  assert.match(app,/:pinned-layout="hostsOpen && rdpHostsPinned"/)
+  assert.match(app,/:temporary-layout="[^"]*\(hostsOpen && !rdpHostsPinned\)/)
+  const ui=await displaySession({width:1600,height:900,scale:"fit"})
+  ui.props.pinnedLayout=true
+  ui.viewportChanged(1040,680)
+  ui.settle()
+  assert.deepEqual(ui.calibrations,[[1040,680]])
+  assert.equal(ui.resizeEnabled.value,true)
+  for(const width of [1040,1160]){
+    if(width===1160){
+      ui.resize(1620)
+      ui.viewportChanged(width,680)
+    }
+    const target={width,height:680}
+    ui.send("resize",target)
+    ui.ws.event("resize",target)
+    ui.onSynced(true)
+    ui.settle()
+  }
+  ui.props.temporaryLayout=true
+  ui.send("resize",{width:700,height:680})
+  ui.props.temporaryLayout=false
+  ui.settle()
+  assert.deepEqual(ui.ws.sent.filter(m=>m.type==="resize").map(m=>m.payload.width),[1040,1160])
+  assert.deepEqual(ui.calibrations,[[1040,680]])
+  assert.deepEqual(ui.writes,[])
+  ui.unmount()
+})
+
+test("first regular layout calibrates once after DPI and temporary layout changes, fixed mode stays fixed",async()=>{
+  const display={width:1600,height:900,scale:"fit"}
+  for(const field of ["temporaryLayout","obstructed","panel","full","pairing"]){
+    const ui=await displaySession(display)
+    ui.win.devicePixelRatio=1.5
+    ui.settle()
+    assert.deepEqual(ui.calibrations,[])
+    const change=value=>{
+      if(field==="panel")ui.panel.value=value?"display":""
+      else if(field in ui)ui[field].value=value
+      else ui.props[field]=value
+    }
+    change(true)
+    ui.viewportChanged(800,600)
+    ui.settle()
+    assert.deepEqual(ui.calibrations,[],field)
+    change(false)
+    ui.viewportChanged(1420,810)
+    ui.settle()
+    assert.deepEqual(ui.calibrations,[[1420,810]],field)
+    assert.deepEqual(ui.writes,[])
+    ui.send("resize",{width:1420,height:810})
+    ui.ws.event("resize",{width:1420,height:810})
+    ui.onSynced(true)
+    ui.settle()
+    assert.deepEqual(ui.writes,[{width:1420,height:810,scale:"fit"}])
+    assert.deepEqual(ui.calibrations,[[1420,810]])
+    ui.unmount()
+  }
+  const fixed=await displaySession(display,false)
+  fixed.settle()
+  fixed.resize(1900)
+  fixed.settle()
+  assert.deepEqual(fixed.calibrations,[])
+  assert.equal(fixed.resizeEnabled.value,false)
+  assert.deepEqual(fixed.writes,[])
+  fixed.unmount()
+})
+
+test("first calibration canceled before dispatch waits for a new regular layout",async()=>{
+  const ui=await displaySession({width:1600,height:900,scale:"fit"})
+  ui.settle()
+  assert.deepEqual(ui.calibrations,[[1400,800]])
+  ui.panel.value="display"
+  ui.viewportChanged(780,600)
+  ui.settle()
+  assert.deepEqual(ui.calibrations,[[1400,800]])
+  ui.panel.value=""
+  ui.viewportChanged(1500,830)
+  ui.settle()
+  assert.deepEqual(ui.calibrations,[[1400,800],[1500,830]])
+  assert.deepEqual(ui.writes,[])
   ui.unmount()
 })
 
@@ -1277,16 +1370,22 @@ const fileOffer={offerId:"f".repeat(32),count:1,bytesTotal:3,names:["报告.txt"
 async function boundaryHome(consent=true,publish,options={}){
   const calls=[],files=[]
   const desktop={automatic:protocol.sharingDefaults(false),decided:false,muted:false,audible:50}
+  if(options.automatic){
+    Object.assign(desktop.automatic,options.automatic)
+    desktop.decided=true
+  }
   const local={sequence:1,kind:"text"}
   const ui=setup(false,true,true,true,{
+    activity:options.activity,
     boundary:{async invoke(command,args){
       calls.push({command,...args})
       if(args.action==="snapshot")return local.snapshot ?? {sequence:local.sequence,kind:local.kind}
       if(args.sequence!==local.sequence)throw Error("changed")
-      if(args.action==="read")return local.pending ?? {sequence:local.sequence,kind:local.kind,text:"local"}
+      if(args.action==="read")return local.pending ?? {sequence:local.sequence,kind:local.kind,text:local.text??"local"}
+      if(local.kind==="files" || (local.kind==="other" && !local.empty))throw Error("protected format")
       local.kind="own"
       local.sequence++
-      return {...local}
+      return {sequence:local.sequence,kind:local.kind}
     }},
     files:{async invoke(command,args){
       files.push({command,...args})
@@ -1296,12 +1395,17 @@ async function boundaryHome(consent=true,publish,options={}){
         status:args.direction==="toRemote"?"offered":"clipboardReady"}
     }},
   },{desktop,preferences:protocol.sharingDefaults(),host:{has_password:true},setTimeout:options.setTimeout,now:options.now})
-  ui.rdp.capabilities=async()=>({...nativeCaps,...fileV1,clipboardBoundaryV1:true,textClipboard:true,clipboardDirections:true})
+  ui.rdp.capabilities=async()=>({...nativeCaps,...fileV1,clipboardBoundaryV1:true,textClipboard:true,clipboardDirections:true,
+    textClipboardSyncV1:options.sync})
   await ui.mounted()
-  assert.equal(ui.phase.value,"credentials")
-  assert.equal(ui.automaticKeys.value.length,0)
-  ui.automaticChoice.value=consent
-  await ui.login()
+  if(options.automatic){
+    assert.deepEqual([...ui.automaticKeys.value].sort(),Object.keys(options.automatic).sort())
+  }else{
+    assert.equal(ui.phase.value,"credentials")
+    assert.equal(ui.automaticKeys.value.length,0)
+    ui.automaticChoice.value=consent
+    await ui.login()
+  }
   ui.ws.onopen()
   ui.ws.event("ready",size)
   ui.onSynced(true)
@@ -1309,6 +1413,732 @@ async function boundaryHome(consent=true,publish,options={}){
   await new Promise(resolve=>setImmediate(resolve))
   return {ui,local,calls,files,desktop}
 }
+
+async function syncedClipboard(options={}){
+  const state=await boundaryHome(true,undefined,{sync:true,...options})
+  const {ui,local,calls}=state
+  let pastes=0
+  return {...state,tick:()=>new Promise(resolve=>setImmediate(resolve)),
+    hint:()=>ui.ws.event("localClipboardChanged",{}),
+    copy(text){Object.assign(local,{kind:"text",sequence:local.sequence+1,text});this.hint()},
+    paste(valid=()=>true){assert.equal(ui.deferPaste(()=>pastes++,valid),true)},
+    count:()=>pastes,
+    ack:(id,ok=true)=>ui.ws.event("textPublished",{id,ok}),
+    sent:()=>ui.ws.sent.slice(1).map(m=>[m.type,m.payload]),
+    reads:()=>calls.filter(c=>c.action==="read").map(c=>c.sequence),
+    writes:()=>calls.filter(c=>c.action==="write").map(c=>[c.sequence,c.text])}
+}
+
+test("first online and keyboard tab return restore the active picture without stealing editors or dialogs",async()=>{
+  const ui=setup(false,true,true,false,{})
+  let focused=0
+  ui.root.value={}
+  ui.doc.activeElement=ui.doc.body={}
+  ui.screen.value.focusInput=()=>focused++
+  const tick=()=>new Promise(resolve=>setImmediate(resolve))
+  await ui.start(true)
+  await tick()
+  assert.equal(focused,1)
+  async function returnTab(){
+    ui.props.active=ui.props.selected=false
+    await tick()
+    ui.props.active=ui.props.selected=true
+    await tick()
+  }
+  await returnTab()
+  assert.equal(focused,2)
+  ui.doc.activeElement={tagName:"INPUT",getClientRects:()=>[{}]}
+  await returnTab()
+  assert.equal(focused,2)
+  ui.doc.activeElement=ui.doc.body
+  ui.props.obstructed=true
+  await returnTab()
+  assert.equal(focused,2)
+  ui.doc.hasFocus=()=>false
+  ui.props.obstructed=false
+  await returnTab()
+  assert.equal(focused,2)
+  ui.unmount()
+})
+
+test("desktop text sync canceled menu keeps first explicit paste available with both grants",async()=>{
+  const s=await syncedClipboard()
+  s.ui.remoteMenu()
+  s.paste()
+  await s.tick()
+  assert.deepEqual(s.sent(),[["textPublish",{id:1,text:"local"}]])
+  assert.equal(s.count(),0)
+  s.ack(1)
+  await s.tick()
+  assert.equal(s.count(),1)
+  s.ui.remoteMenu()
+  s.ui.ws.event("clipboard",{text:"remote"})
+  await s.tick()
+  s.paste()
+  await s.tick()
+  assert.equal(s.count(),2)
+  assert.deepEqual(s.reads(),[1])
+  assert.deepEqual(s.writes(),[[1,"remote"]])
+  s.ui.unmount()
+})
+
+test("desktop text sync automatic outbound preserves manual inbound panel and copy confirmation",async()=>{
+  const s=await syncedClipboard({automatic:{toRemote:true}})
+  s.ui.ws.event("clipboard",{text:"panel"})
+  assert.equal(s.ui.inbound.value,"panel")
+  s.ui.beginCopy()
+  s.ui.ws.event("clipboard",{text:"shortcut"})
+  assert.equal(s.ui.copyOffer.value.text,"shortcut")
+  assert.equal(s.ui.inbound.value,"shortcut")
+  assert.deepEqual(s.writes(),[])
+  s.copy("out")
+  await s.tick()
+  assert.deepEqual(s.sent(),[["textPublish",{id:1,text:"out"}]])
+  s.ui.unmount()
+})
+
+test("desktop text sync manual outbound and shortcuts work with automatic inbound or no automatic directions",async()=>{
+  for(const automatic of [{fromRemote:true},{fromRemote:true,fileToRemote:true},{}]){
+    const s=await syncedClipboard({automatic})
+    const {ui}=s
+    Object.assign(ui.caps.value,{textPasteV1:true,textPasteConfirmV1:true})
+    assert.equal(ui.deferPaste(()=>assert.fail("manual paste deferred")),false)
+    ui.pasteGesture({types:["text/plain"],files:[],getData:()=>"keys"})
+    ui.ws.event("textPasteReady",{id:1})
+    ui.ws.event("textPasteResult",{id:1,ok:true})
+    ui.panel.value="clipboard"
+    ui.outbound.value="manual"
+    ui.sendText()
+    assert.deepEqual(s.sent(),[["textPaste",{id:1,text:"keys",confirm:true}],["textPasteCommit",{id:1}],["clipboard",{text:"manual"}]])
+    ui.ws.event("clipboard",{text:"received"})
+    await s.tick()
+    if(automatic.fromRemote)assert.deepEqual(s.writes(),[[1,"received"]])
+    else {
+      assert.equal(ui.inbound.value,"received")
+      ui.panel.value=""
+      ui.beginCopy()
+      ui.ws.event("clipboard",{text:"again"})
+      assert.equal(ui.copyOffer.value.text,"again")
+      assert.deepEqual(s.calls,[])
+    }
+    assert.deepEqual(s.reads(),[])
+    ui.unmount()
+  }
+})
+
+test("Windows source replay preserves one immediate paste across either activation order without restoring a body",async()=>{
+  for(const order of ["early","after","late"]){
+    const pending=Promise.withResolvers()
+    let activations=0
+    const s=await syncedClipboard({automatic:{toRemote:true},activity:(_,args)=>
+      args.action==="activate" && ++activations===2 ? pending.promise : true})
+    const {ui}=s
+    ui.ws.event("remoteTextOffer",{sequence:1})
+    ui.ws.event("clipboard",{text:"B"})
+    assert.equal(ui.inbound.value,"B")
+    ui.props.selected=false
+    assert.equal(ui.inbound.value,"")
+    ui.props.selected=true
+    s.paste()
+    await s.tick()
+    assert.equal(s.count(),0)
+    if(order==="early")ui.ws.event("remoteTextOffer",{sequence:1})
+    const snapshot=Promise.withResolvers()
+    if(order==="after")s.local.snapshot=snapshot.promise
+    pending.resolve(true)
+    await s.tick()
+    if(order!=="early"){
+      assert.equal(s.count(),order==="late"?1:0)
+      delete s.local.snapshot
+      ui.ws.event("remoteTextOffer",{sequence:1})
+      await s.tick()
+      assert.equal(s.count(),1)
+      snapshot.resolve({sequence:1,kind:"text"})
+    }
+    await s.tick()
+    assert.equal(s.count(),1,order)
+    assert.deepEqual(s.reads(),[])
+    assert.deepEqual(s.sent(),[])
+    assert.equal(ui.inbound.value,"")
+    assert.equal(ui.copyOffer.value,undefined)
+    ui.panel.value="clipboard"
+    await ui.clip(false)
+    assert.equal(s.calls.some(c=>c.action==="manualWrite"),false)
+    ui.panel.value=""
+    s.copy("new local")
+    await s.tick()
+    ui.ws.event("remoteTextOffer",{sequence:1})
+    s.paste()
+    await s.tick()
+    assert.deepEqual(s.sent(),[["textPublish",{id:1,text:"new local"}]])
+    assert.equal(s.count(),1)
+    s.ack(1)
+    await s.tick()
+    assert.equal(s.count(),2)
+    ui.unmount()
+  }
+})
+
+test("Windows source replay keeps manual confirmation bound through DX12 redraw and checks before writing",async()=>{
+  const actions=[]
+  const s=await syncedClipboard({automatic:{toRemote:true},activity:(_,args)=>{actions.push(args.action);return true}})
+  const {ui}=s
+  ui.beginCopy()
+  ui.ws.event("remoteTextOffer",{sequence:1})
+  ui.ws.event("clipboard",{text:"B"})
+  const serial=ui.copyOffer.value.serial
+  ui.onSynced(false)
+  await ui.confirmCopy(serial)
+  await s.tick()
+  assert.equal(ui.copyOffer.value.serial,serial)
+  assert.equal(ui.inbound.value,"B")
+  assert.deepEqual(actions,["activate"])
+  assert.equal(s.calls.some(c=>c.action==="manualWrite"),false)
+  ui.onSynced(true)
+  await s.tick()
+  await ui.confirmCopy(serial)
+  await ui.confirmCopy(serial)
+  assert.deepEqual(actions,["activate"])
+  assert.deepEqual(s.calls.filter(c=>c.action==="manualWrite").map(c=>[c.sequence,c.text]),[[1,"B"]])
+  assert.deepEqual(s.sent(),[])
+  ui.unmount()
+})
+
+test("Windows source replay clears confirmation during redraw on focus loss, pane change, handoff or revocation",async()=>{
+  for(const reason of ["blur","pane","handoff","revoke"]){
+    const actions=[]
+    const s=await syncedClipboard({automatic:{toRemote:true},activity:(_,args)=>{actions.push(args.action);return true}})
+    const {ui}=s
+    ui.beginCopy()
+    ui.ws.event("remoteTextOffer",{sequence:1})
+    ui.ws.event("clipboard",{text:"B"})
+    const serial=ui.copyOffer.value.serial
+    ui.onSynced(false)
+    if(reason==="blur"){ui.doc.hasFocus=()=>false;ui.events.dispatchEvent(new Event("blur"))}
+    if(reason==="pane")ui.props.selected=false
+    if(reason==="handoff")ui.pairing.value=true
+    if(reason==="revoke")ui.fromRemote.value=false
+    assert.equal(ui.inbound.value,"",reason)
+    assert.equal(ui.copyOffer.value,undefined,reason)
+    await s.tick()
+    assert.deepEqual(actions,["activate","deactivate"],reason)
+    ui.onSynced(true)
+    await ui.confirmCopy(serial)
+    assert.equal(s.calls.some(c=>c.action==="manualWrite"),false)
+    ui.unmount()
+  }
+})
+
+test("Windows pending frame restores immediate V once with or without source before or after IPC",async()=>{
+  for(const remote of [true,false])for(const early of [true,false]){
+    const s=await syncedClipboard({automatic:{toRemote:true}})
+    const {ui,local}=s
+    ui.props.selected=false
+    const response=Promise.withResolvers()
+    local.snapshot=response.promise
+    ui.props.selected=true
+    s.paste()
+    await s.tick()
+    const ready=()=>ui.ws.event("textFrameReady",{generation:1})
+    if(!early){
+      response.resolve({pendingFrame:true})
+      await s.tick()
+    }
+    const before=s.calls.length
+    ui.ws.event("textFrameReady",{generation:2})
+    ui.ws.event("textFrameReady",{generation:1,extra:1})
+    ui.ws.event("textFrameReady",{generation:1},2)
+    await s.tick()
+    assert.equal(s.calls.length,before)
+    assert.deepEqual(s.reads(),[])
+    assert.equal(s.count(),0)
+    if(remote)ui.ws.event("remoteTextOffer",{sequence:1})
+    delete local.snapshot
+    ready()
+    ready()
+    if(early)response.resolve({pendingFrame:true})
+    await s.tick()
+    assert.deepEqual(s.reads(),remote?[]:[1])
+    assert.deepEqual(s.sent(),remote?[]:[["textPublish",{id:1,text:"local"}]])
+    assert.equal(s.count(),remote?1:0)
+    if(!remote)s.ack(1)
+    await s.tick()
+    const done=s.calls.length
+    ready()
+    await s.tick()
+    assert.equal(s.calls.length,done)
+    assert.equal(s.count(),1)
+    assert.equal(ui.inbound.value,"")
+    ui.unmount()
+  }
+})
+
+test("Windows pending frame retains early readiness until V and discards a timed out IPC reply",async()=>{
+  for(const timeout of [false,true]){
+    const timers=[]
+    const s=await syncedClipboard({automatic:{toRemote:true},setTimeout(fn,ms){if(ms===5000)timers.push(fn);return 0}})
+    const response=Promise.withResolvers()
+    s.local.snapshot=response.promise
+    s.hint()
+    await s.tick()
+    s.ui.ws.event("textFrameReady",{generation:1})
+    const before=s.calls.length
+    s.paste()
+    if(timeout)timers.at(-1)()
+    delete s.local.snapshot
+    response.resolve({pendingFrame:true})
+    await s.tick()
+    if(timeout)assert.equal(s.calls.length,before)
+    assert.deepEqual(s.reads(),timeout?[]:[1])
+    assert.equal(s.count(),0)
+    s.ack(1)
+    await s.tick()
+    assert.equal(s.count(),timeout?0:1)
+    s.ui.unmount()
+  }
+})
+
+test("Windows pending frame cancels stale gestures and rejects malformed or repeated waits",async()=>{
+  for(const mode of ["timeout","focus","pane","handoff","revoke","key","malformed","repeat"]){
+    const timers=[]
+    const s=await syncedClipboard({automatic:{toRemote:true},setTimeout(fn,ms){if(ms===5000)timers.push(fn);return 0}})
+    const {ui,local}=s
+    let valid=true
+    local.snapshot=mode==="malformed"?{pendingFrame:true,sequence:1}:{pendingFrame:true}
+    s.paste(()=>valid)
+    await s.tick()
+    const before=s.calls.length
+    if(mode==="timeout")timers.at(-1)()
+    if(mode==="focus"){ui.doc.hasFocus=()=>false;ui.events.dispatchEvent(new Event("blur"))}
+    if(mode==="pane")ui.props.selected=false
+    if(mode==="handoff")ui.pairing.value=true
+    if(mode==="revoke")ui.toRemote.value=false
+    if(mode==="key")valid=false
+    if(mode!=="repeat")delete local.snapshot
+    ui.ws.event("textFrameReady",{generation:1})
+    await s.tick()
+    ui.ws.event("textFrameReady",{generation:1})
+    await s.tick()
+    assert.equal(s.calls.length,before+(mode==="repeat"?1:0),mode)
+    assert.deepEqual(s.reads(),[])
+    assert.deepEqual(s.sent(),[])
+    assert.equal(s.count(),0)
+    ui.unmount()
+  }
+})
+
+test("Windows clipboard lease isolates manual split panes and rejects late activation and old generation",async()=>{
+  const events=[],pending=Promise.withResolvers()
+  let delay=false
+  const activity=(command,args)=>{
+    events.push({command,...args})
+    return delay && args.action==="activate" ? pending.promise : true
+  }
+  const a=await syncedClipboard({automatic:{},activity})
+  a.ui.ws.event("clipboard",{text:"A"})
+  assert.equal(a.ui.inbound.value,"A")
+  a.ui.props.selected=false
+  assert.equal(a.ui.inbound.value,"")
+  const b=await syncedClipboard({automatic:{},activity})
+  a.ui.ws.event("clipboard",{text:"background"})
+  b.ui.ws.event("clipboard",{text:"wrong generation"},2)
+  assert.equal(a.ui.inbound.value,"")
+  assert.equal(b.ui.inbound.value,"")
+  b.ui.ws.event("clipboard",{text:"B"})
+  assert.equal(b.ui.inbound.value,"B")
+  b.ui.props.active=false
+  delay=true
+  a.ui.props.selected=true
+  await a.tick()
+  a.ui.props.selected=false
+  pending.resolve(true)
+  await a.tick()
+  a.ui.ws.event("clipboard",{text:"late"})
+  assert.equal(a.ui.inbound.value,"")
+  assert.equal(b.ui.inbound.value,"")
+  assert.deepEqual(events.map(e=>e.action),["activate","deactivate","activate","deactivate","activate","deactivate"])
+  assert.notEqual(events[0].viewId,events[2].viewId)
+  for(let i=0;i<events.length;i+=2){
+    assert.deepEqual(events[i+1],{...events[i],action:"deactivate"})
+    assert.equal(events[i].command,"rdp_clipboard_boundary")
+    assert.deepEqual(Object.keys(events[i]).sort(),["action","command","controlToken","generation","sid","viewId"])
+  }
+  assert.deepEqual([...a.calls,...b.calls],[])
+  a.ui.unmount()
+  b.ui.unmount()
+})
+
+test("Windows clipboard lease accepts early format before activation ACK and ignores retired body",async()=>{
+  const pending=Promise.withResolvers()
+  const s=await syncedClipboard({automatic:{toRemote:true},activity:(_,args)=>args.action==="activate"?pending.promise:true})
+  s.ui.ws.event("remoteTextOffer",{sequence:1})
+  s.ui.ws.event("clipboard",{text:"early"})
+  assert.equal(s.ui.inbound.value,"")
+  s.paste()
+  pending.resolve(true)
+  await s.tick()
+  assert.equal(s.ui.inbound.value,"early")
+  assert.equal(s.count(),1)
+  assert.deepEqual(s.reads(),[])
+  assert.deepEqual(s.sent(),[])
+  s.copy("new")
+  await s.tick()
+  s.ui.ws.event("remoteTextOffer",{sequence:1})
+  s.ui.ws.event("clipboard",{text:"late"})
+  assert.equal(s.ui.inbound.value,"")
+  s.paste()
+  await s.tick()
+  assert.deepEqual(s.sent(),[["textPublish",{id:1,text:"new"}]])
+  assert.equal(s.count(),1)
+  s.ack(1)
+  await s.tick()
+  assert.equal(s.count(),2)
+  assert.deepEqual(s.writes(),[])
+  s.ui.unmount()
+})
+
+test("Windows clipboard lease distinguishes canceled menu from format before manual body and delayed ACK",async()=>{
+  const first=await syncedClipboard({automatic:{toRemote:true}})
+  first.ui.remoteMenu()
+  first.ui.ws.event("remoteTextOffer",{sequence:1})
+  first.paste()
+  await first.tick()
+  assert.equal(first.count(),1)
+  assert.deepEqual(first.reads(),[])
+  assert.deepEqual(first.sent(),[])
+  assert.equal(first.ui.inbound.value,"")
+  first.ui.ws.event("clipboard",{text:"B"})
+  assert.equal(first.ui.inbound.value,"B")
+  first.ui.unmount()
+  const s=await syncedClipboard({automatic:{toRemote:true}})
+  s.ui.remoteMenu()
+  for(const payload of [{sequence:0},{sequence:"1"},{sequence:1,text:"bad"}])
+    s.ui.ws.event("remoteTextOffer",payload)
+  s.paste()
+  await s.tick()
+  assert.deepEqual(s.sent(),[["textPublish",{id:1,text:"local"}]])
+  s.ack(1)
+  await s.tick()
+  assert.equal(s.count(),1)
+  s.copy("A")
+  await s.tick()
+  s.ui.remoteMenu()
+  s.ui.ws.event("remoteTextOffer",{sequence:2})
+  s.paste()
+  s.ack(2)
+  await s.tick()
+  assert.equal(s.count(),2)
+  assert.deepEqual(s.reads(),[1,2])
+  assert.equal(s.ui.inbound.value,"")
+  s.ui.ws.event("clipboard",{text:"B"})
+  assert.equal(s.ui.inbound.value,"B")
+  assert.deepEqual(s.writes(),[])
+  assert.equal(s.sent().length,2)
+  s.ui.unmount()
+})
+
+test("Windows clipboard lease marks both manual writes own and republishes user copies of identical text",async()=>{
+  for(const panel of [true,false]){
+    const s=await syncedClipboard({automatic:{toRemote:true}})
+    if(!panel)s.ui.beginCopy()
+    s.ui.ws.event("remoteTextOffer",{sequence:1})
+    s.ui.ws.event("clipboard",{text:"same"})
+    if(panel){
+      s.ui.panel.value="clipboard"
+      await s.ui.clip(false)
+      s.ui.panel.value=""
+    }else await s.ui.confirmCopy(s.ui.copyOffer.value.serial)
+    s.hint()
+    await s.tick()
+    assert.deepEqual(s.calls.filter(c=>c.action==="manualWrite").map(c=>[c.sequence,c.text]),[[1,"same"]])
+    assert.equal(s.local.kind,"own")
+    assert.deepEqual(s.sent(),[])
+    assert.deepEqual(s.writes(),[])
+    assert.equal(s.desktop.automatic.fromRemote,false)
+    s.copy("same")
+    await s.tick()
+    assert.deepEqual(s.sent(),[["textPublish",{id:1,text:"same"}]])
+    s.ui.unmount()
+  }
+})
+
+test("desktop text sync publishes on change without mouse or V, reuses only the exact format ACK",async()=>{
+  const s=await syncedClipboard()
+  const text="中文\r\nsecond line"
+  assert.deepEqual(s.reads(),[])
+  assert.deepEqual(s.sent(),[])
+  s.copy(text)
+  s.hint()
+  await s.tick()
+  assert.deepEqual(s.sent(),[["textPublish",{id:1,text}]])
+  assert.deepEqual(s.reads(),[2])
+  assert.equal(s.count(),0)
+  s.ack(1)
+  await s.tick()
+  assert.equal(s.count(),0)
+  s.paste()
+  await s.tick()
+  assert.equal(s.count(),1)
+  s.copy(text)
+  s.paste()
+  await s.tick()
+  assert.deepEqual(s.sent(),[["textPublish",{id:1,text}],["textPublish",{id:2,text}]])
+  s.ack(1)
+  s.ui.ws.event("textPublished",{id:2,ok:true,extra:true})
+  s.ui.ws.event("textPublished",{id:2,ok:true},2)
+  await s.tick()
+  assert.equal(s.count(),1)
+  s.ack(2)
+  s.ack(2)
+  await s.tick()
+  assert.equal(s.count(),2)
+  assert.deepEqual(s.reads(),[2,3])
+  assert.equal(s.sent().length,2)
+  s.ui.unmount()
+})
+
+test("desktop text sync only publishes preconnection text on explicit V and retires stale gestures",async()=>{
+  for(const mode of ["success","failure","key","timeout","blur","revoke","newer","handover","tab","remote"]){
+    const timers=[]
+    const s=await syncedClipboard({setTimeout(fn,ms){if(ms===5000)timers.push(fn);return 0}})
+    const {ui}=s
+    s.hint()
+    await ui.pictureBoundary("enter")
+    await ui.pictureBoundary("leave")
+    await s.tick()
+    assert.deepEqual(s.reads(),[])
+    let valid=true
+    s.paste(()=>valid)
+    await s.tick()
+    assert.deepEqual(s.sent(),[["textPublish",{id:1,text:"local"}]],mode)
+    if(mode==="failure")s.ack(1,false)
+    if(mode==="key")valid=false
+    if(mode==="timeout")timers.at(-1)()
+    if(mode==="blur"){ui.doc.hasFocus=()=>false;ui.events.dispatchEvent(new Event("blur"))}
+    if(mode==="revoke")s.desktop.automatic.toRemote=false
+    if(mode==="newer")s.copy("replacement")
+    if(mode==="handover")ui.pairing.value=true
+    if(mode==="tab")ui.props.selected=false
+    if(mode==="remote")ui.beginCopy()
+    s.ack(1)
+    await s.tick()
+    s.ack(2)
+    await s.tick()
+    assert.equal(s.count(),mode==="success"?1:0,mode)
+    assert.deepEqual(s.sent().map(([type])=>type),mode==="newer"?["textPublish","textPublish"]:["textPublish"])
+    ui.unmount()
+  }
+})
+
+test("desktop text sync defers to menu copies and rejects changed formats at ACK",async()=>{
+  const s=await syncedClipboard()
+  s.ui.fromRemote.value=false
+  await s.tick()
+  s.ui.remoteMenu()
+  s.paste()
+  await s.tick()
+  assert.equal(s.count(),1)
+  assert.deepEqual(s.reads(),[])
+  s.copy("next")
+  s.paste()
+  await s.tick()
+  assert.deepEqual(s.sent(),[["textPublish",{id:1,text:"next"}]])
+  s.local.kind="other"
+  s.ack(1)
+  await s.tick()
+  assert.equal(s.count(),1)
+  s.ui.unmount()
+})
+
+test("desktop text sync relies on native empty clipboard check and preserves non-text data",async()=>{
+  const s=await syncedClipboard()
+  Object.assign(s.local,{sequence:2,kind:"other",empty:true})
+  s.hint()
+  await s.tick()
+  s.ui.ws.event("clipboard",{text:"first"})
+  await s.tick()
+  assert.equal(s.local.kind,"own")
+  assert.equal(s.local.sequence,3)
+  Object.assign(s.local,{sequence:4,kind:"other",empty:false})
+  s.hint()
+  await s.tick()
+  s.ui.ws.event("clipboard",{text:"blocked"})
+  await s.tick()
+  assert.equal(s.local.kind,"other")
+  assert.equal(s.local.sequence,4)
+  assert.deepEqual(s.sent(),[])
+  s.ui.unmount()
+})
+
+test("desktop text sync writes each remote copy, avoids loopback and protects newer non-text formats",async()=>{
+  const s=await syncedClipboard()
+  const {ui,local}=s
+  for(const text of ["同文","同文","三\n四"])ui.ws.event("clipboard",{text})
+  await s.tick()
+  s.hint()
+  await s.tick()
+  assert.deepEqual(s.writes(),[[1,"同文"],[2,"同文"],[3,"三\n四"]])
+  assert.deepEqual(s.reads(),[])
+  assert.deepEqual(s.sent(),[])
+  assert.equal(ui.copyOffer.value,undefined)
+  s.paste()
+  await s.tick()
+  assert.equal(s.count(),1)
+  for(const kind of ["files","other"]){
+    local.sequence++
+    local.kind=kind
+    ui.ws.event("clipboard",{text:"must not overwrite"})
+    await s.tick()
+  }
+  assert.equal(s.writes().length,3)
+  s.copy("fresh")
+  await s.tick()
+  assert.deepEqual(s.sent(),[["textPublish",{id:1,text:"fresh"}]])
+  ui.unmount()
+})
+
+test("desktop text sync preserves remote priority without incoming grant and resumes on fresh local copy",async()=>{
+  const s=await syncedClipboard()
+  const {ui}=s
+  ui.fromRemote.value=false
+  await s.tick()
+  ui.beginCopy()
+  ui.ws.event("clipboard",{text:"B"})
+  s.paste()
+  await s.tick()
+  assert.equal(s.count(),1)
+  assert.deepEqual(s.writes(),[])
+  assert.deepEqual(s.reads(),[])
+  s.copy("new local")
+  await s.tick()
+  assert.deepEqual(s.sent(),[["textPublish",{id:1,text:"new local"}]])
+  ui.toRemote.value=false
+  s.copy("denied")
+  await s.tick()
+  assert.deepEqual(s.reads(),[2])
+  ui.unmount()
+})
+
+test("desktop text sync ignores background events and checks the focused clipboard on return",async()=>{
+  const s=await syncedClipboard()
+  const {ui,calls}=s
+  ui.doc.hasFocus=()=>false
+  ui.events.dispatchEvent(new Event("blur"))
+  const before=calls.length
+  s.copy("outside")
+  ui.ws.event("clipboard",{text:"background"})
+  await s.tick()
+  assert.equal(calls.length,before)
+  ui.doc.hasFocus=()=>true
+  ui.events.dispatchEvent(new Event("focus"))
+  await s.tick()
+  assert.deepEqual(s.sent(),[["textPublish",{id:1,text:"outside"}]])
+  ui.props.selected=false
+  s.copy("another session")
+  ui.ws.event("clipboard",{text:"hidden"})
+  ui.props.selected=true
+  await s.tick()
+  assert.deepEqual(s.reads(),[2])
+  assert.deepEqual(s.writes(),[])
+  ui.unmount()
+})
+
+test("desktop text sync retires delayed reads, stale snapshots and ACKs on control transfer",async()=>{
+  const s=await syncedClipboard()
+  const {ui:home,desktop}=s
+  const pending=Promise.withResolvers()
+  s.local.pending=pending.promise
+  s.copy("retired")
+  await s.tick()
+  assert.deepEqual(s.reads(),[2])
+  const seen=[]
+  let sequence=2
+  const guest=setup(true,true,true,true,{boundary:{async invoke(_,args){
+    seen.push(args)
+    return {kind:"text",sequence,...(args.action==="read"?{text:"guest"}:{})}
+  }}},{desktop,preferences:protocol.sharingDefaults()})
+  guest.rdp.capabilities=home.rdp.capabilities
+  home.move()
+  await guest.mounted()
+  await home.open.approve(home.port,guest.target)
+  guest.port.onmessage({data:home.messages[0]})
+  guest.ws.onopen()
+  guest.ws.event("ready",ready)
+  guest.ack()
+  guest.ws.event("localClipboardChanged",{})
+  pending.resolve({kind:"text",sequence:2,text:"retired"})
+  await s.tick()
+  assert.deepEqual(seen,[])
+  assert.equal(s.sent().some(([type])=>type==="textPublish"),false)
+  guest.ws.event("ownership",{...grant,textToRemote:true,textFromRemote:true},2)
+  guest.ws.event("capabilities",{textClipboard:true},2)
+  await s.tick()
+  assert.deepEqual(seen.map(a=>a.action),["snapshot"])
+  sequence++
+  guest.ws.event("localClipboardChanged",{},1)
+  guest.ws.event("localClipboardChanged",{text:"not a hint"},2)
+  await s.tick()
+  assert.equal(seen.length,1)
+  guest.ws.event("localClipboardChanged",{},2)
+  await s.tick()
+  assert.deepEqual(guest.ws.sent.filter(m=>m.type==="textPublish").map(m=>m.payload),[{id:65536,text:"guest"}])
+  assert.ok(seen.every(a=>a.generation===2 && a.controlToken==="new"))
+  let count=0
+  guest.deferPaste(()=>count++)
+  guest.ws.event("textPublished",{id:65536,ok:true},1)
+  await s.tick()
+  assert.equal(count,0)
+  guest.ws.event("textPublished",{id:65536,ok:true},2)
+  await s.tick()
+  assert.equal(count,1)
+  guest.unmount()
+  home.unmount()
+})
+
+test("desktop text sync protects a newer local sequence while a remote snapshot is pending",async()=>{
+  const s=await syncedClipboard()
+  const snapshot=Promise.withResolvers()
+  s.local.snapshot=snapshot.promise
+  s.ui.ws.event("clipboard",{text:"older"})
+  await s.tick()
+  delete s.local.snapshot
+  s.copy("newer")
+  await s.tick()
+  snapshot.resolve({kind:"text",sequence:1})
+  await s.tick()
+  assert.deepEqual(s.writes(),[])
+  assert.deepEqual(s.sent(),[["textPublish",{id:1,text:"newer"}]])
+  s.ui.unmount()
+})
+
+test("desktop text sync keeps files on their own offer path and requires both desktop capabilities",async()=>{
+  const s=await syncedClipboard()
+  Object.assign(s.local,{sequence:2,kind:"files"})
+  s.hint()
+  const enter=s.ui.pictureBoundary("enter")
+  s.paste()
+  await enter
+  await s.tick()
+  assert.equal(s.count(),1)
+  assert.deepEqual(s.files.map(c=>c.command),["rdp_file_clipboard_prepare","rdp_file_clipboard_commit"])
+  assert.deepEqual(s.sent(),[])
+  assert.deepEqual(s.reads(),[])
+  s.ui.unmount()
+  const manual=await boundaryHome(false,undefined,{sync:true})
+  manual.ui.ws.event("localClipboardChanged",{})
+  await s.tick()
+  assert.deepEqual(manual.calls,[])
+  manual.ui.unmount()
+  const partial=await syncedClipboard()
+  partial.ui.caps.value.clipboardBoundaryV1=false
+  const count=partial.calls.length
+  partial.copy("not authorized")
+  await partial.tick()
+  assert.equal(partial.calls.length,count)
+  assert.deepEqual(partial.sent(),[])
+  partial.ui.unmount()
+  for(const locale of [zh,en])assert.ok(locale.syncHint && locale.syncFailed)
+})
 
 test("legacy grants need consent, new local text crosses once, remote text waits for exit and own writes never loop",async()=>{
   const manual=await boundaryHome(false)

@@ -8,7 +8,7 @@ import { capabilityReason, frameSnapshot, isFrameMode, readFrameMode, saveFrameM
 import { isWeb } from "@/utils/platform"
 import { copyText, pasteText } from "@/utils/clipboard"
 import { desktopPreferences, saveDesktopPreference, sharingDefaults, readDisplay, saveDisplay } from "@/utils/rdp"
-import { clipboardBoundary } from "@/utils/rdpFileClipboard"
+import { clipboardActivity, clipboardBoundary, clipboardSequence, pendingClipboardFrame, type FileBinding } from "@/utils/rdpFileClipboard"
 import { validPaste, expectedHost, sameHost, sharingKeys, preferenceKey, readPreferences, savePreferences, type SharingPreferences, defaultProfile, validSize, rdpEnvelope, attachTicket, readEvent, sharingRequest, textGrant } from "@/utils/rdp"
 import { openRdpWindow, pairRdpWindow, rdpRendezvous } from "@/utils/newWindow"
 import type { Host, TerminalTab } from "@/types"
@@ -21,7 +21,7 @@ import { createDirectoryMapping, mappingPermission, mappingSupport, type Mapping
 import { initialChannels, mergeChannels, type ChannelState } from "@/utils/rdpChannels"
 import { createFileClipboard, fileDirections, fileSupport, fileOutbound, filePermission, fileGrant, type FileDirection, type FileClipboardState, type FileGrants } from "@/utils/rdpFileClipboard"
 
-const props = defineProps<{ hostId: number; active: boolean; visible: boolean; restored?: boolean; standalone?: boolean; obstructed?: boolean; temporaryLayout?: boolean; selected: boolean; toolTarget?: HTMLElement }>()
+const props = defineProps<{ hostId: number; active: boolean; visible: boolean; restored?: boolean; standalone?: boolean; obstructed?: boolean; temporaryLayout?: boolean; pinnedLayout?: boolean; selected: boolean; toolTarget?: HTMLElement }>()
 const emit = defineEmits<{ status: [status: NonNullable<TerminalTab["status"]>]; edit: [host: Host] }>()
 const { t } = useI18n()
 const root = ref<HTMLElement>()
@@ -65,6 +65,12 @@ const selectedDirections = computed(() => ({
 }))
 const selectedKeys = computed(() => sharingKeys.filter(k => selectedDirections.value[k]))
 const automaticKeys = computed(() => selectedKeys.value.filter(k => automatic.value[k]))
+const syncCapable = computed(() => boundarySupported.value && directional.value && caps.value?.textClipboardSyncV1 === true)
+const syncToRemote = computed(() => syncCapable.value && automaticKeys.value.includes("toRemote"))
+const syncFromRemote = computed(() => syncCapable.value && automaticKeys.value.includes("fromRemote"))
+const syncText = computed(() => syncToRemote.value || syncFromRemote.value)
+const pictureSharing = computed(() => boundarySupported.value && automaticKeys.value.some(key =>
+  !syncText.value || key === "fileToRemote" || key === "fileFromRemote"))
 const consentNeeded = ref(false)
 const automaticChoice = ref<boolean>()
 function saveAutomatic(enabled: boolean) {
@@ -79,7 +85,7 @@ function changeAutomatic(enabled: boolean) {
     boundarySupported.value && mappingActive() && !pairing.value && !updating.value && !revocation &&
     panel.value === "clipboard" && phase.value === "online" && !preview.value && !moved.value
   if (!valid()) return
-  if (enabled && !window.confirm(t("rdp.autoHint") + "\n" + selectedKeys.value.map(k => t("rdp." + k)).join("\n"))) return
+  if (enabled && !window.confirm(t(syncCapable.value ? "rdp.syncHint" : "rdp.autoHint") + "\n" + selectedKeys.value.map(k => t("rdp." + k)).join("\n"))) return
   if (valid()) saveAutomatic(enabled)
 }
 function sharingStorageChanged(event: StorageEvent) {
@@ -653,6 +659,10 @@ function nativeBinding() {
 }
 
 function attach(ticket: string) {
+  remoteSource = undefined
+  deactivateText()
+  resetTextSync()
+  calibrated.value = false
   clearFrameState()
   resetDisplay()
   stopBoundary(true)
@@ -802,6 +812,20 @@ function attach(ticket: string) {
         case "fileClipboardEnded":
           if (fileController()) fileClip.ended(p)
           break
+        case "localClipboardChanged":
+          if (Object.keys(p).length === 0 && syncText.value) void scanLocalText()
+          break
+        case "textFrameReady":
+          if (Object.keys(p).length === 1) textFrameReady(p.generation)
+          break
+        case "remoteTextOffer":
+          if (Object.keys(p).length === 1 && clipboardSequence(p.sequence))
+            receiveTextOffer(p.sequence)
+          break
+        case "textPublished":
+          if (syncToRemote.value && Object.keys(p).length === 2 && typeof p.ok === "boolean")
+            publishedText(p.id, p.ok)
+          break
         case "textPasteReady":
           if (Object.keys(p).length === 1) void commitPaste(p.id)
           break
@@ -811,9 +835,14 @@ function attach(ticket: string) {
             finishPaste(p.id, "unknown")
           break
         case "clipboard":
+          if (syncCapable.value) {
+            if (Object.keys(p).length === 1 && typeof p.text === "string" && validPaste(p.text))
+              receiveDesktopText(p.text)
+            break
+          }
           // CLIPRDR does not identify the operation, even for identical text.
           // A notification alone never writes the local clipboard.
-          if (!textBlocked.value && typeof p.text === "string" && !copySession?.current()) preferRemotePaste()
+          if (!syncToRemote.value && !textBlocked.value && typeof p.text === "string" && !copySession?.current()) preferRemotePaste()
           if (!textBlocked.value && fromRemote.value && typeof p.text === "string" &&
               !p.text.includes("\0") && new TextEncoder().encode(p.text).length <= 131072) {
             if (visit && !visit.leaving && Object.keys(p).length === 1 && boundaryAllowed("fromRemote") &&
@@ -837,7 +866,8 @@ function attach(ticket: string) {
             return promptPassword()
           if (live.value && /CLIPBOARD|UNICODE/.test(p.code)) {
             invalidateClip()
-            notice.value = t("rdp.manual")
+            if (syncText.value) resetTextSync(false)
+            notice.value = t(syncText.value ? "rdp.syncFailed" : "rdp.manual")
           } else if (live.value && /DRIVE|RESIZE|REDIRECTION/.test(p.code)) notice.value = describe(p.code)
           else fail(describe(p.code))
           break
@@ -906,11 +936,15 @@ function localSend(type: string, payload: object) {
 }
 function send(type: string, payload: object = {}) {
   if (revocation) return
+  if (syncToRemote.value && (type === "clipboard" || type === "textPaste")) return
+  if (type === "textPublish" && (!textSyncActive() || !boundaryAllowed("toRemote") ||
+      !publication?.id || publication.ready || !("id" in payload) || payload.id !== publication.id)) return
   if (type === "frameMode" && (!canPace.value || !mappingActive() || channel ||
       !("mode" in payload) || !isFrameMode(payload.mode) || Object.keys(payload).length !== 1)) return
   if (type === "audioVolume" && (!audioEnabled.value || !mappingActive() || channel ||
       !("volume" in payload) || !validVolume(payload.volume) || Object.keys(payload).length !== 1)) return
-  if (type === "resize" && (!resizeEnabled.value || freezeSize.value || document.fullscreenElement)) return
+  if (type === "resize" && (!resizeEnabled.value || freezeSize.value || props.temporaryLayout ||
+      !interactive.value || !mappingActive() || document.fullscreenElement)) return
   if (props.standalone && !direct.value) { channel?.postMessage({ type, payload }); return }
   if (socket?.readyState !== WebSocket.OPEN) return
   if (!control.value) {
@@ -920,7 +954,7 @@ function send(type: string, payload: object = {}) {
       previewAck = true
     } else if (!moved.value || type !== "reclaim") return
   } else {
-    if ((type === "clipboard" || type === "textPaste") && (!toRemote.value || textBlocked.value)) return
+    if ((type === "clipboard" || type === "textPaste" || type === "textPublish") && (!toRemote.value || textBlocked.value)) return
     if (type === "reclaim" || (type === "return" && (!direct.value || !props.standalone))) return
     if (!["ack","refresh","releaseAll","certificateDecision","return"].includes(type) && phase.value !== "online") return
   }
@@ -930,6 +964,7 @@ function send(type: string, payload: object = {}) {
   }
   socket.send(rdpEnvelope(sid, viewId, ++requestId, type, payload, generation))
   if (type === "resize" && "width" in payload && "height" in payload) {
+    calibrating = false
     cancelDisplayWrite()
     confirmedDisplay = false
     requestedDisplay = normalResize && normalDisplay() ? String(payload.width) + "x" + String(payload.height) : ""
@@ -958,7 +993,6 @@ function decision(accept: boolean, remember = false) {
 function onSynced(ok: boolean) {
   synced.value = ok
   if (live.value && !preview.value && !moved.value && (!channel || props.standalone)) phase.value = ok ? "online" : "waiting"
-  if (ok && root.value && document.activeElement === root.value) void nextTick(focusPicture)
   scheduleDisplay()
 }
 function applyTextGrant(payload: Record<string, unknown>) {
@@ -1333,14 +1367,19 @@ function settleFullscreen() {
 // Only the creating window owns the host's usual display preference.
 let viewportWidth = 0, viewportHeight = 0
 let stableWindow = "", requestedDisplay = ""
+const calibrated = ref(false)
+let calibrating = false
 let confirmedDisplay = false, normalResize = false, scaleChanged = false
 let lastDisplay: ReturnType<typeof readDisplay>
 let displayTimer: number | undefined, displayRevision = 0
-function normalDisplay() {
+function adjustableDisplay() {
   return !props.standalone && !props.temporaryLayout && !freezeSize.value && !document.fullscreenElement &&
     props.selected !== false && mappingActive() && !pairing.value && !moved.value && !preview.value &&
     !!control.value && !channel && !revocation && socket?.readyState === WebSocket.OPEN &&
     window.innerWidth >= 200 && window.innerHeight >= 200
+}
+function normalDisplay() {
+  return !props.pinnedLayout && adjustableDisplay()
 }
 function cancelDisplayWrite() {
   clearTimeout(displayTimer)
@@ -1348,6 +1387,9 @@ function cancelDisplayWrite() {
 }
 function resetDisplay() {
   cancelDisplayWrite()
+  // An overlay or focus change can cancel the screen's debounce before dispatch.
+  if (calibrating) calibrated.value = false
+  calibrating = false
   stableWindow = requestedDisplay = ""
   normalResize = false
   scaleChanged = false
@@ -1358,18 +1400,29 @@ function confirmDisplay(initial: boolean, width: number, height: number) {
   confirmedDisplay = normalDisplay() && (initial ? normalResize : requestedDisplay === width + "x" + height)
   if (confirmedDisplay) requestedDisplay = ""
 }
-function windowSize() { return window.innerWidth + "x" + window.innerHeight }
+function windowSize() { return window.innerWidth + "x" + window.innerHeight + "@" + window.devicePixelRatio }
 function scheduleDisplay() {
   cancelDisplayWrite()
-  if (!normalDisplay() || !synced.value || phase.value !== "online" || !validSize(viewportWidth, viewportHeight)) return
+  if (!adjustableDisplay() || !synced.value || phase.value !== "online" || !validSize(viewportWidth, viewportHeight)) return
   const revision = displayRevision, owner = control.value, version = generation, key = preferenceId
   const bounds = windowSize()
   // Wait beyond the screen's 300 ms resize debounce and any ensuing full-frame reset.
   displayTimer = window.setTimeout(() => {
     if (revision !== displayRevision || owner !== control.value || version !== generation || key !== preferenceId ||
-        !normalDisplay() || !synced.value || phase.value !== "online" || bounds !== windowSize()) return
+        !adjustableDisplay() || !synced.value || phase.value !== "online") return
+    if (bounds !== windowSize()) return scheduleDisplay()
     stableWindow = bounds
-    if (!key || loadedHost?.id !== props.hostId || requestedDisplay || hostStore.savingHost) return
+    if (!calibrated.value && caps.value?.dynamicResolution !== false && profile.value.dynamic_resolution &&
+        remote.value.dynamicResolution === "allowed" && !requestedDisplay) {
+      calibrated.value = true
+      calibrating = size.value.width !== viewportWidth || size.value.height !== viewportHeight
+      holdResize.value = false
+      normalResize = true
+      // Use the settled content box. Only native layout converts CSS pixels to device pixels.
+      screen.value?.calibrate?.(viewportWidth, viewportHeight)
+      if (lastDisplay && calibrating) return
+    }
+    if (!normalDisplay() || !key || loadedHost?.id !== props.hostId || requestedDisplay || hostStore.savingHost) return
     const currentHost = hostStore.findHost(props.hostId)
     if (currentHost && (!sameHost(loadedHost, currentHost) ||
         JSON.stringify(loadedHost.rdp_profile) !== JSON.stringify(currentHost.rdp_profile))) return
@@ -1391,14 +1444,17 @@ function viewportChanged(width: number, height: number) {
 }
 function windowResized() {
   if (restoring.value) settleFullscreen()
-  if (!normalDisplay()) { resetDisplay(); return }
+  if (!adjustableDisplay()) { resetDisplay(); return }
   if (stableWindow && stableWindow !== windowSize() && synced.value && phase.value === "online") {
     normalResize = true
+    calibrated.value = true
+    calibrating = false
     holdResize.value = false
   }
   scheduleDisplay()
 }
-watch([() => props.temporaryLayout, () => props.selected, () => props.active, () => props.visible,
+watch(() => remote.value.dynamicResolution, scheduleDisplay, { flush: "sync" })
+watch([() => props.temporaryLayout, () => props.pinnedLayout, () => props.selected, () => props.active, () => props.visible,
   () => props.obstructed, () => props.hostId, full, panel, freezeSize, fileFocused, pathVisible, control, pairing, moved, preview],
   () => {
     resetDisplay()
@@ -1473,6 +1529,18 @@ watch(() => panel.value === "display" && live.value && props.visible && props.ac
   cleanup(() => clearInterval(timer))
 })
 let hideTimer = 0
+function canRestorePictureFocus() {
+  return !!control.value && synced.value && interactive.value && mappingActive() &&
+    !panel.value && !copyOffer.value && !pairing.value && !preview.value && !moved.value && !revocation
+}
+watch(canRestorePictureFocus, ready => {
+  if (!ready || !root.value || !canRestorePictureFocus()) return
+  const active = document.activeElement
+  // Leave editors and focused controls alone. RdpScreen also checks live modal masks.
+  if (active && active !== document.body && active !== document.documentElement && active !== root.value &&
+      !active.matches?.(".tab-item") && active.getClientRects?.().length !== 0) return
+  focusPicture()
+}, { flush: "post" })
 function focusPicture() {
   const view = root.value
   if (!view || disposed || panel.value || pairing.value || moved.value || preview.value || !mappingActive() ||
@@ -1578,13 +1646,359 @@ function toggle(name: string) {
 let clipRevision = 0
 const manualPaste = ref(false)
 function remotePasteActive() {
-  return manualPaste.value || fileState.value.stage === "offered" ||
-    (boundarySupported.value && (automatic.value.toRemote || automatic.value.fileToRemote))
+  return syncToRemote.value || manualPaste.value || fileState.value.stage === "offered" ||
+    (boundarySupported.value && !syncCapable.value && (automatic.value.toRemote || automatic.value.fileToRemote))
 }
 let offerSerial = 0
 let copySession: { current: () => boolean } | undefined
 let copyTimer = 0
 let pasteId = 0
+function nextTextId() {
+  const id = Math.max(pasteId, (generation - 1) * 65535) + 1
+  if (id > generation * 65535 || id > 0xffffffff) return
+  pasteId = id
+  return id
+}
+
+// Keep only provenance and receipts, never a clipboard body. A new owner
+// observes its own baseline before it can publish anything automatically.
+type SyncGesture = { resume: () => void; valid: () => boolean; sequence?: number }
+type Publication = { sequence: number; id?: number; ready: boolean; timer?: number }
+let syncSequence: number | undefined
+let syncRemote = false
+// Survives pane selection for this controller only. Never use this hint
+// as authorization or as the sequence for a manual write.
+let remoteSource: number | undefined
+let offerSequence: number | undefined
+let staleOffer = false
+let inboundRevision = 0
+const textBinding = shallowRef<FileBinding>()
+let activating: FileBinding | undefined
+let earlyOffer: number | undefined
+let earlyBody: string | undefined
+function foregroundText() {
+  return syncCapable.value && !!control.value && control.value.sid === sid &&
+    (shortcutAllowed(true) || shortcutAllowed(false, !!textBinding.value)) &&
+    (!props.standalone || pairedDesktopId === viewId)
+}
+function activeReceiver() {
+  const binding = textBinding.value
+  return !!binding && binding.generation === generation && binding.viewId === viewId &&
+    binding.controlToken === control.value?.controlToken && foregroundText() && shortcutAllowed(false)
+}
+function clearInbound() {
+  inboundRevision++
+  inbound.value = ""
+  copyOffer.value = undefined
+  writingCopy.value = undefined
+}
+function deactivateText() {
+  const binding = activating
+  if (!binding) return
+  activating = undefined
+  earlyOffer = undefined
+  earlyBody = undefined
+  offerSequence = undefined
+  staleOffer = false
+  manualPaste.value = false
+  syncGesture = undefined
+  textBinding.value = undefined
+  clearInbound()
+  invalidateClip()
+  void clipboardActivity(binding, "deactivate", () => true)
+}
+let menuSequence: number | undefined
+let syncEpoch = 0, scanRevision = 0
+let remoteWrites = Promise.resolve()
+let publication: Publication | undefined
+let syncGesture: SyncGesture | undefined
+type FrameWait = { binding: FileBinding; ready: boolean; pending: boolean; timer?: number }
+let frameWait: FrameWait | undefined
+function clearFrameWait() {
+  clearTimeout(frameWait?.timer)
+  frameWait = undefined
+}
+function textFrameReady(version: unknown) {
+  const wait = frameWait
+  if (!wait || wait.binding !== textBinding.value || version !== wait.binding.generation ||
+      version !== generation || !foregroundText() || !textSyncActive()) return
+  wait.ready = true
+  if (!wait.pending) return
+  clearFrameWait()
+  if (syncGesture && (!boundaryAllowed("toRemote") || !syncGesture.valid() || !screen.value?.pasteFocused())) {
+    syncGesture = undefined
+    return
+  }
+  void scanLocalText(true)
+}
+function stopPublication() {
+  clearTimeout(publication?.timer)
+  publication = undefined
+}
+function resetTextSync(clear = true) {
+  clearFrameWait()
+  syncEpoch++
+  scanRevision++
+  remoteWrites = Promise.resolve()
+  stopPublication()
+  syncGesture = undefined
+  if (clear) {
+    syncSequence = undefined
+    offerSequence = undefined
+    staleOffer = false
+    menuSequence = undefined
+    syncRemote = false
+  }
+}
+function textSyncActive() {
+  return !!textBinding.value && syncText.value && boundaryActive() &&
+    (boundaryAllowed("toRemote") || boundaryAllowed("fromRemote"))
+}
+function syncContext() {
+  const owner = control.value, version = generation, ws = socket, epoch = syncEpoch
+  if (!owner || !textSyncActive()) return
+  return {
+    binding: { ...owner, viewId, generation: version },
+    current: () => epoch === syncEpoch && owner === control.value && version === generation &&
+      socket === ws && textSyncActive(),
+  }
+}
+function failPublication(job: Publication) {
+  if (publication !== job) return
+  stopPublication()
+  syncGesture = undefined
+  if (textSyncActive()) notice.value = t("rdp.syncFailed")
+}
+function publishedText(id: unknown, ok: boolean) {
+  const job = publication
+  if (!job || !job.id || job.id !== id || job.ready || !textSyncActive() || !boundaryAllowed("toRemote")) return
+  if (!ok) return failPublication(job)
+  clearTimeout(job.timer)
+  job.ready = true
+  // The format ACK covers only this sequence. Recheck before injecting V.
+  if (syncGesture) void scanLocalText()
+}
+function syncPaste(resume: () => void, valid: () => boolean) {
+  if (!textBinding.value) {
+    if (activating && foregroundText()) syncGesture = { resume, valid }
+    return true
+  }
+  if (!textSyncActive() || !boundaryAllowed("toRemote")) {
+    if (syncRemote || !automaticKeys.value.includes("fileToRemote") ||
+        (!visit?.entering && outboundSource?.kind !== "files")) return false
+    return deferBoundaryPaste(resume, valid)
+  }
+  syncGesture = { resume, valid }
+  if (!frameWait?.ready) void scanLocalText()
+  return true
+}
+async function scanLocalText(resumed = false) {
+  const context = syncContext()
+  if (!context || !textBinding.value || frameWait?.pending || frameWait?.ready) return
+  clearFrameWait()
+  const wait: FrameWait = { binding: textBinding.value, ready: false, pending: false }
+  frameWait = wait
+  const revision = ++scanRevision
+  const current = () => revision === scanRevision && context.current()
+  wait.timer = window.setTimeout(() => {
+    if (frameWait !== wait) return
+    clearFrameWait()
+    syncGesture = undefined
+    if (current()) notice.value = t("rdp.syncFailed")
+    scanRevision++
+  }, 5000)
+  try {
+    const { sequence, kind } = await clipboardBoundary(context.binding, { action: "snapshot" }, current)
+    if (!current()) return
+    clearFrameWait()
+    // The activation reply and source replay travel on different transports.
+    if (remoteSource !== sequence) remoteSource = undefined
+    const changed = syncSequence !== undefined && syncSequence !== sequence
+    if (changed) {
+      if (offerSequence !== undefined && sequence !== offerSequence && kind !== "own") {
+        staleOffer = true
+        clearInbound()
+      }
+      stopPublication()
+      menuSequence = undefined
+      syncRemote = kind === "own"
+      if (syncGesture?.sequence !== undefined) syncGesture = undefined
+    }
+    syncSequence = sequence
+    if (remoteSource === sequence && kind === "text" && shortcutAllowed(false)) syncRemote = true
+    if (syncGesture && (!syncGesture.valid() || !screen.value?.pasteFocused())) syncGesture = undefined
+    const gesture = syncGesture
+    if (gesture?.sequence !== undefined && (kind !== "text" || !boundaryAllowed("toRemote"))) {
+      syncGesture = undefined
+      stopPublication()
+      return
+    }
+    if (gesture) gesture.sequence = sequence
+    if (syncRemote || menuSequence === sequence || kind !== "text" || !boundaryAllowed("toRemote")) {
+      syncGesture = undefined
+      if (!gesture) return
+      if (!syncRemote && kind === "files" && automaticKeys.value.includes("fileToRemote")) {
+        if (visit?.remote?.kind === "files") return gesture.resume()
+        if (visit?.entering || (outboundSource?.kind === "files" && outboundSource.sequence === sequence))
+          deferBoundaryPaste(gesture.resume, gesture.valid)
+        else notice.value = t("rdp.filePasteFailed")
+        return
+      }
+      gesture.resume()
+      return
+    }
+    if (!gesture && !changed) return
+    if (publication?.sequence === sequence) {
+      if (gesture && publication.ready) {
+        syncGesture = undefined
+        gesture.resume()
+      }
+      return
+    }
+    const job: Publication = { sequence, ready: false }
+    publication = job
+    const allowed = () => context.current() && publication === job && !syncRemote &&
+      syncSequence === sequence && boundaryAllowed("toRemote")
+    try {
+      const { text } = await clipboardBoundary(context.binding, { action: "read", sequence }, allowed)
+      if (!text || !validPaste(text) || !allowed()) return failPublication(job)
+      const latest = await clipboardBoundary(context.binding, { action: "snapshot" }, allowed)
+      if (!allowed() || latest.kind !== "text" || latest.sequence !== sequence) return failPublication(job)
+      job.id = nextTextId()
+      if (!job.id || !send("textPublish", { id: job.id, text })) return failPublication(job)
+      // Transport deadline only. It never switches the selected source or injects V.
+      job.timer = window.setTimeout(() => failPublication(job), 5000)
+    } catch { failPublication(job) }
+  } catch (error) {
+    if (current()) {
+      if (error === pendingClipboardFrame && frameWait === wait && !resumed) {
+        wait.pending = true
+        if (wait.ready) return textFrameReady(wait.binding.generation)
+        return
+      }
+      clearFrameWait()
+      syncGesture = undefined
+      notice.value = t("rdp.syncFailed")
+    }
+  }
+}
+function preferSyncedRemote() {
+  resetTextSync(false)
+  syncRemote = true
+}
+function receiveTextOffer(sequence: number) {
+  if (!activeReceiver()) {
+    if (activating && foregroundText() && shortcutAllowed(false)) {
+      earlyOffer = sequence
+      earlyBody = undefined
+    }
+    return
+  }
+  // Windows sequence numbers wrap at 32 bits. A delayed older offer cannot
+  // retire a newer publication or restore a stale manual confirmation.
+  if (syncSequence !== undefined && ((sequence - syncSequence) >>> 0) >= 0x80000000) {
+    if (!offerSequence) staleOffer = true
+    return
+  }
+  clearInbound()
+  remoteSource = sequence
+  offerSequence = sequence
+  staleOffer = false
+  if (!syncToRemote.value) {
+    cancelPaste()
+    manualPaste.value = true
+  }
+  const gesture = syncGesture
+  // Source replay precedes frame readiness. Keep the outstanding snapshot
+  // and its early notification together until the renderer is interactive.
+  if (frameWait?.pending && !publication) {
+    syncRemote = true
+    syncSequence = sequence
+    return
+  }
+  preferSyncedRemote()
+  syncSequence = sequence
+  if (gesture && syncToRemote.value) syncPaste(gesture.resume, gesture.valid)
+}
+function receiveDesktopText(text: string) {
+  if (!activeReceiver()) {
+    // An offer and its body can beat the command reply on the other transport.
+    if (activating && earlyOffer !== undefined && foregroundText() && shortcutAllowed(false)) earlyBody = text
+    return
+  }
+  if (staleOffer) return
+  if (syncText.value) receiveSyncedText(text)
+  if (syncFromRemote.value) return
+  if (!syncToRemote.value && !copySession?.current()) preferRemotePaste()
+  inboundRevision++
+  inbound.value = text
+  if (copySession?.current()) offerCopy(text)
+}
+function receiveSyncedText(text: string) {
+  if (!textSyncActive()) return
+  if (!syncRemote) preferSyncedRemote()
+  const context = syncContext()
+  if (!context || !boundaryAllowed("fromRemote")) return
+  const before = syncSequence
+  const allowed = () => context.current() && syncRemote && boundaryAllowed("fromRemote")
+  // Serialize writes so two identical copy events each get their own sequence.
+  remoteWrites = remoteWrites.then(async () => {
+    if (!allowed()) return
+    const { sequence, kind } = await clipboardBoundary(context.binding, { action: "snapshot" }, allowed)
+    // "other" includes an empty clipboard. Native write checks emptiness
+    // under the clipboard lock and refuses images and other non-text data.
+    if (!allowed() || kind === "files" ||
+        (kind === "own" && fileState.value.stage === "clipboardReady")) return
+    if (before !== undefined && sequence !== before && kind !== "own") {
+      void scanLocalText()
+      return
+    }
+    const result = await clipboardBoundary(context.binding, { action: "write", sequence, text }, allowed)
+    if (allowed()) {
+      syncSequence = result.sequence
+      offerSequence = undefined
+    }
+  }).catch(() => {
+    if (allowed()) notice.value = t("rdp.syncFailed")
+  })
+}
+watch([() => control.value, () => props.hostId, pairing, moved, preview, updating, toRemote, fromRemote,
+  syncCapable, textBlocked, automatic], () => { remoteSource = undefined }, { flush: "sync" })
+// A shallow ref in a multi-source watch forces callbacks even when the
+// foreground predicate stays true during a confirmation redraw.
+watch([foregroundText, () => control.value, () => props.hostId], ([active, owner]) => {
+  deactivateText()
+  if (!active || !owner) return
+  const binding = { ...owner, viewId, generation }
+  activating = binding
+  const current = () => activating === binding && owner === control.value && generation === binding.generation &&
+    viewId === binding.viewId && foregroundText()
+  void clipboardActivity(binding, "activate", current).then(ok => {
+    if (!current()) return
+    if (ok) {
+      textBinding.value = binding
+      if (earlyOffer !== undefined) {
+        receiveTextOffer(earlyOffer)
+        if (earlyBody !== undefined) receiveDesktopText(earlyBody)
+      }
+    } else {
+      activating = undefined
+      syncGesture = undefined
+      notice.value = t("rdp.syncFailed")
+    }
+    earlyOffer = undefined
+    earlyBody = undefined
+  })
+}, { flush: "sync" })
+watch([textSyncActive, () => control.value, () => props.hostId, () => props.active, () => props.selected, () => props.visible,
+  pairing, moved, preview, automatic, toRemote, fromRemote, syncText], ([active, ...scope], [, ...previous]) => {
+  // Focus alone retains the sequence so a copy made outside the window is detected.
+  const clear = scope.some((value, i) => value !== previous[i])
+  const waiting = active && !clear ? syncGesture : undefined
+  resetTextSync(clear)
+  if (waiting) syncGesture = waiting
+  if (active) void scanLocalText()
+}, { flush: "sync" })
 interface BoundaryPaste {
   current: () => boolean
   verify: () => Promise<boolean>
@@ -1600,6 +2014,22 @@ function invalidateClip() {
   copyOffer.value = undefined
   clearTimeout(copyTimer)
 }
+watch([syncToRemote, syncFromRemote], ([to, from], [oldTo, oldFrom]) => {
+  stopBoundary(true)
+  invalidateClip()
+  if (to !== oldTo) {
+    manualPaste.value = false
+    outbound.value = ""
+  }
+  if (from !== oldFrom) inbound.value = ""
+}, { flush: "sync" })
+watch(fromRemote, granted => {
+  if (!granted && syncCapable.value) {
+    clearInbound()
+    earlyOffer = offerSequence = undefined
+    earlyBody = undefined
+  }
+}, { flush: "sync" })
 function cancelPaste(notify = true) {
   const pending = pendingPaste
   if (!pending) return
@@ -1663,6 +2093,10 @@ let outboundSource: OutboundSource | undefined
 let lastOutbound: string | undefined
 let boundaryRevision = 0
 function deferPaste(resume: () => void, valid = () => true) {
+  if (syncToRemote.value) return syncPaste(resume, valid)
+  return deferBoundaryPaste(resume, valid)
+}
+function deferBoundaryPaste(resume: () => void, valid = () => true) {
   const session = visit
   if (session?.remote) return false
   if (pendingPaste?.boundary) return true
@@ -1778,7 +2212,7 @@ function stopBoundary(reset = false) {
   }
 }
 async function pictureBoundary(action: "baseline" | "enter" | "leave" | "cancel") {
-  if (action === "cancel" || !boundaryActive()) return stopBoundary()
+  if (action === "cancel" || !pictureSharing.value || !boundaryActive()) return stopBoundary()
   if (action === "baseline" && (baseline !== undefined || visit)) return
   if (action === "enter" && visit && !visit.leaving) return
   if (action === "leave" && (!visit || visit.leaving)) return
@@ -1844,6 +2278,10 @@ async function pictureBoundary(action: "baseline" | "enter" | "leave" | "cancel"
       outboundSource = undefined
     }
     if (action === "baseline" || session.remote) return
+    if (syncText.value && kind !== "files") {
+      pasteReady = !boundaryAllowed("toRemote")
+      return
+    }
     const changed = !!previous && previous !== sequence
     if (kind === "text" && changed && automaticKeys.value.includes("toRemote"))
       outboundSource = { kind: "text", sequence, remotePreferred: session.explicitCopy }
@@ -1944,12 +2382,15 @@ async function pictureBoundary(action: "baseline" | "enter" | "leave" | "cancel"
 }
 watch([control, automatic, () => props.hostId, () => props.active, () => props.visible, pairing, moved, preview],
   () => stopBoundary(true), { flush: "sync" })
-watch(() => boundaryActive() && automaticKeys.value.some(boundaryAllowed), active => {
+watch(() => pictureSharing.value && boundaryActive() && automaticKeys.value.some(boundaryAllowed), active => {
   if (active) void pictureBoundary("baseline")
   else stopBoundary()
 }, { flush: "sync" })
 function remoteMenu() {
-  preferRemotePaste()
+  if (!syncToRemote.value) preferRemotePaste()
+  // A menu may copy without a return grant. Never substitute preconnection
+  // text for that selection. File offers still require their own receipt.
+  else if (textSyncActive() && !shortcutAllowed(false) && !publication) menuSequence = syncSequence
   if (visit && !visit.leaving) {
     visit.explicitCopy = false
     visit.copyUntil = performance.now() + 10000
@@ -2029,9 +2470,8 @@ function requestPaste(text: string, boundary?: BoundaryPaste, expires = performa
   if (!validPaste(text)) return manualFallback("rdp.tooLarge")
   // Independent windows share the control generation, not JS state. Reserve
   // a disjoint increasing range for each owner, never wrap a u32.
-  const id = Math.max(pasteId, (generation - 1) * 65535) + 1
-  if (id > generation * 65535 || id > 0xffffffff) return manualFallback()
-  pasteId = id
+  const id = nextTextId()
+  if (!id) return manualFallback()
   pendingPaste = { id, owner: control.value, ws: socket, version: generation,
     committed: false, expires, boundary,
     timer: window.setTimeout(() => finishPaste(id, false, true), boundary ? Math.max(0, expires - performance.now()) : 5000) }
@@ -2039,6 +2479,19 @@ function requestPaste(text: string, boundary?: BoundaryPaste, expires = performa
 }
 function offerCopy(text: string) {
   copyOffer.value = text ? { text, serial: ++offerSerial } : undefined
+}
+async function writeManualText(text: string, current: () => boolean) {
+  if (!syncCapable.value) return copyText(text, current)
+  const binding = textBinding.value, revision = inboundRevision
+  const allowed = () => current() && revision === inboundRevision && textBinding.value === binding &&
+    activeReceiver() && !syncFromRemote.value && !staleOffer && inbound.value === text
+  if (!binding || !allowed() || !validPaste(text)) return
+  const sequence = offerSequence ?? (await clipboardBoundary(binding, { action: "snapshot" }, allowed)).sequence
+  const result = await clipboardBoundary(binding, { action: "manualWrite", sequence, text }, allowed)
+  if (!allowed()) return
+  offerSequence = undefined
+  syncSequence = result.sequence
+  syncRemote = true
 }
 function preferRemotePaste() {
   invalidateClip()
@@ -2056,6 +2509,10 @@ function endRemoteCopy() {
 }
 function beginCopy() {
   remoteMenu()
+  if (syncToRemote.value && textSyncActive()) {
+    invalidateClip()
+    preferSyncedRemote()
+  }
   // The notification window expires, the user's source choice does not.
   // Replace the object to retire reads even if their replies arrive after a switch back.
   if (outboundSource?.kind === "text")
@@ -2065,7 +2522,7 @@ function beginCopy() {
     visit.explicitCopy = true
     visit.remote = undefined
   }
-  if (boundaryAllowed("fromRemote")) return
+  if (syncFromRemote.value || boundaryAllowed("fromRemote")) return
   if (!shortcutAllowed(false)) return
   // There is no provenance token on a CLIPRDR announcement. Even an
   // identical repeat may produce no event. Offer the last remote value,
@@ -2086,7 +2543,7 @@ async function confirmCopy(serial: number) {
   writingCopy.value = serial
   copySession = undefined
   const current = () => session.current() && inbound.value === offer.text && offerSerial === serial
-  try { await copyText(offer.text, current) }
+  try { await writeManualText(offer.text, current) }
   catch { if (current()) manualFallback() }
   finally {
     if (writingCopy.value === serial) {
@@ -2114,7 +2571,7 @@ async function clip(read: boolean) {
       if (current()) outbound.value = text
     } else {
       const text = inbound.value
-      await copyText(text, () => current() && inbound.value === text)
+      await writeManualText(text, () => current() && inbound.value === text)
     }
   } catch {
     if (current()) notice.value = t("rdp.manual")
@@ -2563,6 +3020,8 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => {
   disposed = true
+  deactivateText()
+  resetTextSync()
   clearFrameState()
   resetDisplay()
   invalidateClip()
@@ -2624,13 +3083,14 @@ defineExpose({ canResume, reopen, reconnect, disconnect, canClose, move })
     <RdpScreen
       v-show="live && (!moved || preview)" ref="screen" :active="interactive" :visible="showing"
       :obstructed="!!obstructed" :relay="legacyRelay" :link="link" :native-paused="pairing || moved"
-      :congested="congested" :original="original" :dynamic="resizeEnabled" :freeze-size="freezeSize"
+      :congested="congested" :original="original" :dynamic="resizeEnabled && (!!standalone || calibrated)"
+      :freeze-size="freezeSize || !!temporaryLayout || !fileFocused || !active || !selected || !!obstructed"
       :transient-overlay="transientOverlay" :confirming-copy="!!copyOffer"
       :floating-tools="floatingTools" :overlay-panel="!isWeb && caps?.nativeOverlayV1 === true ? panelBody : undefined"
       @viewport-size="viewportChanged" @picture-drag="pictureDrag"
       :paste-text="toRemote && !textBlocked" :remote-paste="remotePasteActive" :defer-paste="deferPaste"
       @copying="beginCopy" @remote-menu="remoteMenu" @paste="pasteGesture" @cancel-clipboard="cancelScreenClipboard"
-      :boundary-enabled="boundarySupported && automaticKeys.length > 0" @boundary="pictureBoundary"
+      :boundary-enabled="pictureSharing" @boundary="pictureBoundary"
       @send="localSend" @synced="onSynced" @failed="fail(t($event === 'detach' ? 'rdp.detachFailed' : 'rdp.noCanvas'))" />
     <div v-if="(moved && !preview) || !live" class="center">
       <div class="card">
@@ -2664,7 +3124,7 @@ defineExpose({ canResume, reopen, reconnect, disconnect, canClose, move })
                   @change="automaticChoice = ($event.target as HTMLInputElement).checked">
                 {{ t("rdp.autoShare") }}
               </label>
-              <p>{{ t("rdp.autoHint") }}</p>
+              <p>{{ t(syncCapable ? "rdp.syncHint" : "rdp.autoHint") }}</p>
               <small v-if="automaticChoice === undefined && automaticKeys.length">{{ automaticKeys.map(k => t("rdp." + k)).join(" · ") }}</small>
             </template>
             <fieldset v-if="mappingCaps.readOnly && !standalone">
@@ -2824,17 +3284,17 @@ defineExpose({ canResume, reopen, reconnect, disconnect, canClose, move })
       <div v-if="panel === 'clipboard'">
         <template v-if="boundarySupported && preferenceId && selectedKeys.length">
           <strong>{{ t("rdp.autoShare") }}</strong>
-          <p>{{ t("rdp.autoHint") }}</p>
+          <p>{{ t(syncCapable ? "rdp.syncHint" : "rdp.autoHint") }}</p>
           <p v-if="automaticKeys.length">{{ automaticKeys.map(k => t("rdp." + k)).join(" · ") }}</p>
           <button v-if="automaticKeys.length < selectedKeys.length" @click="changeAutomatic(true)">{{ t("rdp.autoEnable") }}</button>
           <button v-if="automaticKeys.length" @click="changeAutomatic(false)">{{ t("rdp.autoDisable") }}</button>
         </template>
-        <p v-if="directional && !automaticKeys.length">{{ t("rdp.shortcutHint") }}</p>
-        <p v-if="!automaticKeys.length">{{ t(hasFileClip ? "rdp.manualText" : "rdp.unsupportedClip") }}</p>
+        <p v-if="directional && ((toRemote && !automaticKeys.includes('toRemote')) || (fromRemote && !automaticKeys.includes('fromRemote')))">{{ t("rdp.shortcutHint") }}</p>
+        <p v-if="!automaticKeys.includes('toRemote') && !automaticKeys.includes('fromRemote')">{{ t(hasFileClip ? "rdp.manualText" : "rdp.unsupportedClip") }}</p>
         <p>{{ t(directional ? "rdp.directional" : "rdp.aggregate") }}</p>
         <p v-if="!toRemote && !fromRemote">{{ t(standalone ? "rdp.clipHome" : "rdp.reconnectShare") }}</p>
         <p v-else role="status" :data-text="remote.textClipboard">{{ sharingState(remote.textClipboard) }}</p>
-        <template v-if="toRemote && !textBlocked">
+        <template v-if="toRemote && !textBlocked && !syncToRemote">
           <button v-if="control && directional" :disabled="!canAct" @click="pasteLocal">{{ t("rdp.pasteLocal") }}</button>
           <label>{{ t("rdp.toRemote") }}<textarea v-model="outbound" maxlength="131072"
             @compositionstart="invalidateClip" @input="invalidateClip" /></label>
@@ -2842,7 +3302,7 @@ defineExpose({ canResume, reopen, reconnect, disconnect, canClose, move })
           <button v-if="manualPaste && directional" @click="endRemoteCopy">{{ t("rdp.endRemoteCopy") }}</button>
           <button :disabled="!synced || !outbound" @click="sendText">{{ t("rdp.send") }}</button>
         </template>
-        <template v-if="fromRemote && !textBlocked">
+        <template v-if="fromRemote && !textBlocked && !syncFromRemote">
           <label>{{ t("rdp.fromRemote") }}<textarea readonly :value="inbound" /></label>
           <button :disabled="!inbound" @click="clip(false)">{{ t("rdp.copy") }}</button>
         </template>

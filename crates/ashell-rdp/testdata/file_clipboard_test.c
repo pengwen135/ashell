@@ -137,6 +137,10 @@ int main(void)
     assert(c.ServerFormatListResponse(&c, &reply) == CHANNEL_RC_OK);
     assert(!s.paste_status && !s.files.acks);
     ash_files_announced(&s, FALSE, CHANNEL_RC_OK);
+    s.paste_status = 3; /* replacement not announced yet */
+    assert(c.ServerFormatListResponse(&c, &reply) == CHANNEL_RC_OK);
+    assert(s.paste_status == 3 && !s.files.acks);
+    ash_files_announced(&s, FALSE, CHANNEL_RC_OK);
     s.paste_status = 1;
     reply.common.msgFlags = CB_RESPONSE_FAIL;
     assert(c.ServerFormatListResponse(&c, &reply) == CHANNEL_RC_OK);

@@ -2,7 +2,7 @@ package main
 
 /*
 #cgo pkg-config: freerdp-client3 freerdp3 winpr3
-#cgo windows LDFLAGS: -lwinmm
+#cgo windows LDFLAGS: -lwinmm -luser32
 #include "bridge.h"
 #include <winpr/path.h>
 */
@@ -52,7 +52,10 @@ func (d device) clipboard(data []byte) bool {
 	return C.ash_clipboard(d.p, (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(data))), C.size_t(len(data))) != 0
 }
 func (d device) resetText() { C.ash_reset_text(d.p) }
-func (d device) pasteBegin(data []byte) bool {
+func (d device) pasteBegin(data []byte, publish bool) bool {
+	if publish {
+		return C.ash_publish_begin(d.p, (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(data))), C.size_t(len(data))) != 0
+	}
 	return C.ash_paste_begin(d.p, (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(data))), C.size_t(len(data))) != 0
 }
 func (d device) pasteStatus(action int) int { return int(C.ash_paste_status(d.p, C.int(action))) }
@@ -143,9 +146,19 @@ func goFileRevision(token C.uintptr_t, revision C.uint32_t) {
 	}
 }
 
+//export goLocalCopy
+func goLocalCopy(token C.uintptr_t) {
+	callback(token).clearClipboardInbox()
+}
+
+//export goClipboardOffer
+func goClipboardOffer(token C.uintptr_t, generation C.uint64_t, sequence C.uint32_t) {
+	callback(token).observeRemote(&remoteOffer{uint64(generation), uint32(sequence)})
+}
+
 //export goClipboard
-func goClipboard(token C.uintptr_t, data *C.uint8_t, n C.uint32_t) {
-	callback(token).queueClipboard(unsafe.Slice((*byte)(unsafe.Pointer(data)), int(n)))
+func goClipboard(token C.uintptr_t, generation C.uint64_t, data *C.uint8_t, n C.uint32_t) {
+	callback(token).queueRemote(uint64(generation), unsafe.Slice((*byte)(unsafe.Pointer(data)), int(n)))
 }
 
 const reconnectWithoutAVC = "RDP_AVC_RECOVERY_FAILED"
@@ -337,6 +350,11 @@ func runNative(s *session, c *connect) string {
 	if !dev.configure(c, disableAVC) {
 		return "RDP_CONFIGURATION_FAILED"
 	}
+	stamped := runtime.GOOS == "windows" && os.Getenv("ASHELL_RDP_CLIPBOARD_STAMP") == "1"
+	if stamped && s.textFromRemote {
+		s.clipSequence = func() uint32 { return uint32(C.ash_clip_sequence()) }
+		C.ash_track_text(dev.p)
+	}
 	if runtime.GOOS == "windows" && os.Getenv("ASHELL_RDP_AUDIO") == "1" {
 		raw, extended := os.LookupEnv("ASHELL_RDP_VOLUME")
 		s.audio = &audioPlayback{volume: initialVolume(raw), legacy: !extended}
@@ -394,6 +412,9 @@ func runNative(s *session, c *connect) string {
 	}
 	if s.textToRemote || s.textFromRemote {
 		ready["textPasteV1"] = "ashell-cliprdr-paste-v1"
+		if stamped {
+			ready["textClipboardSyncV1"] = "ashell-cliprdr-sync-v1-stamped"
+		}
 	}
 	s.setWake(func() { C.ash_wake(dev.p) })
 	defer s.setWake(nil)

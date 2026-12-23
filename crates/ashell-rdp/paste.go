@@ -1,19 +1,22 @@
 package main
 
-import "time"
+import (
+	"sync/atomic"
+	"time"
+)
 
 // The SDK thread polls the mailbox. Channel callbacks never wait for the
 // parent or call the input API. No clipboard contents survive in this state.
 type pasteDevice interface {
 	input
-	pasteBegin([]byte) bool
+	pasteBegin([]byte, bool) bool
 	pasteStatus(action int) int
 }
 type pasteState struct {
 	last, id, fence uint64
 	epoch           uint32
 	deadline        time.Time
-	ready           bool
+	ready, publish  bool
 }
 
 func (c command) cancelsPaste() bool {
@@ -28,8 +31,31 @@ func (c command) cancelsPaste() bool {
 	return false
 }
 
-func (s *session) pasteResult(id uint64, ok bool) bool {
-	return s.emit("textPasteResult", payload{"id": id, "ok": ok})
+// A click opening the paste menu and ordinary typing do not cancel a copy.
+func (c command) cancelsTransfer(publish bool) bool {
+	return c.cancelsPaste() && (!publish || (c.Type != "key" && c.Type != "mouse" && c.Type != "text"))
+}
+
+func (s *session) transferFence(publish bool) *atomic.Uint64 {
+	if publish {
+		return &s.publishFence
+	}
+	return &s.pasteFence
+}
+
+func (s *session) pasteResult(id uint64, ok, publish bool) bool {
+	kind := "textPasteResult"
+	if publish {
+		kind = "textPublished"
+		offer := s.clipOffer.Load()
+		if offer != nil && s.currentOffer(offer) {
+			ok = false
+			if !s.reportOffer(offer) {
+				return false
+			}
+		}
+	}
+	return s.emit(kind, payload{"id": id, "ok": ok})
 }
 func (s *session) startPaste(dev input, c command, now time.Time) bool {
 	p := &s.paste
@@ -42,16 +68,27 @@ func (s *session) startPaste(dev input, c command, now time.Time) bool {
 	}
 	deadline := c.queued.Add(2 * time.Second)
 	d, ok := dev.(pasteDevice)
-	if !ok || c.fence != s.pasteFence.Load() || !now.Before(deadline) || p.id != 0 || !s.textToRemote || !s.screen.enabled || s.ctx.Err() != nil ||
+	publish := c.Type == "textPublish"
+	// A menu copy owns the source from its format list, even while its
+	// anonymous body is outstanding. The channel repeats this under lock.
+	if offer := s.clipOffer.Load(); publish && (c.staleCopy || c.fence != s.publishFence.Load() ||
+		(offer != nil && s.currentOffer(offer))) {
+		return s.pasteResult(c.ID, false, true)
+	}
+	if publish && p.publish && p.id != 0 && !s.endPaste(dev, false) {
+		return false
+	}
+	if !ok || c.fence != s.transferFence(publish).Load() || !now.Before(deadline) || p.id != 0 || !s.textToRemote || !s.screen.enabled || s.ctx.Err() != nil ||
 		len(c.Text) == 0 || len(c.Text) > maxClipboard {
-		return s.pasteResult(c.ID, false)
+		return s.pasteResult(c.ID, false, publish)
 	}
 	data := clipboardBytes(c.Text)
-	started := d.pasteBegin(data)
+	started := d.pasteBegin(data, publish)
 	clear(data)
 	if !started {
-		return s.pasteResult(c.ID, false)
+		return s.pasteResult(c.ID, false, publish)
 	}
+	p.publish = publish
 	p.id, p.epoch, p.deadline, p.ready, p.fence = c.ID, s.screen.epoch, deadline, false, c.fence
 	return true
 }
@@ -63,18 +100,18 @@ func (s *session) endPaste(dev input, ok bool) bool {
 		dev.(pasteDevice).pasteStatus(-1)
 	}
 	s.paste.id = 0
-	return s.pasteResult(id, ok)
+	return s.pasteResult(id, ok, s.paste.publish)
 }
 
 func (s *session) pasteCurrent(now time.Time) bool {
 	p := &s.paste
-	return p.id != 0 && p.fence == s.pasteFence.Load() && s.textToRemote && s.screen.enabled &&
+	return p.id != 0 && p.fence == s.transferFence(p.publish).Load() && s.textToRemote && s.screen.enabled &&
 		s.screen.epoch == p.epoch && s.ctx.Err() == nil && now.Before(p.deadline)
 }
 
 func (s *session) pollPaste(dev input, now time.Time, commit uint64) bool {
 	p := &s.paste
-	if p.id == 0 || commit != 0 && commit != p.id {
+	if p.id == 0 || commit != 0 && (commit != p.id || p.publish) {
 		return true
 	}
 	d := dev.(pasteDevice)
@@ -88,6 +125,20 @@ func (s *session) pollPaste(dev input, now time.Time, commit uint64) bool {
 		case 2:
 			if !s.pasteCurrent(time.Now()) {
 				return s.endPaste(dev, false)
+			}
+			if p.publish {
+				// Claim the real format ACK, keeping the data for later
+				// server requests. No Ready, Commit or synthetic input.
+				if d.pasteStatus(1) != 2 {
+					return s.endPaste(dev, false)
+				}
+				if !s.pasteCurrent(time.Now()) {
+					// The claim consumed the status but retained the text.
+					// A concurrent reset must also retire that retained data.
+					d.pasteStatus(-2)
+					return s.endPaste(dev, false)
+				}
+				return s.endPaste(dev, true)
 			}
 			if p.ready {
 				return true

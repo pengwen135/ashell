@@ -25,6 +25,7 @@ import { useI18n } from "vue-i18n";
 import { currentLocale } from "@/locales";
 
 import TabBar from "@/components/TabBar.vue";
+import { useHostsPin } from "@/composables/useHostsPin";
 import HostsDrawer from "@/components/HostsDrawer.vue";
 import RdpView from "@/components/RdpView.vue";
 import TerminalView from "@/components/TerminalView.vue";
@@ -81,6 +82,7 @@ import { initWindowRounded } from "@/composables/useWindowRounded";
 initWindowRounded();
 
 const apiStore = useApiStore();
+const rdpHostsPinned = useHostsPin();
 apiStore.init();
 
 const terminalStore = useTerminalStore();
@@ -837,7 +839,8 @@ if (!isTauri) {
                     :active="tab.key === activeTabKey && !splitDragging && !settingsOpen && !quickConnectOpen && !quitConfirmOpen"
                     :visible="visiblePaneKeys.has(tab.key)"
                     :obstructed="splitDragging || settingsOpen || quickConnectOpen || quitConfirmOpen"
-                    :temporary-layout="splitEnabled || splitDragging || hostsOpen || localFilesOpen || aiOpen || sftpOpen || hostInfoOpen || forwardOpen || tmuxOpen || templateOpen"
+                    :pinned-layout="hostsOpen && rdpHostsPinned"
+                    :temporary-layout="splitEnabled || splitDragging || (hostsOpen && !rdpHostsPinned) || localFilesOpen || aiOpen || sftpOpen || hostInfoOpen || forwardOpen || tmuxOpen || templateOpen"
                     :restored="restoredTabKeys.has(tab.key)"
                     @status="onStatusChange(tab.key, $event)"
                     @edit="hostDrawer?.onEditHost($event)"

@@ -15,6 +15,7 @@ const MAX_FRAME: usize = 72 * 1024 * 1024;
 // Offline feature discovery for old installations. The ready message must
 // independently echo the marker before we send any new IPC command.
 pub(super) const PASTE_V1: &str = "ashell-cliprdr-paste-v1";
+pub(super) const SYNC_V1: &str = "ashell-cliprdr-sync-v1-stamped";
 pub(super) const PACING: &str = "ashell-frame-pacing-v1";
 pub(super) const AUDIO_V1: &str = "ashell-rdpsnd-waveout-v1";
 pub(super) const AUDIO_INIT: &str = "ashell-rdpsnd-init-v1";
@@ -323,7 +324,7 @@ pub(super) fn spawn(
     db: &std::path::Path,
     drive: Option<&super::files::Drive>,
 ) -> AppResult<Helper> {
-    spawn_with_audio(path, db, drive, None, "auto", false)
+    spawn_with_audio(path, db, drive, None, "auto", false, false)
 }
 
 pub(super) fn spawn_with_audio(
@@ -333,6 +334,7 @@ pub(super) fn spawn_with_audio(
     audio: Option<u8>,
     frame_mode: &str,
     disable_avc: bool,
+    stamp_text: bool,
 ) -> AppResult<Helper> {
     let scratch = super::cleanup::LeasedDir::scratch(db).map_err(super::files::storage_error)?;
     #[cfg(windows)]
@@ -356,6 +358,9 @@ pub(super) fn spawn_with_audio(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    if stamp_text {
+        command.env("ASHELL_RDP_CLIPBOARD_STAMP", "1");
+    }
     if disable_avc {
         command.env("ASHELL_RDP_DISABLE_AVC", "1");
     }
@@ -499,6 +504,8 @@ pub(super) async fn read(input: &mut (impl AsyncRead + Unpin)) -> io::Result<Pac
         return Err(io::ErrorKind::InvalidData.into());
     }
     if event.kind == "ready"
+        || event.kind == "textPublished"
+        || event.kind == "clipboardOffer"
         || event.kind.starts_with("fileClipboard")
         || event.kind.starts_with("directoryMapping")
     {

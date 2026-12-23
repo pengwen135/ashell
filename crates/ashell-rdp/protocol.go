@@ -36,6 +36,7 @@ type connect struct {
 type command struct {
 	fence                                uint64
 	queued                               time.Time
+	staleCopy                            bool         // internal only, source had changed before enqueue
 	move                                 *pointerMove // internal queue cell, never read from the wire
 	ID, Handle                           uint64
 	Resource, Fence, Luid                uint64
@@ -234,7 +235,7 @@ func parseCommand(data []byte) (command, error) {
 		keys = map[string]any{"x": &c.X, "y": &c.Y, "flags": &c.Flags}
 	case "key":
 		keys = map[string]any{"scanCode": &c.ScanCode, "extended": &c.Extended, "down": &c.Down}
-	case "textPaste":
+	case "textPaste", "textPublish":
 		keys = map[string]any{"id": &c.ID, "text": &c.Text}
 	case "frameMode":
 		keys = map[string]any{"mode": &c.Text}
@@ -303,8 +304,8 @@ func parseCommand(data []byte) (command, error) {
 		if c.ID == 0 {
 			return c, invalid
 		}
-	case "textPaste", "textPasteCommit":
-		if c.ID == 0 || c.ID > 0xffffffff || (typ == "textPaste" && (len(c.Text) == 0 || len(c.Text) > maxClipboard)) {
+	case "textPaste", "textPublish", "textPasteCommit":
+		if c.ID == 0 || c.ID > 0xffffffff || (typ != "textPasteCommit" && (len(c.Text) == 0 || len(c.Text) > maxClipboard)) {
 			return c, invalid
 		}
 	case "clipboard":

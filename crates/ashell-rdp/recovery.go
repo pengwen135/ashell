@@ -63,6 +63,7 @@ func (s *session) resetForRecovery(dev input, now time.Time) bool {
 		return false
 	}
 	s.pasteFence.Add(1)
+	s.publishFence.Add(1)
 	if !s.release(dev) || (s.paste.id != 0 && !s.endPaste(dev, false)) || !d.reset(d.w, d.h) {
 		return false
 	}

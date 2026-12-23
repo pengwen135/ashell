@@ -1369,6 +1369,33 @@ test("slow GPU drops stale feedback and sends the last queued hit",async t=>{
   assert.deepEqual(hidden,[true,false,true])
 })
 
+test("first stable calibration uses drag rounding and DPI layout once, including a matching desktop",async t=>{
+  const {expire}=clock(t)
+  for(const same of [true,false]){
+    window.devicePixelRatio=1.25
+    const ui=await screen(owner)
+    ui.nativePresented(full,owner)
+    ui.props.dynamic=true
+    ui.vw.value=same?640:400.6
+    ui.vh.value=same?480:300.25
+    ui.props.freezeSize=true
+    ui.scheduleResize()
+    ui.props.freezeSize=false
+    window.devicePixelRatio=1.5
+    ui.instance.$.exposed.calibrate(same?640:401,same?480:300)
+    await tick()
+    await expire()
+    assert.deepEqual(ui.sent,same?[]:["resize"])
+    if(!same)assert.deepEqual(ui.messages[0][1],{width:401,height:300})
+    assert.equal(ui.layouts.length,2)
+    assert.deepEqual(ui.detaches,[])
+    ui.scheduleResize()
+    await expire()
+    assert.deepEqual(ui.sent,same?[]:["resize"])
+    assert.equal(ui.diagnostics.value.path,"Native wgpu · DX12")
+  }
+})
+
 test("geometry preserves committed epoch, resize refusal is deduplicated and stale ACKs cannot restore it",async t=>{
   const {expire}=clock(t)
   const ui=await screen(owner)

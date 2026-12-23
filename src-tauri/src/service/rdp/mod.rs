@@ -72,6 +72,16 @@ fn invalid() -> AppError {
     AppError::BadRequest("RDP_INVALID_REQUEST".into())
 }
 
+fn text_listener(desktop: bool) -> bool {
+    #[cfg(all(windows, feature = "desktop"))]
+    return desktop && file_clipboard::desktop::listening();
+    #[cfg(not(all(windows, feature = "desktop")))]
+    {
+        let _ = desktop;
+        false
+    }
+}
+
 pub async fn capabilities(desktop: bool) -> Value {
     let checked = tokio::task::spawn_blocking(ipc::helper)
         .await
@@ -122,12 +132,22 @@ pub async fn capabilities(desktop: bool) -> Value {
             }
         }
         let path = path.clone();
-        if tokio::task::spawn_blocking(move || ipc::supports_paste(&path))
-            .await
-            .unwrap_or(false)
-        {
+        let listener = text_listener(desktop);
+        let (paste, sync) = tokio::task::spawn_blocking(move || {
+            let paste = ipc::supports_paste(&path);
+            (
+                paste,
+                paste && listener && ipc::has_marker(&path, ipc::SYNC_V1),
+            )
+        })
+        .await
+        .unwrap_or_default();
+        if paste {
             result["textPasteV1"] = true.into();
             result["textPasteConfirmV1"] = true.into();
+            if sync {
+                result["textClipboardSyncV1"] = true.into();
+            }
         }
     }
     if renderers.contains(&"native-wgpu") {
@@ -381,6 +401,7 @@ struct State {
     audio: Option<Value>,
     audio_dirty: bool,
     paste: protocol::Paste,
+    text_listener: bool,
     authority: Authority,
     guest: bool,
     home: Option<View>,
@@ -554,6 +575,7 @@ pub async fn create(app: &AppState, req: Create) -> AppResult<Value> {
     let exchange = drive.clone();
     let audio_requested = app.desktop && cfg!(all(windows, feature = "desktop"));
     let initial_volume = audio_requested.then_some(req.audio_volume);
+    let stamp_text = text_listener(app.desktop) && req.sharing.explicit && req.sharing.text();
     let frame_mode = req.frame_mode.name();
     let retry =
         pacing::RetryKey::new((&db_path, req.host_id, &saved.addr, port, &username, &domain));
@@ -566,6 +588,7 @@ pub async fn create(app: &AppState, req: Create) -> AppResult<Value> {
             initial_volume,
             frame_mode,
             disable_avc,
+            stamp_text,
         )
     })
     .await
@@ -596,6 +619,7 @@ pub async fn create(app: &AppState, req: Create) -> AppResult<Value> {
         commands,
         state: Mutex::new(State {
             audio_requested,
+            text_listener: stamp_text,
             initial_volume,
             pacing: pacing::Link {
                 retry: (!disable_avc).then_some(retry),

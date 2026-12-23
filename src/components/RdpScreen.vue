@@ -728,6 +728,15 @@ async function accept(data: ArrayBuffer, start = performance.now()) {
 let resizeDeferred = false
 let lastRequestedSize = ""
 function viewportTarget() { return Math.round(vw.value) + "x" + Math.round(vh.value) }
+function calibrate(w: number, h: number) {
+  void nextTick(() => {
+    if (!enabled() || !props.dynamic || props.freezeSize || props.floatingTools ||
+        viewportTarget() !== w + "x" + h) return
+    lastRequestedSize = ""
+    void place()
+    scheduleResize()
+  })
+}
 function scheduleResize() {
   clearTimeout(resizeTimer)
   resizeDeferred = false
@@ -1111,7 +1120,7 @@ function combo(action: "secure" | "lock" = "secure") {
   for (const code of chord.reverse()) send("key", scan(code, false))
 }
 defineExpose({ snapshot, statusText, combo, releaseKeys, localIme, toggleIme, focusInput, accept, reset, bindNative, activate, refresh, release, remoteCursor, backend, reasons, diagnostics, nativePresented, nativeCursor, nativeFallback, retireNative,
-  pasteFocused, detachNative: () => native.detach() })
+  pasteFocused, calibrate, detachNative: () => native.detach() })
 </script>
 
 <template>

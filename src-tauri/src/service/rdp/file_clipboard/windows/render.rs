@@ -5,17 +5,46 @@ use ::windows::{
     core::w,
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-        System::DataExchange::GetClipboardOwner,
+        System::DataExchange::{
+            AddClipboardFormatListener, GetClipboardOwner, RemoveClipboardFormatListener,
+        },
         UI::{
             Shell::{DefSubclassProc, SetWindowSubclass},
             WindowsAndMessaging::{
                 CreateWindowExW, DestroyWindow, PeekMessageW, HWND_MESSAGE, MSG, PM_REMOVE,
-                WM_RENDERFORMAT,
+                WM_CLIPBOARDUPDATE, WM_RENDERFORMAT,
             },
         },
     },
 };
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
+
+// The app setup thread owns this message window for the UI loop's lifetime.
+// File workers keep their separate, short-lived render windows.
+struct Listener {
+    owner: Owner,
+}
+thread_local! {
+    static LISTENER: OnceCell<Listener> = const { OnceCell::new() };
+}
+impl Drop for Listener {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RemoveClipboardFormatListener(self.owner.0);
+        }
+    }
+}
+
+pub(super) fn listen() -> Result<()> {
+    LISTENER.with(|slot| {
+        if slot.get().is_some() {
+            return Ok(());
+        }
+        let owner = Owner::new()?;
+        unsafe { AddClipboardFormatListener(owner.0) }.map_err(|_| FAILED)?;
+        slot.set(Listener { owner }).map_err(|_| FAILED)
+    })
+}
 
 pub(super) struct Owner(pub(super) HWND);
 
@@ -105,6 +134,16 @@ unsafe extern "system" fn message(
     _: usize,
     _: usize,
 ) -> LRESULT {
+    if msg == WM_CLIPBOARDUPDATE {
+        // No clipboard access, session locks, or I/O on the window thread.
+        if LISTENER
+            .try_with(|s| s.get().is_some_and(|v| v.owner.0 == hwnd))
+            .unwrap_or(false)
+        {
+            super::super::desktop::CHANGED.notify_one();
+        }
+        return LRESULT(0);
+    }
     if msg == WM_RENDERFORMAT {
         if w.0 == DROP as usize && unsafe { GetClipboardOwner().ok() } == Some(hwnd) {
             if let Some((owner, ptr, call)) = ACTIVE.take() {

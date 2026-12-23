@@ -7,6 +7,11 @@ use std::sync::{
 use tokio::sync::{mpsc, watch};
 use worker::{Item, Platform};
 
+#[cfg(windows)]
+pub(super) fn pane_session() -> Arc<Session> {
+    Harness::new().session
+}
+
 struct Harness {
     session: Arc<Session>,
     window: Window,
@@ -606,6 +611,14 @@ fn boundary_requires_explicit_direction_and_exact_sequence() {
     assert!(!parse(&p).unwrap().permitted(grant, true));
     grant.text_from_remote = true;
     assert!(parse(&p).unwrap().permitted(grant, true));
+    p["action"] = "manualWrite".into();
+    grant.text_to_remote = false;
+    assert!(parse(&p).unwrap().permitted(grant, true));
+    assert!(!parse(&p).unwrap().permitted(grant, false));
+    grant.text_from_remote = false;
+    assert!(!parse(&p).unwrap().permitted(grant, true));
+    grant.text_from_remote = true;
+    p["action"] = "write".into();
     p["text"] = "bad\0text".into();
     assert!(!parse(&p).unwrap().permitted(grant, true));
     p.as_object_mut().unwrap().remove("text");
@@ -613,6 +626,20 @@ fn boundary_requires_explicit_direction_and_exact_sequence() {
     assert!(!parse(&p).unwrap().permitted(grant, true));
     p.as_object_mut().unwrap().remove("sequence");
     assert!(parse(&p).unwrap().permitted(grant, true));
+    for action in ["activate", "deactivate"] {
+        let mut binding = p.clone();
+        binding["action"] = action.into();
+        assert!(parse(&binding).unwrap().permitted(grant, true));
+        assert_eq!(
+            parse(&binding).unwrap().permitted(grant, false),
+            action == "deactivate"
+        );
+        binding["sequence"] = 7.into();
+        assert!(!parse(&binding).unwrap().permitted(grant, true));
+        binding.as_object_mut().unwrap().remove("sequence");
+        binding["text"] = "unexpected".into();
+        assert!(!parse(&binding).unwrap().permitted(grant, true));
+    }
     for v in [
         json!(0),
         json!(-1),

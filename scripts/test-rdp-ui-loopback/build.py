@@ -19,12 +19,13 @@ synthetic = sys.argv[1:2] == ["--synthetic"]
 files = sys.argv[2:] == ["--files"]
 repaint = sys.argv[2:] == ["--repaint"]
 paste = sys.argv[2:] == ["--paste"]
+text_publish = sys.argv[2:] == ["--text-publish"]
 if synthetic:
     if len(sys.argv) != 5 or sys.argv[3] not in ("web", "control", "fault"):
         raise SystemExit("Expected private directory, fixture role and router SHA-256")
     _, _, folder, role, expected = sys.argv
 else:
-    if len(sys.argv) != 2 and not (files or repaint or paste):
+    if len(sys.argv) != 2 and not (files or repaint or paste or text_publish):
         raise SystemExit("Unexpected peer option")
     folder = sys.argv[1]
 source = Path(os.environ.get("RDP_UI_SDK", "D:/tools/ashell-rdp-build/loopback")).resolve(strict=True)
@@ -172,16 +173,20 @@ def replace(text, old, new):
 
 peer = (repo/"scripts/rdp-loopback/peer.c").read_text(encoding="utf-8")
 channels = (repo/"scripts/rdp-loopback/channels.h").read_text(encoding="utf-8")
-if paste:
+if paste or text_publish:
     start = channels.index("static UINT list_received(")
     end = channels.index("static UINT text_requested(", start)
     vectors = Path(__file__).with_name("paste-peer.h").read_text(encoding="utf8")
+    if text_publish:
+        vectors = "#define ASHELL_FIXTURE_TEXT_PUBLISH 1\n" + vectors
     channels = channels[:start] + vectors + "\n" + channels[end:]
     peer = replace(peer, '    if (code == 30) puts((flags & KBD_FLAGS_RELEASE) ? "KEY_UP" : "KEY_DOWN");', """
     if (code == 30) puts((flags & KBD_FLAGS_RELEASE) ? "KEY_UP" : "KEY_DOWN");
     if (code == 0x1d) {
         puts((flags & KBD_FLAGS_RELEASE) ? "CTRL_UP" : "CTRL_DOWN");
+#ifndef ASHELL_FIXTURE_TEXT_PUBLISH
         if (flags & KBD_FLAGS_RELEASE) InterlockedIncrement(&paste_chord_done);
+#endif
     }
     if (code == 0x2f) puts((flags & KBD_FLAGS_RELEASE) ? "V_UP" : "V_DOWN");
 """)

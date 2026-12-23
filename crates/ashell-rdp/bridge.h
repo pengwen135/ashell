@@ -85,6 +85,9 @@ int ash_mouse(ash_session* s, int x, int y, int flags);
 int ash_layout(ash_session* s, int width, int height);
 void ash_reset_text(ash_session* s);
 int ash_paste_begin(ash_session* s, const uint8_t* data, size_t length);
+int ash_publish_begin(ash_session* s, const uint8_t* data, size_t length);
 int ash_paste_status(ash_session* s, int action);
+uint32_t ash_clip_sequence(void);
+void ash_track_text(ash_session* s);
 int ash_clipboard(ash_session* s, const uint8_t* data, size_t length);
 #endif

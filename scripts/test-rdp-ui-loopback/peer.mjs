@@ -10,12 +10,14 @@ import {copyPinnedPeer} from "../test-rdp-ui-reuse.mjs"
 export async function startPeer(base,scenario){
   const files=scenario==="files"
   const paste=scenario==="paste"
+  const textPublish=scenario==="text-publish"
+  const clipboardGated=paste || textPublish
   const build=fileURLToPath(new URL("build.py",import.meta.url))
-  if(process.env.RDP_UI_PEER_BIN && !paste){
+  if(process.env.RDP_UI_PEER_BIN && !clipboardGated){
     if(scenario!=="display") throw Error("Pinned display peer reuse requires the display scenario")
     copyPinnedPeer(process.env.RDP_UI_PEER_BIN,process.env.RDP_UI_PEER_PINS,join(base,"bin"))
     for(const name of ["peer/AppData/Roaming","peer/AppData/Local"]) mkdirSync(join(base,name),{recursive:true})
-  }else execFileSync("python",["-I","-B",build,base,...(files?["--files"]:paste?["--paste"]:[])],
+  }else execFileSync("python",["-I","-B",build,base,...(files?["--files"]:clipboardGated?["--"+scenario]:[])],
     {windowsHide:true,stdio:"inherit"})
   const vectors=fileURLToPath(new URL("files.py",import.meta.url))
   const inspect=(...args)=>execFileSync("python",["-I","-B","-X","utf8",vectors,base,...args],
@@ -67,8 +69,10 @@ export async function startPeer(base,scenario){
       createInterface({input:child.stdout}).on("line",line=>{
         if(/^PORT [0-9]+$/.test(line)){clearTimeout(timer);ok(Number(line.slice(5)))}
         if(allowed.has(line)) events.add(line)
-        if(paste && /^(OFFER [1-9]\d*|RECEIPT_(OK|FAIL) [1-9]\d*|CTRL_(DOWN|UP)|V_(DOWN|UP)|VECTOR_OK)$/.test(line))
+        if(clipboardGated && /^(OFFER [1-9]\d*|RECEIPT_(OK|FAIL) [1-9]\d*|CTRL_(DOWN|UP)|V_(DOWN|UP)|VECTOR_OK(?: [1-9]\d*)?)$/.test(line))
           pasteEvents.push(line)
+        if(textPublish && /^(KEY_DOWN|KEY_UP)$/.test(line)) pasteEvents.push(line)
+        if(textPublish && /^(FORMAT|RECEIPT|REQUEST|VECTOR)_FAILED$/.test(line)) events.add(line)
         if(files && /^IO_DONE \d+ \d+ \d+$/.test(line)){
           reports.push(line.split(" ").slice(1).map(Number))
           console.log(line)
@@ -83,10 +87,15 @@ export async function startPeer(base,scenario){
     return {port,cert,events,close,done,scenario,stage:"host",helper:join(base,"bin/ashell-rdp.exe"),
       ...(files && {reports,source:join(base,"sources"),
         verify:downloads=>inspect("verify",downloads,JSON.stringify(reports))}),
-      ...(paste && {pasteEvents,allowReceipt(id){
-        if(!Number.isInteger(id) || id<1 || id>3 || !pasteEvents.includes("OFFER "+id))
+      ...(clipboardGated && {pasteEvents,allowReceipt(id){
+        if(!Number.isInteger(id) || id<1 || id>(textPublish?4:3) || !pasteEvents.includes("OFFER "+id))
           throw Error("Unexpected paste fixture receipt")
         writeFileSync(join(cwd,"receipt-"+id),"",{flag:"wx"})
+      }}),
+      ...(textPublish && {requestPublishedText(id){
+        if((id!==1 && id!==4) || !pasteEvents.includes("RECEIPT_OK "+id))
+          throw Error("Unexpected fixture text request")
+        writeFileSync(join(cwd,"read-"+id),"",{flag:"wx"})
       }}),
       uploaded:()=>writeFileSync(join(cwd,"uploaded"),""),
       async login(fill){

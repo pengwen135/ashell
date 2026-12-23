@@ -1,6 +1,9 @@
 //! CF_HDROP is a list of paths, never an authority to follow arbitrary
 //! shell objects. The only path-to-handle conversion uses the upload walker.
 mod render;
+pub(super) fn listen() -> Result<()> {
+    render::listen()
+}
 mod stage;
 #[cfg(test)]
 #[path = "../tests/file_clipboard/windows.rs"]
@@ -116,6 +119,19 @@ pub(super) fn sequence() -> Result<u32> {
 
 const UNICODE: u32 = 13;
 
+fn text_writable(files: bool, text: bool, empty: bool) -> bool {
+    !files && (text || empty)
+}
+
+fn encode_text(text: &str) -> Vec<u8> {
+    text.replace("\r\n", "\n")
+        .replace('\n', "\r\n")
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
 fn kind(own: bool, files: bool, text: bool) -> &'static str {
     match (own, files, text) {
         (true, _, _) => "own",
@@ -144,6 +160,7 @@ pub(super) fn boundary(
     expected: Option<u32>,
     text: Option<&str>,
     guard: &dyn Fn() -> Result<()>,
+    authorize_write: &dyn Fn() -> Result<()>,
 ) -> Result<serde_json::Value> {
     use serde_json::json;
     let hwnd = window
@@ -169,7 +186,22 @@ pub(super) fn boundary(
     if expected.is_some_and(|s| s != seq) {
         return Err(CHANGED);
     }
-    let ty = kind(open.has(marker), open.has(DROP), open.has(UNICODE));
+    // Windows synthesizes CF_UNICODETEXT from ANSI/OEM using CF_LOCALE.
+    // Ask Windows for the conversion instead of decoding an assumed code page.
+    let formats = unsafe {
+        [
+            RegisterClipboardFormatW(w!("FileGroupDescriptorW")),
+            RegisterClipboardFormatW(w!("FileGroupDescriptor")),
+            RegisterClipboardFormatW(w!("FileContents")),
+            RegisterClipboardFormatW(w!("Shell IDList Array")),
+        ]
+    };
+    if formats.contains(&0) {
+        return Err(FAILED);
+    }
+    let files = open.has(DROP) || formats.into_iter().any(|f| open.has(f));
+    let plain = open.has(UNICODE) || open.has(1) || open.has(7);
+    let ty = kind(open.has(marker), files, plain);
     check()?;
     match action {
         "snapshot" => Ok(json!({"sequence":seq,"kind":ty})),
@@ -181,13 +213,12 @@ pub(super) fn boundary(
             }
             Ok(json!({"sequence":seq,"kind":ty,"text":value}))
         }
-        "write" => {
-            let bytes: Vec<_> = text
-                .ok_or(FAILED)?
-                .encode_utf16()
-                .chain([0])
-                .flat_map(u16::to_le_bytes)
-                .collect();
+        "write" | "manualWrite"
+            if text_writable(files, plain, unsafe {
+                ::windows::Win32::System::DataExchange::CountClipboardFormats() == 0
+            }) =>
+        {
+            let bytes = encode_text(text.ok_or(FAILED)?);
             let value = Block::new(&bytes)?;
             let token = Block::new(secret().as_bytes())?;
             let exclude = unsafe {
@@ -198,6 +229,8 @@ pub(super) fn boundary(
             if exclude == 0 || sequence()? != seq {
                 return Err(CHANGED);
             }
+            // Consume only while OpenClipboard excludes competing copies.
+            authorize_write()?;
             unsafe { EmptyClipboard() }.map_err(|_| FAILED)?;
             local.put(&open, exclude)?;
             token.put(&open, marker)?;

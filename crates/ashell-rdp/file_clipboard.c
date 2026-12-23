@@ -149,6 +149,8 @@ static UINT filtered_list(CliprdrClientContext* c, const CLIPRDR_FORMAT_LIST_RES
     UINT rc = CHANNEL_RC_OK;
     if (c == s->clip)
     {
+        if (s->observe_list)
+            s->observe_list(s, 0); /* filtered list still retires the previous owner */
         ash_files_changed(s, NULL);
         ash_clear_text(s);
         s->superseded = s->requesting;
@@ -166,7 +168,8 @@ static UINT server_caps(CliprdrClientContext* c, const CLIPRDR_CAPABILITIES* cap
     ash_files* f = &s->files;
     if (s->clip == c)
     {
-        s->paste_status = 0;
+        if (s->paste_status)
+            ash_clear_text(s);
         ash_files_changed(s, NULL);
         f->awaiting = 0;
         f->proof = ASH_UNKNOWN;

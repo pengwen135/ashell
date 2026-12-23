@@ -185,6 +185,8 @@ export default {
   pinIssuer: "The issuer or certificate chain could not be verified. This certificate cannot be saved.",
   pinInvalid: "Certificate validation failed. This certificate cannot be saved.",
   autoShare: "Automatically share the clipboard in the selected directions for this host",
+  syncHint: "While this session has focus, newly copied text syncs in the allowed directions and may replace clipboard text, including sensitive data. File sharing still uses pointer entry and exit.",
+  syncFailed: "Text was not synced. Copy it again and retry.",
   autoHint: "No further prompts. When the pointer enters the picture, the remote host can read newly copied local text or files, including sensitive data. On exit, newly copied remote content replaces your local clipboard. Only enabled directions apply.",
   autoEnable: "Enable automatic sharing for selected directions",
   autoDisable: "Switch to manual sharing",

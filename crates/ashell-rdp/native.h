@@ -53,8 +53,12 @@ struct ash_session {
     ash_files files;
     BOOL to_remote, from_remote;
     BOOL clip_ready, requesting, superseded, request_again;
+    /* The anonymous in-flight reply and the latest deferred list differ. */
+    UINT64 text_offer, text_request;
+    UINT32 text_offer_sequence;
+    void (*observe_list)(ash_session*, UINT32);
     /* Anonymous format-list receipts are shared with file publications. */
-    int paste_status; /* 0 idle, 1 waiting, 2 accepted, -1 refused */
+    int paste_status; /* 0 idle, 1 waiting, 2 accepted, 3 draining old ACKs, -1 refused */
     BYTE* text;
     UINT32 text_size;
     ash_cursor cursor;

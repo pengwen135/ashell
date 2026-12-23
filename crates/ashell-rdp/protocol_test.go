@@ -67,6 +67,12 @@ func TestCommandValidation(t *testing.T) {
 		{"certificateDecision", `{"accept":true,"remember":false}`, true}, {"refresh", "{}", true},
 		{"releaseAll", "{}", true}, {"disconnect", "{}", true}, {"text", `{"text":"测试🌸"}`, true},
 		{"clipboard", `{"text":"a\u0000"}`, false}, {"clipboard", `{"text":"a","path":"b"}`, false},
+		{"textPublish", `{"id":4294967295,"text":"a"}`, true},
+		{"textPublish", `{"id":0,"text":"a"}`, false},
+		{"textPublish", `{"id":4294967296,"text":"a"}`, false},
+		{"textPublish", `{"id":1,"text":"a\u0000"}`, false},
+		{"textPublish", `{"id":1,"text":"a","confirm":true}`, false},
+		{"textPublish", `{"id":1,"text":""}`, false},
 		{"connect", "{}", false}, {"refresh", "null", false}, {"refresh", `{"foo":1}`, false},
 	}
 	for _, v := range tests {
