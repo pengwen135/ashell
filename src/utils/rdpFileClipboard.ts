@@ -1,4 +1,4 @@
-import type { RdpCapabilities, RdpControl } from "../api/rdp"
+import type { RdpCapabilities, RdpControl, RdpFileClipboardItem } from "../api/rdp"
 import { component } from "./rdpFiles.ts"
 import type { ChannelState } from "./rdpChannels"
 
@@ -61,18 +61,57 @@ function exact(value: unknown, keys: string[]): value is Record<string, unknown>
 function validId(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-f]{32}$/.test(value)
 }
+function offerPath(value: unknown, kind: string, binding: FileBinding) {
+  if (typeof value !== "string" || /[\ud800-\udfff]/u.test(value) || value.length > 1024 ||
+      new TextEncoder().encode(value).length > 1024) return
+  if (kind === "imageDib") return value === "clipboard.dib" ? value : undefined
+  if (!value || /^[\\/]/u.test(value) || /^[a-zA-Z]:/u.test(value) || value.includes("/")) return
+  const parts = value.split("\\")
+  if (parts.length > 16 || [...value].length > 259 || !parts.every(part => component(part) && part !== "." && part !== "..")) return
+  if (parts.some(part => part === binding.controlToken || part === binding.sid || part === binding.viewId)) return
+  return parts.join("/")
+}
 function readOffer(value: unknown, binding: FileBinding): Offer {
-  if (!exact(value, ["offerId","count","bytesTotal","names"]) || !validId(value.offerId) ||
-      !Number.isSafeInteger(value.count) || !Number.isSafeInteger(value.bytesTotal) ||
-      typeof value.bytesTotal !== "number" || value.bytesTotal < 0 || !Array.isArray(value.names) ||
-      !value.names.length || value.names.length !== value.count) throw Error("check")
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw Error("check")
+  const offerValue = value as Record<string, unknown>
+  if (!validId(offerValue.offerId) ||
+      !Number.isSafeInteger(offerValue.count) || !Number.isSafeInteger(offerValue.bytesTotal) ||
+      typeof offerValue.bytesTotal !== "number" || offerValue.bytesTotal < 0) throw Error("check")
+  const hasNames = exact(value, ["offerId","count","bytesTotal","names"])
+  const hasItems = exact(value, ["offerId","count","bytesTotal","items"])
+  if (hasNames === hasItems) throw Error("check")
+  const entries: { name: unknown; kind: string }[] = hasNames && Array.isArray(offerValue.names)
+    ? offerValue.names.map(name => ({ name, kind: "file" }))
+    : hasItems && Array.isArray(offerValue.items) ? offerValue.items.map((item: RdpFileClipboardItem) => {
+      if (!item || typeof item !== "object" || Array.isArray(item) ||
+          ![exact(item, ["name","size"]), exact(item, ["name","size","kind"])].some(Boolean) ||
+          !Number.isSafeInteger(item.size) || (item.size as number) < 0) throw Error("check")
+      const kind = item.kind === undefined ? "file" : item.kind
+      if (kind !== "file" && kind !== "directory" && kind !== "imageDib") throw Error("check")
+      if (kind === "directory" && item.size !== 0) throw Error("check")
+      if (kind === "imageDib" && ((item.size as number) < 40 || (item.size as number) > 16 * 1024 * 1024)) throw Error("check")
+      if (kind === "file" && (item.size as number) > 256 * 1024 * 1024) throw Error("check")
+      return { name: item.name, kind }
+    }) : []
+  if (!entries.length || entries.length !== offerValue.count || entries.length > 64) throw Error("check")
   const names: string[] = []
-  for (const name of value.names) {
-    if (typeof name !== "string" || !component(name) || /[\ud800-\udfff]/u.test(name) ||
-        name === binding.controlToken || name === value.offerId) throw Error("check")
+  const kinds: string[] = []
+  for (const entry of entries) {
+    const name = offerPath(entry.name, entry.kind, binding)
+    if (!name || name === offerValue.offerId) throw Error("check")
     names.push(name)
+    kinds.push(entry.kind)
   }
-  return { offerId: value.offerId, count: names.length, bytesTotal: value.bytesTotal, names }
+  if (hasItems) {
+    const set = new Set(names.map(name => name.toLocaleLowerCase("en-US")))
+    for (let i = 0; i < names.length; i++) {
+      const parts = names[i]!.split("/")
+      for (let depth = 1; depth < parts.length; depth++) {
+        if (!set.has(parts.slice(0, depth).join("/").toLocaleLowerCase("en-US"))) throw Error("check")
+      }
+    }
+  }
+  return { offerId: offerValue.offerId, count: names.length, bytesTotal: offerValue.bytesTotal, names }
 }
 
 async function nativeBridge(): Promise<FileClipboardBridge> {

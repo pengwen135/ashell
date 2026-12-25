@@ -51,9 +51,30 @@ pub(super) enum Message {
 
 #[derive(Clone, PartialEq, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum ItemKind {
+    File,
+    Directory,
+    ImageDib,
+}
+
+impl Default for ItemKind {
+    fn default() -> Self {
+        Self::File
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Item {
     pub(super) name: String,
     pub(super) size: u64,
+    #[serde(default, skip_serializing_if = "is_file")]
+    pub(super) kind: ItemKind,
+}
+
+fn is_file(kind: &ItemKind) -> bool {
+    *kind == ItemKind::File
 }
 
 fn safe(name: &str) -> bool {
@@ -88,14 +109,46 @@ pub(super) fn validate(items: &[Item]) -> Result<u64> {
     }
     let mut seen = HashSet::new();
     let mut sum = 0;
+    let dib = items.iter().any(|i| i.kind == ItemKind::ImageDib);
+    if dib
+        && (items.len() != 1
+            || items[0].name != "clipboard.dib"
+            || !(40..=16 << 20).contains(&items[0].size))
+    {
+        return Err(FAILED);
+    }
     for item in items {
-        if !safe(&item.name)
-            || item.size > 256 << 20
+        let path = item.kind == ItemKind::Directory || item.name.contains('\\');
+        let safe_path = if path {
+            let parts: Vec<_> = item.name.split('\\').collect();
+            !parts.is_empty()
+                && parts.len() <= 16
+                && parts.iter().all(|part| safe(part))
+                && item.name.encode_utf16().count() <= 259
+        } else {
+            safe(&item.name)
+        };
+        if !safe_path
+            || (item.kind == ItemKind::Directory && item.size != 0)
+            || (item.kind != ItemKind::ImageDib && item.size > 256 << 20)
             || !seen.insert(item.name.to_uppercase().to_lowercase())
         {
             return Err(FAILED);
         }
-        sum += item.size;
+        let parts: Vec<_> = item.name.split('\\').collect();
+        for depth in 1..parts.len() {
+            let parent = parts[..depth].join("\\");
+            if item.kind != ItemKind::Directory
+                && !items.iter().any(|other| {
+                    other.kind == ItemKind::Directory && other.name.eq_ignore_ascii_case(&parent)
+                })
+            {
+                return Err(FAILED);
+            }
+        }
+        if item.kind != ItemKind::ImageDib {
+            sum += item.size;
+        }
         if sum > TOTAL {
             return Err(FAILED);
         }
@@ -198,6 +251,7 @@ pub(super) struct Job {
     pub(super) epoch: u32,
     pub(super) revision: u32,
     pub(super) direction: Direction,
+    pub(super) media_version: u32,
     pub(super) rx: Receiver<Message>,
     pub(super) window: Window,
 }
@@ -421,6 +475,9 @@ impl Job {
         let outbound = self.direction == Direction::ToRemote;
         let payload = json!({"epoch":self.epoch,"offerId":self.id,"direction":self.direction,"revision":self.revision});
         let mut prepare = payload.clone();
+        if self.media_version == 2 {
+            prepare["mediaVersion"] = json!(2);
+        }
         let mut local = None;
         if outbound {
             let Some(items) = platform.select(&|| self.check())? else {
@@ -532,6 +589,9 @@ impl Job {
         platform.stage(items)?;
         let mut budget = Budget::default();
         for (index, item) in items.iter().enumerate() {
+            if item.kind == ItemKind::Directory {
+                continue;
+            }
             let mut offset = 0;
             loop {
                 let length = (item.size - offset).min(u64::from(CHUNK)) as u32;

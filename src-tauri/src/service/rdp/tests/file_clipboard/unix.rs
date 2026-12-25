@@ -69,10 +69,12 @@ fn items() -> Vec<Item> {
         Item {
             name: "空.txt".into(),
             size: 0,
+            kind: super::super::worker::ItemKind::File,
         },
         Item {
             name: "x".into(),
             size: 3,
+            kind: super::super::worker::ItemKind::File,
         },
     ]
 }
@@ -240,6 +242,7 @@ fn partial_or_modified_staging_is_not_publishable() {
     let excessive = [Item {
         name: "large".into(),
         size: (256 << 20) + 1,
+        kind: super::super::worker::ItemKind::File,
     }];
     assert!(cb.stage(&excessive).is_err());
     cb.stage(&items()).unwrap();

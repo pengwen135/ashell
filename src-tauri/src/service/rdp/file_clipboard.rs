@@ -41,6 +41,8 @@ pub(super) fn check_packet(bytes: &[u8]) -> io::Result<()> {
         _name: IgnoredAny,
         #[serde(rename = "size")]
         _size: IgnoredAny,
+        #[serde(default, rename = "kind")]
+        _kind: Option<IgnoredAny>,
     }
     fn fields<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
         d.deserialize_map(Fields)
@@ -215,6 +217,7 @@ impl Evidence {
 #[derive(Default)]
 pub(super) struct Link {
     epoch: u32,
+    media_version: u32,
     evidence: Evidence,
     retired_socket: Option<String>,
     // Coalesced reset and at most one already transmitted offer to cancel.
@@ -483,6 +486,11 @@ impl Session {
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        let media_version = p["fileClipboardMediaVersion"].as_u64().unwrap_or(0);
+        if media_version != 0 && media_version != 2 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        state.clips.media_version = media_version as u32;
         if state.clips.epoch == 0 {
             state.clips.epoch = 1;
             state.clips.changed();

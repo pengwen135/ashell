@@ -13,8 +13,10 @@ typedef struct {
     BOOL to, from, caps, streams, locks, ready, failed, transport;
     BOOL published, described, descriptor_wait, discard, renew;
     BOOL locked, peer_locked, require_lock, poison;
+    BOOL remote_image, image_offer;
     UINT32 revision, format, next_id, lock_id, peer_id, stream, expected;
     UINT32 acks, local_format, last_format, pending_stream;
+    UINT32 image_size;
     UINT32* used_locks;
     size_t lock_count;
     int proof, inbound, awaiting, pending;
@@ -25,6 +27,7 @@ typedef struct {
     UINT32 queued;
     UINT64 read_until;
     BYTE* bytes;
+    BYTE* image;
 } ash_files;
 
 void ash_files_bind(ash_session* s);

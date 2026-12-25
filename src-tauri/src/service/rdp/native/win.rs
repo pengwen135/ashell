@@ -35,7 +35,9 @@ use windows::{
 
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 static NEXT: AtomicU64 = AtomicU64::new(1);
-static GPU: Mutex<Option<Arc<Gpu>>> = Mutex::const_new(None);
+// Workers, screens, shared textures and outstanding submissions own the device.
+// A capability probe alone must not keep it alive for the process lifetime.
+static GPU: Mutex<Weak<Gpu>> = Mutex::const_new(Weak::new());
 
 pub fn register(win: &WebviewWindow) {
     let _ = APP.set(win.app_handle().clone());
@@ -46,17 +48,29 @@ fn enabled() -> bool {
         && std::env::var("ASHELL_RDP_NATIVE").as_deref() != Ok("0")
 }
 
-async fn gpu() -> Option<Arc<Gpu>> {
-    let mut slot = GPU.lock().await;
-    if let Some(gpu) = slot.as_ref().filter(|g| g.check().is_ok()) {
-        return Some(gpu.clone());
+async fn acquire<T>(
+    cache: &Mutex<Weak<T>>,
+    healthy: impl FnOnce(&T) -> bool,
+    open: impl std::future::Future<Output = Option<Arc<T>>>,
+) -> Option<Arc<T>> {
+    // Serialize creation too, including concurrent recoveries of a lost device.
+    let mut slot = cache.lock().await;
+    if let Some(device) = slot.upgrade().filter(|g| healthy(g)) {
+        return Some(device);
     }
-    let gpu = tokio::task::spawn_blocking(|| futures::executor::block_on(Gpu::open()))
-        .await
-        .ok()?
-        .ok()?;
-    *slot = Some(gpu.clone());
-    Some(gpu)
+    let device = open.await?;
+    *slot = Arc::downgrade(&device);
+    Some(device)
+}
+
+async fn gpu() -> Option<Arc<Gpu>> {
+    acquire(&GPU, |g| g.check().is_ok(), async {
+        tokio::task::spawn_blocking(|| futures::executor::block_on(Gpu::open()))
+            .await
+            .ok()?
+            .ok()
+    })
+    .await
 }
 
 async fn on_ui<T: Send + 'static>(
@@ -246,7 +260,12 @@ impl Scene {
             if scene.hwnd != hwnd {
                 return None;
             }
-            f(scene)
+            let result = f(scene);
+            // Probes and failed layouts never install a pane.
+            if scene.panes.is_empty() {
+                scenes.remove(&window);
+            }
+            result
         })
     }
 
@@ -336,12 +355,16 @@ fn discard(window: WindowKey, id: u64) -> bool {
                 if scene.root.RemoveVisual(&pane.visual).is_err() || scene.device.Commit().is_err()
                 {
                     // A broken composition tree must not leave a stale overlay.
+                    drop(pane);
                     scenes.remove(&window);
                     return false;
                 }
             }
         }
         drop(pane);
+        if scene.panes.is_empty() {
+            scenes.remove(&window);
+        }
         true
     })
 }
@@ -1006,6 +1029,8 @@ impl Worker {
             }
             break;
         }
+        // A retired worker need not pin the device while waiting for the STA.
+        drop(self.gpu);
         remove(&self.win, self.window, self.id).await;
     }
 }
@@ -1015,6 +1040,46 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+    #[tokio::test]
+    async fn concurrent_owners_share_until_last_release_then_reopen() {
+        let cache = Mutex::new(Weak::new());
+        let get = || {
+            acquire(&cache, |_| true, async {
+                tokio::task::yield_now().await;
+                Some(Arc::new(1))
+            })
+        };
+        let (first, second) = tokio::join!(get(), get());
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert!(Arc::ptr_eq(&first, &second));
+        let old = Arc::downgrade(&first);
+        drop(first);
+        let moved = get().await.unwrap();
+        assert!(Arc::ptr_eq(&second, &moved));
+        drop(second);
+        drop(moved);
+        assert!(old.upgrade().is_none());
+        let reopened = get().await.unwrap();
+        assert!(!old.ptr_eq(&Arc::downgrade(&reopened)));
+        drop(reopened);
+        assert!(cache.lock().await.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_recovery_retries_and_old_owners_cannot_evict_replacement() {
+        let lost = Arc::new(0);
+        let cache = Mutex::new(Arc::downgrade(&lost));
+        let healthy = |value: &i32| *value != 0;
+        assert!(acquire(&cache, healthy, async { None }).await.is_none());
+        let replacement = acquire(&cache, healthy, async { Some(Arc::new(1)) })
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&lost, &replacement));
+        drop(lost);
+        let next = acquire(&cache, healthy, async { None }).await.unwrap();
+        assert!(Arc::ptr_eq(&replacement, &next));
+    }
 
     #[test]
     fn only_unsupported_panel_clips_are_recoverable() {
@@ -1115,6 +1180,9 @@ mod tests {
         let guest = create(2);
         assert_ne!(main.0, guest.0);
         let gpu = futures::executor::block_on(Gpu::open()).unwrap();
+        assert!(Scene::with(main.1, main.0, |_| Some(())).is_some());
+        assert!(Scene::with(main.1, main.0, |_| None::<()>).is_none());
+        SCENES.with(|cell| assert!(cell.borrow().is_empty()));
         let full = Tile::decode(0, 0, 320, 200, 0, Bytes::from(vec![255; 320 * 200 * 4])).unwrap();
         let patch = Tile::decode(1, 1, 1, 1, 0, Bytes::from_static(&[42, 8, 3, 255])).unwrap();
         let draw = |win: &TestWindow, id: u64, seq: u32| {
@@ -1202,9 +1270,17 @@ mod tests {
             serial: stale.serial,
         });
         draw(&guest, 3, 3);
+        assert!(discard(guest.1, 3));
+        SCENES.with(|cell| assert!(cell.borrow().is_empty()));
+        draw(&guest, 4, 1);
+        assert!(discard(guest.1, 3));
+        draw(&guest, 4, 2);
         drop(guest);
         SCENES.with(|cell| assert!(cell.borrow().is_empty()));
         gpu.check().unwrap();
+        let weak = Arc::downgrade(&gpu);
+        drop(gpu);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

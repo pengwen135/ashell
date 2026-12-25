@@ -583,7 +583,7 @@ pub async fn rdp_file_clipboard_prepare(webview: Webview, request: Request<'_>) 
     let (tx, rx) = std::sync::mpsc::sync_channel(2);
     let id = secret();
     let (reply, result) = oneshot::channel();
-    let (epoch, revision) = {
+    let (epoch, revision, media_version) = {
         let mut state = session.lock();
         access(
             &session,
@@ -613,7 +613,11 @@ pub async fn rdp_file_clipboard_prepare(webview: Webview, request: Request<'_>) 
             tx,
             reading: None,
         });
-        (state.clips.epoch, state.clips.evidence.revision)
+        (
+            state.clips.epoch,
+            state.clips.evidence.revision,
+            state.clips.media_version,
+        )
     };
     let pending = Pending {
         session: session.clone(),
@@ -626,6 +630,7 @@ pub async fn rdp_file_clipboard_prepare(webview: Webview, request: Request<'_>) 
         epoch,
         revision,
         direction,
+        media_version,
         rx,
         window,
     };

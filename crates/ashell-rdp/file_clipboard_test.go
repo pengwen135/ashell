@@ -33,7 +33,7 @@ func TestFileClipboardNegotiation(t *testing.T) {
 		}
 		p := payload{}
 		f.ready(p)
-		if len(p) != 3 || p["fileClipboardVersion"] != 1 || p["fileClipboardToRemote"] != to || p["fileClipboardFromRemote"] != from {
+		if len(p) != 4 || p["fileClipboardVersion"] != 1 || p["fileClipboardMediaVersion"] != 2 || p["fileClipboardToRemote"] != to || p["fileClipboardFromRemote"] != from {
 			t.Fatal("wrong echo")
 		}
 		state := f.state(fileSnapshot{to: allowed, from: allowed}, time.Unix(1, 0))
@@ -95,17 +95,17 @@ func TestFileClipboardCommands(t *testing.T) {
 }
 
 func TestFileClipboardDescriptors(t *testing.T) {
-	items := []clipItem{{"文件😀.txt", 0}, {"a", fileSize}}
+	items := []clipItem{{Name: "文件😀.txt", Size: 0}, {Name: "a", Size: fileSize}}
 	b := encodeDescriptors(items)
 	if !slices.Equal(decodeDescriptors(b), items) || len(b) != 4+2*592 {
 		t.Fatal("round trip")
 	}
 	for _, name := range []string{"", "a/1", "..", `c:\x`, "x:stream", "NUL.txt", "com¹", "AuX .txt", "a.", "a ", "x\u0000", "\u202ex", "\ufffd", "link.lnk", strings.Repeat("文", 67)} {
-		if validItems([]clipItem{{name, 0}}) {
+		if validItems([]clipItem{{Name: name, Size: 0}}) {
 			t.Error(name)
 		}
 	}
-	for _, items := range [][]clipItem{nil, {{"X", 0}, {"x", 1}}, {{"a", fileSize + 1}}, {{"a", fileSize}, {"b", fileSize}, {"c", fileSize}, {"d", fileSize}, {"e", 1}}} {
+	for _, items := range [][]clipItem{nil, {{Name: "X"}, {Name: "x", Size: 1}}, {{Name: "a", Size: fileSize + 1}}, {{Name: "a", Size: fileSize}, {Name: "b", Size: fileSize}, {Name: "c", Size: fileSize}, {Name: "d", Size: fileSize}, {Name: "e", Size: 1}}} {
 		if encodeDescriptors(items) != nil {
 			t.Fatal("bad list")
 		}
@@ -177,7 +177,7 @@ func clipFixture() (*fileClipboard, *clipWireMock, time.Time) {
 func clipCmd(kind, dir string) *fileCommand {
 	c := &fileCommand{epoch: 1, revision: 7, id: clipID, kind: "fileClipboard" + kind, direction: dir}
 	if kind == "Prepare" && dir == toRemote {
-		c.items = []clipItem{{"a", 3}, {"空", 0}}
+		c.items = []clipItem{{Name: "a", Size: 3}, {Name: "空", Size: 0}}
 	}
 	return c
 }
@@ -288,51 +288,97 @@ func TestFileClipboardToRemote(t *testing.T) {
 }
 
 func TestFileClipboardRangeBlocks(t *testing.T) {
-	for _, cancel := range []bool{false, true} {
+	for _, event := range []int{needRange, needImage} {
+		for _, finish := range []string{"reply", "cancel", "reset", "revision"} {
+			f, m, now := clipFixture()
+			c := clipCmd("Prepare", toRemote)
+			c.items[0].Size = fileChunk + 3
+			op := offerList
+			if event == needImage {
+				op = offerImage
+				c.items = []clipItem{{Name: "clipboard.dib", Kind: clipDIB, Size: fileChunk + 3}}
+			}
+			f.enqueue(c)
+			f.pump(m, now)
+			clipPop(t, f, "State")
+			clipPop(t, f, "Prepared")
+			f.enqueue(clipCmd("Commit", toRemote))
+			f.pump(m, now)
+			m.published, m.event, m.length = true, event, 1<<20
+			f.pump(m, now)
+			clipPop(t, f, "Offered")
+			if !slices.Equal(m.ops, []int{op}) {
+				t.Fatal("unexpected offer", m.ops)
+			}
+			first := clipPop(t, f, "Read")
+			if first.body["length"] != uint32(fileChunk) || first.body["requestId"] != uint32(1) {
+				t.Fatal("first block")
+			}
+			deadline := f.offer.deadline
+			data := clipCmd("Data", "")
+			data.request, data.length, data.data = 1, fileChunk, bytes.Repeat([]byte{7}, fileChunk)
+			f.enqueue(data)
+			f.pump(m, now.Add(time.Second))
+			second := clipPop(t, f, "Read")
+			if second.body["offset"] != uint32(fileChunk) || second.body["length"] != uint32(3) ||
+				second.body["requestId"] != uint32(2) || f.offer.deadline != deadline || len(m.reply) != 0 {
+				t.Fatal("partial response or wrong continuation")
+			}
+			buffer := f.offer.response
+			data = clipCmd("Data", "")
+			data.request, data.offset, data.length, data.data = 2, fileChunk, 3, []byte("end")
+			f.enqueue(data)
+			switch finish {
+			case "cancel":
+				f.enqueue(clipCmd("Cancel", ""))
+			case "reset":
+				f.enqueue(&fileCommand{kind: "fileClipboardReset", epoch: 2})
+			case "revision":
+				m.revision++
+			}
+			f.pump(m, now.Add(2*time.Second))
+			if !bytes.Equal(buffer, make([]byte, fileChunk)) {
+				t.Fatal("retained file data")
+			}
+			if finish != "reply" {
+				if f.offer != nil || len(m.reply) != 0 {
+					t.Fatal("canceled response")
+				}
+			} else if !bytes.Equal(m.reply, append(bytes.Repeat([]byte{7}, fileChunk), "end"...)) ||
+				!slices.Equal(m.ops, []int{op, answerFile}) || f.offer.traffic != fileChunk+3 || f.offer.calls != 2 {
+				t.Fatal("assembled response or accounting")
+			}
+		}
+	}
+}
+
+func TestFileClipboardImageFromRemote(t *testing.T) {
+	for _, size := range []uint32{39, maxDIB, maxDIB + 1} {
 		f, m, now := clipFixture()
-		c := clipCmd("Prepare", toRemote)
-		c.items[0].Size = fileChunk + 3
-		f.enqueue(c)
+		f.enqueue(clipCmd("Prepare", fromRemote))
 		f.pump(m, now)
 		clipPop(t, f, "State")
+		m.event, m.length = gotImage, size
+		f.pump(m, now)
+		if size != maxDIB {
+			clipPop(t, f, "Ended")
+			continue
+		}
 		clipPop(t, f, "Prepared")
-		f.enqueue(clipCmd("Commit", toRemote))
+		f.enqueue(clipCmd("Commit", fromRemote))
 		f.pump(m, now)
-		m.published, m.event, m.length = true, needRange, 1<<20
+		clipPop(t, f, "Readable")
+		q := clipCmd("Read", "")
+		q.request, q.offset, q.length = 1, size-3, 3
+		f.enqueue(q)
 		f.pump(m, now)
-		clipPop(t, f, "Offered")
-		first := clipPop(t, f, "Read")
-		if first.body["length"] != uint32(fileChunk) || first.body["requestId"] != uint32(1) {
-			t.Fatal("first block")
+		if !slices.Equal(m.ops, []int{getList, imageRange}) {
+			t.Fatal(m.ops)
 		}
-		deadline := f.offer.deadline
-		data := clipCmd("Data", "")
-		data.request, data.length, data.data = 1, fileChunk, bytes.Repeat([]byte{7}, fileChunk)
-		f.enqueue(data)
-		f.pump(m, now.Add(time.Second))
-		second := clipPop(t, f, "Read")
-		if second.body["offset"] != uint32(fileChunk) || second.body["length"] != uint32(3) ||
-			second.body["requestId"] != uint32(2) || f.offer.deadline != deadline || len(m.reply) != 0 {
-			t.Fatal("partial response or wrong continuation")
-		}
-		buffer := f.offer.response
-		data = clipCmd("Data", "")
-		data.request, data.offset, data.length, data.data = 2, fileChunk, 3, []byte("end")
-		f.enqueue(data)
-		if cancel {
-			f.enqueue(clipCmd("Cancel", ""))
-		}
-		f.pump(m, now.Add(2*time.Second))
-		if !bytes.Equal(buffer, make([]byte, fileChunk)) {
-			t.Fatal("retained file data")
-		}
-		if cancel {
-			if f.offer != nil || len(m.reply) != 0 {
-				t.Fatal("canceled response")
-			}
-		} else if !bytes.Equal(m.reply, append(bytes.Repeat([]byte{7}, fileChunk), "end"...)) ||
-			f.offer.traffic != fileChunk+3 || f.offer.calls != 2 {
-			t.Fatal("assembled response or accounting")
+		m.event, m.block = gotBytes, []byte("end")
+		f.pump(m, now)
+		if !bytes.Equal(clipPop(t, f, "Data").body["data"].([]byte), m.block) {
+			t.Fatal("wrong tail")
 		}
 	}
 }
@@ -352,7 +398,7 @@ func TestFileClipboardFromRemote(t *testing.T) {
 	}
 	m.busy = false
 	f.pump(m, now)
-	m.block = encodeDescriptors([]clipItem{{"测试", 3}, {"empty", 0}})
+	m.block = encodeDescriptors([]clipItem{{Name: "测试", Size: 3}, {Name: "empty", Size: 0}})
 	m.event = gotList
 	f.pump(m, now)
 	clipPop(t, f, "Prepared")
@@ -477,7 +523,7 @@ func TestFileClipboardStaleReadsAndBounds(t *testing.T) {
 			continue
 		}
 		m.event = gotList
-		m.block = encodeDescriptors([]clipItem{{"x", 1}})
+		m.block = encodeDescriptors([]clipItem{{Name: "x", Size: 1}})
 		if mode == "malformed" {
 			m.block = []byte{1, 0, 0, 0}
 		}

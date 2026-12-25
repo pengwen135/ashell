@@ -10,7 +10,7 @@ void ash_clear_text(ash_session* s)
 
 static UINT32 locked, unlocked, requested, descriptor, answered, result, acknowledgments;
 static CLIPRDR_FILE_CONTENTS_REQUEST last_read;
-static UINT32 answer_size;
+static UINT32 answer_size, requested_format, responses, response_size;
 
 static UINT mock_lock(CliprdrClientContext* c, const CLIPRDR_LOCK_CLIPBOARD_DATA* r)
 {
@@ -38,6 +38,11 @@ static UINT mock_formats(CliprdrClientContext* c, const CLIPRDR_FORMAT_LIST* r)
         assert(!r->formats);
         return CHANNEL_RC_OK;
     }
+    if (r->numFormats == 1)
+    {
+        assert(r->formats[0].formatId == 8 && !r->formats[0].formatName);
+        return CHANNEL_RC_OK;
+    }
     assert(r->numFormats == 2);
     assert(!strcmp(r->formats[0].formatName, "FileGroupDescriptorW"));
     assert(!strcmp(r->formats[1].formatName, "FileContents"));
@@ -46,13 +51,16 @@ static UINT mock_formats(CliprdrClientContext* c, const CLIPRDR_FORMAT_LIST* r)
 }
 static UINT mock_request(CliprdrClientContext* c, const CLIPRDR_FORMAT_DATA_REQUEST* r)
 {
-    assert(c && r->requestedFormatId == 0xc023);
+    assert(c && (r->requestedFormatId == 0xc023 || r->requestedFormatId == 8));
+    requested_format = r->requestedFormatId;
     ++requested;
     return CHANNEL_RC_OK;
 }
 static UINT mock_response(CliprdrClientContext* c, const CLIPRDR_FORMAT_DATA_RESPONSE* r)
 {
     assert(c && r->requestedFormatData);
+    ++responses;
+    response_size = r->common.dataLen;
     result = r->common.msgFlags;
     return CHANNEL_RC_OK;
 }
@@ -96,6 +104,16 @@ static void announce_remote(ash_session* s)
     formats[1].formatId = 0xc024;
     ash_files_changed(s, &list);
     assert(s->files.inbound == ASH_ALLOWED);
+}
+
+static void announce_remote_image(ash_session* s)
+{
+    CLIPRDR_FORMAT format = { 8, NULL };
+    CLIPRDR_FORMAT_LIST list = { 0 };
+    list.formats = &format;
+    list.numFormats = 1;
+    ash_files_changed(s, &list);
+    assert(s->files.remote_image && s->files.inbound == ASH_ALLOWED);
 }
 
 static BYTE buffer[65536];
@@ -171,7 +189,7 @@ int main(void)
     s.requesting = TRUE;
     assert(action(&s, ASH_FILE_FETCH) == -1 && !requested);
     s.requesting = FALSE;
-    assert(action(&s, ASH_FILE_FETCH) == 1 && locked && requested == 1);
+    assert(action(&s, ASH_FILE_FETCH) == 1 && locked && requested == 1 && requested_format == 0xc023);
     UINT32 old = s.files.revision;
     assert(c.ClientFormatListResponse(&c, &ok) == CHANNEL_RC_OK);
     assert(acknowledgments == 1 && unlocked == locked && snapshot(&s).from == ASH_UNKNOWN);
@@ -206,6 +224,48 @@ int main(void)
     assert(snapshot(&s).event == ASH_FILE_FAILED);
     assert(action(&s, ASH_FILE_REJECT_SOURCE) == 1 && unlocked == locked);
     assert(snapshot(&s).from == ASH_UNKNOWN);
+
+    announce_remote_image(&s);
+    UINT32 before = requested;
+    assert(action(&s, ASH_FILE_FETCH) == 1 && requested == before + 1 && requested_format == 8);
+    static BYTE dib[ASH_MAX_DIB];
+    dib[sizeof(dib) - 1] = 73;
+    dib[0] = 40; dib[4] = 1; dib[8] = 1; dib[12] = 1; dib[14] = 32;
+    list.common.msgFlags = CB_RESPONSE_OK;
+    list.common.dataLen = sizeof(dib);
+    list.requestedFormatData = dib;
+    assert(ash_files_descriptor(&s, &list));
+    ash_file_snapshot image = snapshot(&s);
+    assert(image.event == ASH_FILE_IMAGE && image.length == sizeof(dib));
+
+    assert(!ash_file_action(&s, s.files.revision, ASH_FILE_IMAGE_RANGE, 0, UINT32_MAX, 2, NULL, 0));
+    assert(ash_file_action(&s, s.files.revision, ASH_FILE_IMAGE_RANGE, 0, 0, ASH_BLOCK, NULL, 0));
+    assert(snapshot(&s).length == ASH_BLOCK && buffer[0] == 40);
+    assert(ash_file_action(&s, s.files.revision, ASH_FILE_IMAGE_RANGE, 0, sizeof(dib)-1, 1, NULL, 0));
+    assert(snapshot(&s).length == 1 && buffer[0] == 73);
+    old = s.files.revision;
+    announce_remote_image(&s);
+    assert(!s.files.image && !s.files.image_size && old != s.files.revision);
+    assert(!ash_file_action(&s, old, ASH_FILE_IMAGE_RANGE, 0, 0, 1, NULL, 0));
+    assert(action(&s, ASH_FILE_FETCH) == 1);
+    list.common.dataLen = sizeof(dib) + 1;
+    assert(ash_files_descriptor(&s, &list) && snapshot(&s).event == ASH_FILE_FAILED && !s.files.image);
+    assert(action(&s, ASH_FILE_STOP) && unlocked == locked);
+    assert(action(&s, ASH_FILE_OFFER_IMAGE) == 1);
+    assert(c.ServerFormatListResponse(&c, &ok) == CHANNEL_RC_OK);
+    assert(ash_files_requested(&s, 8) && snapshot(&s).event == ASH_FILE_NEED_IMAGE);
+    assert(!ash_file_action(&s, s.files.revision, ASH_FILE_REPLY, 0, 0, 0, dib, sizeof(dib)+1));
+    assert(!responses && ash_file_action(&s, s.files.revision, ASH_FILE_REPLY, 0, 0, 0, dib, sizeof(dib)));
+    assert(responses == 1 && result == CB_RESPONSE_OK && response_size == sizeof(dib));
+    assert(ash_files_requested(&s, 8) && snapshot(&s).event == ASH_FILE_NEED_IMAGE);
+    assert(action(&s, ASH_FILE_STOP) && responses == 2 && result == CB_RESPONSE_FAIL);
+    assert(!s.files.image_offer && !s.files.read_until);
+    announce_remote_image(&s);
+    assert(action(&s, ASH_FILE_FETCH) == 1);
+    list.common.dataLen = 44;
+    assert(ash_files_descriptor(&s, &list) && snapshot(&s).length == 44);
+    assert(action(&s, ASH_FILE_RESET) && !s.files.image && !s.files.image_size);
+    assert(c.ServerFormatListResponse(&c, &ok) == CHANNEL_RC_OK);
 
     /* A stale list ACK must not publish the next selection. */
     assert(action(&s, ASH_FILE_OFFER) == 1);

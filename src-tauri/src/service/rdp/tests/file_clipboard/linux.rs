@@ -393,6 +393,7 @@ fn private_empty_copy_survives_focus_loss_but_never_clears_a_replacement() {
     cb.stage(&[Item {
         name: "zero".into(),
         size: 0,
+        kind: super::super::worker::ItemKind::File,
     }])
     .unwrap();
     assert!(cb.publish(&|| Ok(())).is_err());

@@ -4,7 +4,7 @@
 #include <winpr/wtsapi.h>
 #include <winpr/sysinfo.h>
 
-enum { ASH_BLOCK = 65536, ASH_MAX_LIST = 4 + 64 * 592, ASH_MAX_LOCKS = 4096 };
+enum { ASH_DIB = 8, ASH_MAX_DIB = 16u << 20, ASH_BLOCK = 65536, ASH_MAX_LIST = 4 + 64 * 592, ASH_MAX_LOCKS = 4096 };
 enum { ASH_NEGOTIATION = 1, ASH_PUBLICATION = 2 };
 
 static BOOL enabled(const ash_files* f)
@@ -23,6 +23,17 @@ static void clear_mail(ash_files* f)
         f->bytes = NULL;
     }
     memset(&f->mail, 0, sizeof(f->mail));
+}
+
+static void clear_image(ash_files* f)
+{
+    if (f->image)
+    {
+        SecureZeroMemory(f->image, f->image_size);
+        free(f->image);
+        f->image = NULL;
+    }
+    f->image_size = 0;
 }
 
 static BOOL send_content(CliprdrClientContext* c, UINT32 id, const BYTE* data, UINT32 size)
@@ -55,7 +66,7 @@ static void retire(ash_session* s, BOOL notify)
     CliprdrClientContext* c = s->clip;
     if (notify && c && f->ready)
     {
-        if (f->pending == ASH_FILE_NEED_LIST)
+        if (f->pending == ASH_FILE_NEED_LIST || f->pending == ASH_FILE_NEED_IMAGE)
             send_list_data(c, NULL, 0);
         else if (f->pending)
             send_content(c, f->pending_stream, NULL, 0);
@@ -84,6 +95,8 @@ static void retire(ash_session* s, BOOL notify)
     f->stream = 0;
     f->locked = f->peer_locked = f->require_lock = f->published = f->described = FALSE;
     clear_mail(f);
+    clear_image(f);
+    f->image_offer = FALSE;
 }
 
 static void advance(ash_session* s, BOOL failed)
@@ -91,6 +104,7 @@ static void advance(ash_session* s, BOOL failed)
     ash_files* f = &s->files;
     f->failed = failed;
     f->format = 0;
+    f->remote_image = FALSE;
     f->inbound = ASH_UNKNOWN;
     if (f->revision != UINT32_MAX)
         ++f->revision;
@@ -110,9 +124,12 @@ void ash_files_changed(ash_session* s, const CLIPRDR_FORMAT_LIST* list)
     if (!list || !f->from || !f->ready || !list->formats || list->numFormats > 256)
         return;
     UINT32 descriptor = 0, contents = 0;
+    UINT32 image = 0;
     for (UINT32 i = 0; i < list->numFormats; ++i)
     {
         const CLIPRDR_FORMAT* p = &list->formats[i];
+        if (p->formatId == ASH_DIB)
+            image = ASH_DIB;
         if (!p->formatName)
             continue;
         UINT32* dest = NULL;
@@ -120,12 +137,22 @@ void ash_files_changed(ash_session* s, const CLIPRDR_FORMAT_LIST* list)
             dest = &descriptor;
         else if (!strcmp(p->formatName, "FileContents"))
             dest = &contents;
+        if (!image && p->formatId >= 0xc000 && p->formatId <= 0xffff &&
+            !strcmp(p->formatName, "DeviceIndependentBitmap"))
+            image = p->formatId;
         if (dest)
         {
             if (*dest || p->formatId < 0xc000 || p->formatId > 0xffff)
                 return;
             *dest = p->formatId;
         }
+    }
+    if (image)
+    {
+        f->format = image;
+        f->remote_image = TRUE;
+        f->inbound = ASH_ALLOWED;
+        return;
     }
     if (!descriptor || !contents || descriptor == contents)
         return;
@@ -304,6 +331,25 @@ static void receive_bytes(ash_files* f, int event, const BYTE* bytes, UINT32 len
     }
 }
 
+static BOOL valid_dib(const BYTE* data, size_t len)
+{
+    if (!data || len < 40 || len > ASH_MAX_DIB)
+        return FALSE;
+    UINT32 header, compression;
+    INT32 width, height;
+    UINT16 planes, bits;
+    memcpy(&header, data, 4);
+    memcpy(&width, data + 4, 4);
+    memcpy(&height, data + 8, 4);
+    memcpy(&planes, data + 12, 2);
+    memcpy(&bits, data + 14, 2);
+    memcpy(&compression, data + 16, 4);
+    return (header == 40 || header == 108 || header == 124) && len >= header &&
+           width > 0 && width <= 8192 && height && height >= -8192 && height <= 8192 &&
+           planes == 1 && (bits == 1 || bits == 4 || bits == 8 || bits == 16 || bits == 24 || bits == 32) &&
+           compression == 0;
+}
+
 BOOL ash_files_descriptor(ash_session* s, const CLIPRDR_FORMAT_DATA_RESPONSE* r)
 {
     ash_files* f = &s->files;
@@ -314,8 +360,21 @@ BOOL ash_files_descriptor(ash_session* s, const CLIPRDR_FORMAT_DATA_RESPONSE* r)
     {
         if (r->common.msgFlags == CB_RESPONSE_FAIL)
             f->inbound = ASH_DENIED;
-        BOOL ok = r->common.msgFlags == CB_RESPONSE_OK && r->common.dataLen <= ASH_MAX_LIST;
-        receive_bytes(f, ASH_FILE_DESCRIPTOR, ok ? r->requestedFormatData : NULL, r->common.dataLen);
+        const UINT32 len = r->common.dataLen;
+        const BYTE* data = r->common.msgFlags == CB_RESPONSE_OK ? r->requestedFormatData : NULL;
+        if (f->remote_image)
+        {
+            receive_bytes(f, ASH_FILE_IMAGE, valid_dib(data, len) ? data : NULL, len);
+            /* Poll reports only the size. Keep the owned copy for subsequent range reads. */
+            if (f->bytes)
+            {
+                f->image = f->bytes;
+                f->image_size = len;
+                f->bytes = NULL;
+            }
+        }
+        else
+            receive_bytes(f, ASH_FILE_DESCRIPTOR, len <= ASH_MAX_LIST ? data : NULL, len);
     }
     f->discard = FALSE;
     return TRUE;
@@ -324,9 +383,13 @@ BOOL ash_files_descriptor(ash_session* s, const CLIPRDR_FORMAT_DATA_RESPONSE* r)
 BOOL ash_files_requested(ash_session* s, UINT32 format)
 {
     ash_files* f = &s->files;
-    if (!f->published || f->poison || format != f->local_format || f->pending || f->mail.event)
+    if (!f->published || f->poison || f->pending || f->mail.event)
         return FALSE;
-    f->mail.event = f->pending = ASH_FILE_NEED_LIST;
+    if (format != f->local_format)
+        return FALSE;
+    f->mail.event = f->pending = f->image_offer ? ASH_FILE_NEED_IMAGE : ASH_FILE_NEED_LIST;
+    if (f->image_offer)
+        f->read_until = GetTickCount64() + 10000;
     return TRUE;
 }
 
@@ -350,7 +413,7 @@ static UINT server_read(CliprdrClientContext* c, const CLIPRDR_FILE_CONTENTS_REQ
         const BOOL size = r->dwFlags == FILECONTENTS_SIZE;
         const BOOL valid = size ? (r->cbRequested == 8 && !r->nPositionLow) :
                            (r->dwFlags == FILECONTENTS_RANGE);
-        BOOL duplicate = f->pending && f->pending != ASH_FILE_NEED_LIST &&
+        BOOL duplicate = (f->pending == ASH_FILE_NEED_SIZE || f->pending == ASH_FILE_NEED_RANGE) &&
                          f->pending_stream == r->streamId;
         for (UINT32 i = 0; i < f->queued; ++i)
             duplicate |= f->reads[i].stream == r->streamId;
@@ -531,7 +594,7 @@ static int fetch_list(ash_session* s)
 {
     ash_files* f = &s->files;
     CliprdrClientContext* c = s->clip;
-    if (!f->from || !f->format || f->inbound != ASH_ALLOWED || f->locked || f->published)
+    if (!f->from || !f->format || f->inbound != ASH_ALLOWED || f->locked || f->published || f->image)
         return 0;
     if (s->requesting || f->descriptor_wait)
         return -1; /* wait for the preceding anonymous response */
@@ -553,10 +616,10 @@ static int fetch_list(ash_session* s)
     return c->ClientFormatDataRequest(c, &request) == CHANNEL_RC_OK;
 }
 
-static int publish_formats(ash_session* s)
+static int publish_formats(ash_session* s, BOOL image)
 {
     ash_files* f = &s->files;
-    if (!f->to || !f->transport || f->published || f->last_format >= 0xfffe)
+    if (!f->to || !f->transport || f->published || f->image || (!image && f->last_format >= 0xfffe))
         return 0;
     if (f->acks || f->descriptor_wait || s->requesting)
         return -1;
@@ -567,13 +630,19 @@ static int publish_formats(ash_session* s)
     f->inbound = ASH_UNKNOWN;
     if (!f->last_format)
         f->last_format = 0xbfff;
-    f->local_format = ++f->last_format;
-    CLIPRDR_FORMAT formats[2] = {
-        { f->local_format, "FileGroupDescriptorW" }, { ++f->last_format, "FileContents" }
-    };
+    f->image_offer = image;
+    f->remote_image = FALSE;
+    f->local_format = image ? ASH_DIB : ++f->last_format;
+    CLIPRDR_FORMAT formats[2] = { { f->local_format, NULL } };
+    if (!image)
+    {
+        formats[0].formatName = "FileGroupDescriptorW";
+        formats[1].formatId = ++f->last_format;
+        formats[1].formatName = "FileContents";
+    }
     CLIPRDR_FORMAT_LIST list = { 0 };
     list.common.msgType = CB_FORMAT_LIST;
-    list.numFormats = 2;
+    list.numFormats = image ? 1 : 2;
     list.formats = formats;
     f->acks = 1;
     f->awaiting = ASH_PUBLICATION;
@@ -587,7 +656,7 @@ static int publish_formats(ash_session* s)
 static int fetch_content(ash_session* s, int op, UINT32 index, UINT32 offset, UINT32 count)
 {
     ash_files* f = &s->files;
-    if (!f->from || f->inbound != ASH_ALLOWED || !f->format || f->descriptor_wait ||
+    if (f->remote_image || !f->from || f->inbound != ASH_ALLOWED || !f->format || f->descriptor_wait ||
         (f->locks && !f->locked) || f->stream || f->next_id == UINT32_MAX ||
         index >= 64 || !count || count > ASH_BLOCK || offset > (256u << 20) - count ||
         (op == ASH_FILE_SIZE && (count != 8 || offset)))
@@ -607,7 +676,7 @@ static int fetch_content(ash_session* s, int op, UINT32 index, UINT32 offset, UI
 static int reply(ash_session* s, const BYTE* bytes, size_t len)
 {
     ash_files* f = &s->files;
-    if (!f->published || !f->pending || (len && !bytes) || len > 4u * 1024 * 1024)
+    if (!f->published || !f->pending || (len && !bytes))
         return 0;
     int kind = f->pending;
     if (kind == ASH_FILE_NEED_LIST)
@@ -618,7 +687,15 @@ static int reply(ash_session* s, const BYTE* bytes, size_t len)
         f->described = send_list_data(s->clip, bytes, (UINT32)len);
         return f->described;
     }
-    if (len > f->expected || (kind == ASH_FILE_NEED_SIZE && len != 8))
+    if (kind == ASH_FILE_NEED_IMAGE)
+    {
+        if (!valid_dib(bytes, len) || GetTickCount64() >= f->read_until)
+            return 0;
+        f->pending = 0;
+        f->read_until = 0;
+        return send_list_data(s->clip, bytes, (UINT32)len);
+    }
+    if (len > 4u * 1024 * 1024 || len > f->expected || (kind == ASH_FILE_NEED_SIZE && len != 8))
         return 0;
     if (GetTickCount64() >= f->read_until)
         return 0;
@@ -672,8 +749,18 @@ int ash_file_action(ash_session* s, uint32_t revision, int op, uint32_t index,
         {
             switch (op)
             {
+                case ASH_FILE_OFFER_IMAGE: result = publish_formats(s, TRUE); break;
                 case ASH_FILE_FETCH: result = fetch_list(s); break;
-                case ASH_FILE_OFFER: result = publish_formats(s); break;
+                case ASH_FILE_OFFER: result = publish_formats(s, FALSE); break;
+                case ASH_FILE_IMAGE_RANGE:
+                    if (f->from && f->remote_image && f->inbound == ASH_ALLOWED && f->image &&
+                        !index && count && count <= ASH_BLOCK && offset <= f->image_size &&
+                        count <= f->image_size - offset)
+                    {
+                        receive_bytes(f, ASH_FILE_BYTES, f->image + offset, count);
+                        result = f->mail.event == ASH_FILE_BYTES;
+                    }
+                    break;
                 case ASH_FILE_SIZE:
                 case ASH_FILE_RANGE: result = fetch_content(s, op, index, offset, count); break;
                 case ASH_FILE_REPLY: result = reply(s, data, size); break;

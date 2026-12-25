@@ -60,10 +60,12 @@ fn private_stage_requires_exact_completion_and_drops_only_its_handles() {
         Item {
             name: "空".into(),
             size: 0,
+            kind: super::super::worker::ItemKind::File,
         },
         Item {
             name: "file".into(),
             size: 3,
+            kind: super::super::worker::ItemKind::File,
         },
     ];
     let mut stage = Stage::new(temp.path(), &items).unwrap();

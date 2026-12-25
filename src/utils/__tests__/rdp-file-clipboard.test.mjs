@@ -147,6 +147,30 @@ test("replacement selection retires old review, cancellation and WS events",asyn
   assert.equal(ui.state.offer.offerId,other)
 })
 
+test("clipboard offers safely render directory paths and validate item kinds",async()=>{
+  const items={offerId:id,count:2,bytesTotal:9,items:[
+    {name:"资料",size:0,kind:"directory"},
+    {name:"资料\\报告.txt",size:9,kind:"file"},
+  ]}
+  const ui=fixture({[prepare]:()=>items})
+  await ui.prepare("fromRemote")
+  assert.deepEqual(ui.state.offer.names,["资料","资料/报告.txt"])
+  for(const bad of [
+    {name:"../escape",size:0,kind:"directory"},{name:"C:\\escape",size:0,kind:"directory"},
+    {name:"\\\\server\\share",size:0,kind:"directory"},{name:"资料\\..\\escape",size:1,kind:"file"},
+  ]){
+    const invalid=fixture({[prepare]:()=>({...items,items:[bad],count:1})})
+    await invalid.prepare("fromRemote")
+    assert.deepEqual(invalid.state,{stage:"check"})
+  }
+  for(const patch of [{kind:"unknown"},{kind:"directory",size:1},
+    {kind:"imageDib",name:"image.dib",size:40},{kind:"file",size:256*1024*1024+1}]){
+    const invalid=fixture({[prepare]:()=>({...items,count:1,items:[{name:"x",size:1,...patch}]})})
+    await invalid.prepare("fromRemote")
+    assert.deepEqual(invalid.state,{stage:"check"})
+  }
+})
+
 test("malformed offers and native failures never expose untrusted values",async()=>{
   for(const patch of [{offerId:id.toUpperCase()},{offerId:"a".repeat(31)},{count:0},{count:3},
     {count:Number.MAX_SAFE_INTEGER+1},{bytesTotal:-1},{bytesTotal:0.5},{bytesTotal:Infinity},

@@ -417,6 +417,7 @@ fn abandoned_stage_requires_receipt_and_never_removes_foreign_entries() {
         &[Item {
             name: "x".into(),
             size: 3,
+            kind: super::super::worker::ItemKind::File,
         }],
     )
     .unwrap();

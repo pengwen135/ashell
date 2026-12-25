@@ -20,6 +20,7 @@ export interface Sharing {
   textToRemote?: boolean; textFromRemote?: boolean; drive: boolean; textClipboard: boolean; fileClipboard: boolean
   fileClipboardToRemote?: boolean; fileClipboardFromRemote?: boolean
 }
+export interface RdpFileClipboardItem { name: string; size: number; kind?: "file" | "directory" | "imageDib" }
 export interface ExchangeFile { directory?: boolean; fileId: string; name: string; size: number; ready: boolean }
 export interface Transfer {
   transferId: string; sid: string; direction: string; stage: string; status: string

@@ -286,6 +286,7 @@ impl Source {
         let item = Item {
             name: name.to_owned(),
             size: expected.size,
+            kind: super::worker::ItemKind::File,
         };
         let source = Self {
             dir,

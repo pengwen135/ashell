@@ -15,6 +15,8 @@ const (
 	needSize
 	needRange
 	fileFailed
+	gotImage
+	needImage
 )
 const (
 	stopFiles = iota + 1
@@ -25,6 +27,8 @@ const (
 	getRange
 	answerFile
 	rejectSource
+	imageRange
+	offerImage
 )
 const (
 	waitingText = iota + 1
@@ -99,6 +103,7 @@ func newFileClipboard(c connect) *fileClipboard {
 }
 func (f *fileClipboard) ready(p payload) {
 	p["fileClipboardVersion"] = 1
+	p["fileClipboardMediaVersion"] = 2
 	p["fileClipboardToRemote"] = f.to
 	p["fileClipboardFromRemote"] = f.from
 	f.barrier.Store(1)
@@ -167,6 +172,7 @@ func (f *fileClipboard) end(d fileWire, reason string) {
 	f.current.Store(nil)
 	f.offer = nil
 	clear(o.response)
+	o.response = nil
 	op := stopFiles
 	if reason == "failed" && o.direction == fromRemote && o.stage != 0 {
 		op = rejectSource
@@ -183,6 +189,7 @@ func (f *fileClipboard) stop(d fileWire) {
 	f.current.Store(nil)
 	if f.offer != nil {
 		clear(f.offer.response)
+		f.offer.response = nil
 	}
 	f.offer = nil
 	// Teardown clears delayed data but must not start a negotiation.
@@ -411,6 +418,9 @@ func (f *fileClipboard) begin(d fileWire) bool {
 	op, stage := getList, fetching
 	if o.stage == waitingLists {
 		op, stage = offerList, offering
+		if len(o.items) == 1 && o.items[0].Kind == clipDIB {
+			op = offerImage
+		}
 	}
 	switch d.fileAction(o.revision, op, 0, 0, 0, nil) {
 	case -1:
@@ -469,6 +479,9 @@ func (f *fileClipboard) command(d fileWire, c *fileCommand, now time.Time) bool 
 		o.lastRequest = c.request
 		o.pending = c
 		o.deadline = now.Add(10 * time.Second)
+		if o.items[c.index].Kind == clipDIB {
+			return d.fileAction(o.revision, imageRange, c.index, c.offset, c.length, nil) == 1
+		}
 		if !o.sized[c.index] {
 			return d.fileAction(o.revision, getSize, c.index, 0, 8, nil) == 1
 		}
@@ -524,6 +537,10 @@ func (c *fileCommand) fields() payload {
 func (f *fileClipboard) event(d fileWire, s fileSnapshot, now time.Time) bool {
 	o := f.offer
 	if o.direction == fromRemote {
+		if o.stage == fetching && s.event == gotImage {
+			o.items = []clipItem{{Name: "clipboard.dib", Size: uint64(s.length), Kind: clipDIB}}
+			return validItems(o.items) && f.review(now)
+		}
 		if o.stage == fetching && s.event == gotList {
 			o.items = decodeDescriptors(f.scratch[:s.length])
 			return o.items != nil && f.review(now)
@@ -532,7 +549,7 @@ func (f *fileClipboard) event(d fileWire, s fileSnapshot, now time.Time) bool {
 		if o.stage != active || q == nil || s.event != gotBytes {
 			return false
 		}
-		if !o.sized[q.index] {
+		if o.items[q.index].Kind != clipDIB && !o.sized[q.index] {
 			if s.length != 8 || binary.LittleEndian.Uint64(f.scratch) != o.items[q.index].Size {
 				return false
 			}
@@ -553,6 +570,12 @@ func (f *fileClipboard) event(d fileWire, s fileSnapshot, now time.Time) bool {
 		b := encodeDescriptors(o.items)
 		defer clear(b)
 		return o.charge(uint32(len(b))) && d.fileAction(o.revision, answerFile, 0, 0, 0, b) == 1
+	}
+	if s.event == needImage {
+		if len(o.items) != 1 || o.items[0].Kind != clipDIB {
+			return false
+		}
+		return f.startRead(0, 0, uint32(o.items[0].Size), now)
 	}
 	if int(s.index) >= len(o.items) {
 		return false
@@ -577,11 +600,16 @@ func (f *fileClipboard) event(d fileWire, s fileSnapshot, now time.Time) bool {
 		if n > 4<<20 {
 			return false
 		}
-		if n > fileChunk {
-			o.response = make([]byte, 0, n)
-		}
-		o.deadline = now.Add(10 * time.Second)
-		return f.readBlock(s.index, s.offset, n)
+		return f.startRead(s.index, s.offset, n, now)
 	}
 	return false
+}
+
+func (f *fileClipboard) startRead(index, offset, n uint32, now time.Time) bool {
+	o := f.offer
+	if n > fileChunk {
+		o.response = make([]byte, 0, n)
+	}
+	o.deadline = now.Add(10 * time.Second)
+	return f.readBlock(index, offset, n)
 }

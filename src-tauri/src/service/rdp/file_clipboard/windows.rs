@@ -118,6 +118,28 @@ pub(super) fn sequence() -> Result<u32> {
 }
 
 const UNICODE: u32 = 13;
+const DIB: u32 = 8;
+const MAX_DIB: usize = 16 * 1024 * 1024;
+
+fn valid_dib(bytes: &[u8]) -> bool {
+    if bytes.len() < 40 || bytes.len() > MAX_DIB {
+        return false;
+    }
+    let u32at = |n: usize| u32::from_le_bytes(bytes[n..n + 4].try_into().unwrap());
+    let i32at = |n: usize| i32::from_le_bytes(bytes[n..n + 4].try_into().unwrap());
+    let header = u32at(0);
+    if !matches!(header, 40 | 108 | 124)
+        || i32at(4) <= 0
+        || i32at(8) == 0
+        || i32at(8).unsigned_abs() > 8192
+    {
+        return false;
+    }
+    let planes = u16::from_le_bytes(bytes[12..14].try_into().unwrap());
+    let bits = u16::from_le_bytes(bytes[14..16].try_into().unwrap());
+    let compression = u32at(16);
+    planes == 1 && matches!(bits, 1 | 4 | 8 | 16 | 24 | 32) && compression == 0
+}
 
 fn text_writable(files: bool, text: bool, empty: bool) -> bool {
     !files && (text || empty)
@@ -304,22 +326,86 @@ fn copy_only(bytes: &[u8]) -> bool {
 }
 
 struct Local {
-    source: Source,
-    file: File,
+    source: Option<Source>,
+    file: Option<File>,
+    path: PathBuf,
+    directory: bool,
+    relative: String,
 }
 impl Local {
-    fn open(path: PathBuf) -> Result<Self> {
-        let source = Source::clipboard(path).map_err(|_| FAILED)?;
+    fn open(path: PathBuf, relative: String) -> Result<Self> {
+        let meta = std::fs::symlink_metadata(&path).map_err(|_| FAILED)?;
+        if !super::super::storage::ordinary(&meta) {
+            return Err(FAILED);
+        }
+        if meta.is_dir() {
+            return Ok(Self {
+                source: None,
+                file: None,
+                path,
+                directory: true,
+                relative,
+            });
+        }
+        let source = Source::clipboard(path.clone()).map_err(|_| FAILED)?;
         let file = source.reader().map_err(|_| FAILED)?;
         let attr = file.metadata().map_err(|_| FAILED)?.file_attributes();
         if attr & (0x1000 | 0x40000 | 0x400000) != 0 {
             return Err(FAILED);
         }
-        Ok(Self { source, file })
+        let mut source = source;
+        source.relative = relative.clone();
+        Ok(Self {
+            source: Some(source),
+            file: Some(file),
+            path,
+            directory: false,
+            relative,
+        })
     }
     fn verify(&self) -> Result<()> {
-        self.source.verify(&self.file).map_err(|_| CHANGED)
+        let meta = std::fs::symlink_metadata(&self.path).map_err(|_| CHANGED)?;
+        if !super::super::storage::ordinary(&meta) || meta.is_dir() != self.directory {
+            return Err(CHANGED);
+        }
+        if let (Some(source), Some(file)) = (&self.source, &self.file) {
+            source.verify(file).map_err(|_| CHANGED)?;
+        }
+        Ok(())
     }
+}
+
+fn collect_tree(path: PathBuf, relative: String, out: &mut Vec<Local>) -> Result<()> {
+    let meta = std::fs::symlink_metadata(&path).map_err(|_| FAILED)?;
+    if !super::super::storage::ordinary(&meta) {
+        return Err(FAILED);
+    }
+    if meta.is_dir() {
+        out.push(Local::open(path.clone(), relative.clone())?);
+        let mut names = std::fs::read_dir(&path)
+            .map_err(|_| FAILED)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| FAILED)?;
+        names.sort_by_key(|e| e.file_name());
+        for entry in names {
+            let name = entry.file_name().into_string().map_err(|_| FAILED)?;
+            if !super::super::storage::component(&name) {
+                return Err(FAILED);
+            }
+            let child = if relative.is_empty() {
+                name.clone()
+            } else {
+                format!("{}\\{}", relative, name)
+            };
+            collect_tree(entry.path(), child, out)?;
+            if out.len() > 64 {
+                return Err(FAILED);
+            }
+        }
+    } else {
+        out.push(Local::open(path, relative)?);
+    }
+    Ok(())
 }
 
 pub(super) struct Clipboard {
@@ -333,6 +419,7 @@ pub(super) struct Clipboard {
     published: bool,
     owner: Option<render::Owner>,
     rendering: bool,
+    image: Option<Vec<u8>>,
 }
 
 impl Clipboard {
@@ -364,6 +451,7 @@ impl Clipboard {
             published: false,
             owner: None,
             rendering: false,
+            image: None,
         })
     }
 
@@ -402,6 +490,18 @@ impl Platform for Clipboard {
             let open = Open::acquire(None)?;
             self.initiating()?;
             if !open.has(DROP) {
+                if open.has(DIB) {
+                    let bytes = open.bytes(DIB, MAX_DIB)?;
+                    if !valid_dib(&bytes) {
+                        return Err(FAILED);
+                    }
+                    self.image = Some(bytes);
+                    return Ok(Some(vec![Item {
+                        name: "clipboard.dib".into(),
+                        size: self.image.as_ref().unwrap().len() as u64,
+                        kind: super::worker::ItemKind::ImageDib,
+                    }]));
+                }
                 return Ok(None);
             }
             if open.has(self.marker)
@@ -418,12 +518,30 @@ impl Platform for Clipboard {
         for path in names {
             guard()?;
             self.check()?;
-            let source = Local::open(path)?;
-            items.push(Item {
-                name: source.source.relative.clone(),
-                size: source.source.size(),
-            });
-            self.sources.push(source);
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or(FAILED)?
+                .to_owned();
+            let start = self.sources.len();
+            collect_tree(path, name, &mut self.sources)?;
+            for source in &self.sources[start..] {
+                let item = if source.directory {
+                    Item {
+                        name: source.relative.clone(),
+                        size: 0,
+                        kind: super::worker::ItemKind::Directory,
+                    }
+                } else {
+                    let s = source.source.as_ref().ok_or(FAILED)?;
+                    Item {
+                        name: s.relative.clone(),
+                        size: s.size(),
+                        kind: super::worker::ItemKind::File,
+                    }
+                };
+                items.push(item);
+            }
         }
         Ok(Some(items))
     }
@@ -441,14 +559,20 @@ impl Platform for Clipboard {
         self.check()
     }
     fn read(&self, index: usize, offset: u64, len: usize) -> Result<Vec<u8>> {
+        if let Some(image) = &self.image {
+            if index != 0 || offset > image.len() as u64 || len > image.len() - offset as usize {
+                return Err(FAILED);
+            }
+            return Ok(image[offset as usize..offset as usize + len].to_vec());
+        }
         let source = self.sources.get(index).ok_or(FAILED)?;
         source.verify()?;
+        let file = source.file.as_ref().ok_or(FAILED)?;
         let mut bytes = vec![0; len];
         let mut n = 0;
         while n < len {
             self.check()?;
-            let got = source
-                .file
+            let got = file
                 .seek_read(&mut bytes[n..], offset + n as u64)
                 .map_err(|_| FAILED)?;
             if got == 0 {
@@ -493,6 +617,7 @@ impl Platform for Clipboard {
         // without calling GetClipboardData, which would itself request bytes.
         unsafe {
             let _ = SetClipboardData(DROP, None);
+            let _ = SetClipboardData(DIB, None);
         }
         self.seq = sequence()?;
         self.published = true;
@@ -535,6 +660,17 @@ impl Platform for Clipboard {
             guard()?;
             self.check()
         })?;
+        if let Some(image) = stage.image()? {
+            let block = Block::new(&image)?;
+            guard()?;
+            self.check()?;
+            if !self.rendering || unsafe { GetClipboardOwner().ok() } != Some(self.owner_hwnd()) {
+                return Err(CHANGED);
+            }
+            block.transfer(DIB)?;
+            self.seq = sequence()?;
+            return Ok(());
+        }
         let files = Block::new(&drop_list(&stage.paths()?)?)?;
         guard()?;
         self.check()?;

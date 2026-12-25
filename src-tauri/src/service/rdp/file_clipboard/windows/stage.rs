@@ -6,6 +6,7 @@ use super::{Item, Result, CHANGED, FAILED};
 use crate::service::rdp::{secret, storage, upload::source::clipboard_parent};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     ffi::c_void,
     fs::{File, OpenOptions},
     io::Write,
@@ -182,14 +183,30 @@ struct Entry {
     done: u64,
     complete: bool,
     digest: Sha256,
+    directory: bool,
 }
 
 pub(super) struct Stage {
     // Field order closes child handles before deleting the directory.
     entries: Vec<Entry>,
+    dirs: HashMap<String, File>,
     dir: File,
     path: PathBuf,
     _pins: Vec<File>,
+}
+
+fn item_path(root: &Path, name: &str) -> Result<PathBuf> {
+    let mut path = root.to_owned();
+    for part in name.split('\\') {
+        if !storage::component(part) {
+            return Err(FAILED);
+        }
+        path.push(part);
+    }
+    if path.to_str().ok_or(FAILED)?.encode_utf16().count() >= 260 {
+        return Err(FAILED);
+    }
+    Ok(path)
 }
 
 impl Stage {
@@ -222,32 +239,68 @@ impl Stage {
         let path = parent.join(name);
         let mut stage = Self {
             entries: Vec::new(),
+            dirs: HashMap::new(),
             dir,
             path,
             _pins: pins,
         };
         verify_path(&stage.path, &stage.dir)?;
         for item in items {
-            let path = stage.path.join(&item.name);
-            if path.to_str().ok_or(FAILED)?.encode_utf16().count() >= 260 {
-                return Err(FAILED);
+            let parts: Vec<_> = item.name.split('\\').collect();
+            let mut parent = stage.dir.try_clone().map_err(|_| FAILED)?;
+            let mut parent_path = stage.path.clone();
+            let mut prefix = String::new();
+            for (i, part) in parts.iter().enumerate() {
+                if !prefix.is_empty() {
+                    prefix.push('\\');
+                }
+                prefix.push_str(part);
+                let last = i + 1 == parts.len();
+                let is_dir = !last || item.kind == super::super::worker::ItemKind::Directory;
+                let path = item_path(&parent_path, part)?;
+                let file = if is_dir {
+                    if let Some(existing) = stage.dirs.get(&prefix) {
+                        existing.try_clone().map_err(|_| FAILED)?
+                    } else {
+                        let created = create(&parent, part, true, &security)?;
+                        verify_path(&path, &created)?;
+                        stage
+                            .dirs
+                            .insert(prefix.clone(), created.try_clone().map_err(|_| FAILED)?);
+                        created
+                    }
+                } else {
+                    create(&parent, part, false, &security)?
+                };
+                verify_path(&path, &file)?;
+                if last {
+                    stage.entries.push(Entry {
+                        path,
+                        file,
+                        size: item.size,
+                        done: 0,
+                        complete: is_dir,
+                        digest: Sha256::new(),
+                        directory: is_dir,
+                    });
+                } else {
+                    parent = file;
+                    parent_path = path;
+                }
             }
-            let file = create(&stage.dir, &item.name, false, &security)?;
-            verify_path(&path, &file)?;
-            stage.entries.push(Entry {
-                path,
-                file,
-                size: item.size,
-                done: 0,
-                complete: false,
-                digest: Sha256::new(),
-            });
         }
         Ok(stage)
     }
 
     pub(super) fn write(&mut self, index: usize, offset: u64, bytes: &[u8]) -> Result<()> {
         let e = self.entries.get_mut(index).ok_or(FAILED)?;
+        if e.directory {
+            return if bytes.is_empty() && offset == 0 {
+                Ok(())
+            } else {
+                Err(FAILED)
+            };
+        }
         if e.complete
             || offset != e.done
             || bytes.len() > 65536
@@ -277,7 +330,13 @@ impl Stage {
         for entry in &self.entries {
             guard()?;
             if !entry.complete {
+                if entry.directory {
+                    continue;
+                }
                 return Err(FAILED);
+            }
+            if entry.directory {
+                continue;
             }
             let mut digest = Sha256::new();
             let mut pos = 0;
@@ -304,11 +363,39 @@ impl Stage {
             .iter()
             .map(|e| {
                 verify_path(&e.path, &e.file)?;
-                if !e.complete || e.file.metadata().map_err(|_| FAILED)?.len() != e.size {
+                if !e.complete
+                    || (!e.directory && e.file.metadata().map_err(|_| FAILED)?.len() != e.size)
+                {
                     return Err(CHANGED);
                 }
                 Ok(e.path.as_path())
             })
             .collect()
+    }
+
+    pub(super) fn image(&self) -> Result<Option<Vec<u8>>> {
+        if self.entries.len() != 1
+            || self.entries[0].directory
+            || self.entries[0].path.file_name().and_then(|s| s.to_str()) != Some("clipboard.dib")
+        {
+            return Ok(None);
+        }
+        let e = &self.entries[0];
+        if !e.complete || e.size > 16 * 1024 * 1024 {
+            return Err(FAILED);
+        }
+        let mut bytes = vec![0; e.size as usize];
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let n = e
+                .file
+                .seek_read(&mut bytes[pos..], pos as u64)
+                .map_err(|_| FAILED)?;
+            if n == 0 {
+                return Err(FAILED);
+            }
+            pos += n;
+        }
+        Ok(Some(bytes))
     }
 }

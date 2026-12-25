@@ -14,8 +14,12 @@ const (
 	fileCount      = 64
 	fileSize       = 256 << 20
 	fileTotal      = 1 << 30
+	maxDIB         = 16 << 20
 	fileChunk      = 64 << 10
 	descriptorSize = 592
+	clipFile       = "file"
+	clipDirectory  = "directory"
+	clipDIB        = "imageDib"
 	toRemote       = "toRemote"
 	fromRemote     = "fromRemote"
 )
@@ -23,6 +27,7 @@ const (
 type clipItem struct {
 	Name string `json:"name"`
 	Size uint64 `json:"size"`
+	Kind string `json:"kind,omitempty"`
 }
 
 func safeClipName(name string) bool {
@@ -57,8 +62,23 @@ func validItems(items []clipItem) bool {
 	}
 	var total uint64
 	for i, item := range items {
-		if !safeClipName(item.Name) || item.Size > fileSize {
+		kind := item.Kind
+		if kind == "" {
+			kind = clipFile
+		}
+		if kind == clipDIB {
+			if len(items) != 1 || item.Name != "clipboard.dib" || item.Size < 40 || item.Size > maxDIB {
+				return false
+			}
+		} else if kind == clipDirectory {
+			if !safeClipPath(item.Name) || item.Size != 0 {
+				return false
+			}
+		} else if kind != clipFile || !safeClipPath(item.Name) || item.Size > fileSize {
 			return false
+		}
+		if kind == clipDIB {
+			continue
 		}
 		total += item.Size
 		if total > fileTotal {
@@ -73,6 +93,22 @@ func validItems(items []clipItem) bool {
 	return true
 }
 
+func safeClipPath(name string) bool {
+	if strings.Contains(name, "/") || strings.HasPrefix(name, "\\") || strings.Contains(name, "\\\\") {
+		return false
+	}
+	parts := strings.Split(name, "\\")
+	if len(parts) > 16 {
+		return false
+	}
+	for _, part := range parts {
+		if !safeClipName(part) {
+			return false
+		}
+	}
+	return len(utf16.Encode([]rune(name))) <= 259
+}
+
 // FILEDESCRIPTORW has fixed offsets on the wire, irrespective of host ABI.
 func encodeDescriptors(items []clipItem) []byte {
 	if !validItems(items) {
@@ -83,8 +119,19 @@ func encodeDescriptors(items []clipItem) []byte {
 	le.PutUint32(b, uint32(len(items)))
 	for i, item := range items {
 		d := b[4+i*descriptorSize:]
-		le.PutUint32(d, 0x44) // FD_ATTRIBUTES | FD_FILESIZE
-		le.PutUint32(d[36:], 0x80)
+		kind := item.Kind
+		if kind == "" {
+			kind = clipFile
+		}
+		flags, attr := uint32(0x44), uint32(0x80)
+		if kind == clipDirectory {
+			flags, attr = 0x04, 0x10
+		}
+		if kind == clipDIB {
+			return nil
+		}
+		le.PutUint32(d, flags)
+		le.PutUint32(d[36:], attr)
 		le.PutUint32(d[68:], uint32(item.Size))
 		for j, u := range utf16.Encode([]rune(item.Name)) {
 			le.PutUint16(d[72+j*2:], u)
@@ -107,8 +154,10 @@ func decodeDescriptors(b []byte) []clipItem {
 		d := b[4+i*descriptorSize : 4+(i+1)*descriptorSize]
 		flags, attr := le.Uint32(d), le.Uint32(d[36:])
 		// Allow time metadata, progress UI, Unicode, and ordinary file attributes only.
-		if flags&0x44 != 0x44 || flags&^uint32(0x8000407c) != 0 ||
-			attr == 0 || attr&^uint32(0xa1) != 0 || le.Uint32(d[64:]) != 0 {
+		file := flags&0x44 == 0x44 && attr&0x80 != 0 && attr&0x10 == 0
+		directory := flags&0x04 != 0 && flags&0x40 == 0 && attr&0x10 != 0 && attr&0x80 == 0
+		if (!file && !directory) || flags&^uint32(0x8000407c) != 0 ||
+			attr&^uint32(0xa1) != 0 || le.Uint32(d[64:]) != 0 || (directory && le.Uint32(d[68:]) != 0) {
 			return nil
 		}
 		var units [260]uint16
@@ -127,7 +176,11 @@ func decodeDescriptors(b []byte) []clipItem {
 			return nil
 		}
 		// Invalid surrogate sequences decode to U+FFFD, forbidden in safeClipName.
-		items[i] = clipItem{string(utf16.Decode(units[:end])), uint64(le.Uint32(d[68:]))}
+		kind := ""
+		if directory {
+			kind = clipDirectory
+		}
+		items[i] = clipItem{Name: string(utf16.Decode(units[:end])), Size: uint64(le.Uint32(d[68:])), Kind: kind}
 	}
 	if !validItems(items) {
 		return nil
@@ -138,6 +191,7 @@ func decodeDescriptors(b []byte) []clipItem {
 type fileCommand struct {
 	kind, id, direction                             string
 	epoch, revision, request, index, offset, length uint32
+	mediaVersion                                    uint32
 	items                                           []clipItem
 	data                                            []byte
 }
@@ -171,7 +225,7 @@ func parseFileCommand(kind string, p []byte) (*fileCommand, error) {
 	}
 	var optional map[string]any
 	if kind == "fileClipboardPrepare" {
-		optional = map[string]any{"items": &raw}
+		optional = map[string]any{"items": &raw, "mediaVersion": &f.mediaVersion}
 	}
 	if fields(p, keys, optional) != nil || f.epoch == 0 {
 		return nil, invalid
@@ -187,6 +241,9 @@ func parseFileCommand(kind string, p []byte) (*fileCommand, error) {
 		if f.revision == 0 || (f.direction != toRemote && f.direction != fromRemote) {
 			return nil, invalid
 		}
+		if f.mediaVersion != 0 && f.mediaVersion != 2 {
+			return nil, invalid
+		}
 		if kind == "fileClipboardPrepare" && f.direction == toRemote {
 			var list []json.RawMessage
 			if json.Unmarshal(raw, &list) != nil || len(list) == 0 || len(list) > fileCount {
@@ -194,12 +251,15 @@ func parseFileCommand(kind string, p []byte) (*fileCommand, error) {
 			}
 			for _, item := range list {
 				var v clipItem
-				if fields(item, map[string]any{"name": &v.Name, "size": &v.Size}, nil) != nil {
+				if fields(item, map[string]any{"name": &v.Name, "size": &v.Size}, map[string]any{"kind": &v.Kind}) != nil {
+					return nil, invalid
+				}
+				if f.mediaVersion == 0 && v.Kind != "" {
 					return nil, invalid
 				}
 				f.items = append(f.items, v)
 			}
-			if !validItems(f.items) {
+			if !validItems(f.items) || (f.mediaVersion == 2 && !validMediaItems(f.items)) {
 				return nil, invalid
 			}
 		} else if raw != nil {
@@ -218,4 +278,13 @@ func parseFileCommand(kind string, p []byte) (*fileCommand, error) {
 		}
 	}
 	return f, nil
+}
+
+func validMediaItems(items []clipItem) bool {
+	for _, item := range items {
+		if item.Kind != "" && item.Kind != clipFile && item.Kind != clipDirectory && item.Kind != clipDIB {
+			return false
+		}
+	}
+	return true
 }

@@ -5,6 +5,7 @@ fn manifest_and_name_boundaries() {
     let items = |name: &str, size: u64| Item {
         name: name.into(),
         size,
+        kind: ItemKind::File,
     };
     assert_eq!(validate(&[items("空文件", 0)]), Ok(0));
     for name in [
@@ -46,6 +47,7 @@ fn bounded_requests_and_exact_data_echo() {
     let items = [Item {
         name: "x".into(),
         size: 1,
+        kind: ItemKind::File,
     }];
     assert_eq!(b.request(&q, &items), Ok((0, 0, 1)));
     assert!(b.request(&q, &items).is_err());

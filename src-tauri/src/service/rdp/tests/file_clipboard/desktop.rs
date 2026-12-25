@@ -352,6 +352,7 @@ impl Platform for Fake {
         Ok(Some(vec![Item {
             name: "文.bin".into(),
             size: 3,
+            kind: worker::ItemKind::File,
         }]))
     }
     fn read(&self, index: usize, offset: u64, len: usize) -> worker::Result<Vec<u8>> {
